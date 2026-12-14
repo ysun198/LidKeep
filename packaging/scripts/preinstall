@@ -1,0 +1,142 @@
+#!/bin/sh
+# SPDX-FileCopyrightText: 2026 LidKeep contributors
+# SPDX-License-Identifier: GPL-3.0-only
+
+set -eu
+
+[ "${3:-}" = / ] || exit 1
+. "$(/usr/bin/dirname "$0")/verify-jobs"
+bundle=/Applications/LidKeep.app
+app="$bundle/Contents/MacOS/LidKeep"
+recovery=/Library/LaunchDaemons/com.ysun.lidkeep.recovery.plist
+console_uid=$(/usr/bin/stat -f %u /dev/console)
+
+verify_previous() {
+    if [ -e "$bundle" ] || [ -L "$bundle" ]; then
+        if [ -L "$bundle" ] || [ ! -x "$app" ] ||
+            ! /usr/bin/codesign --verify --strict --deep --all-architectures -R='@LIDKEEP_REQUIREMENT@' "$bundle"
+        then
+            echo '无法确认原有 LidKeep 的签名，已保留原有安装。' >&2
+            exit 1
+        fi
+    fi
+    verify_jobs existing
+}
+
+workers_running() {
+    if /usr/bin/pgrep -U 0 -P 1 -fx '/Applications/LidKeep[.]app/Contents/MacOS/LidKeep(Engine|Recovery)' >/dev/null; then
+        return 0
+    elif [ "$?" -eq 1 ]; then
+        return 1
+    fi
+    exit 1
+}
+
+stop_previous() {
+    /bin/launchctl asuser "$console_uid" /usr/bin/sudo -H -u "#$console_uid" "$app" --stop-services
+}
+
+# A retry can find an obligation with no worker left to acknowledge it.
+# Never revive the writer to repair a partial installation.
+resume_interrupted_restoration() {
+    pending || return 0
+    # Embedded development jobs still belong to the old App's stop path.
+    [ -f "$recovery" ] || return 0
+    [ -f "$duty" ] && [ ! -L "$duty" ] || exit 1
+    writer=no
+    if registered "$engine"; then writer=yes; fi
+    if registered "$recovery_job"; then
+        # A live pair must first receive its normal shutdown request.
+        if [ "$writer" = yes ] && workers_running; then return 0; fi
+        action=start
+    else
+        action=load
+    fi
+
+    managed=$(/usr/bin/plutil -extract LidKeepInstallerManagedServices raw -expect bool -o - "$bundle/Contents/Info.plist")
+    [ "$managed" = true ] || exit 1
+    /usr/bin/codesign --verify --strict --all-architectures -R='@RECOVERY_REQUIREMENT@' "$bundle/Contents/MacOS/LidKeepRecovery"
+    if [ "$action" = load ]; then
+        /bin/launchctl bootstrap system "$recovery"
+    else
+        # No -k. A running Recovery must keep its in-flight work.
+        /bin/launchctl kickstart "$recovery_job"
+    fi
+    await_restoration
+    [ -x "$app" ] && [ -f "$recovery" ] || exit 1
+    verify_previous
+    registered "$recovery_job" || exit 1
+    if [ "$writer" = no ]; then require_absent "$engine"; fi
+    require_restored
+}
+
+verify_previous
+
+# A previously stalled recovery process can only restore sleep. Let it finish
+# its pending shutdown before asking the old App to confirm removal is safe.
+if [ -f "$recovery" ]; then
+    /bin/launchctl kill SIGCONT "$recovery_job" >/dev/null 2>&1 || true
+fi
+
+if [ -x "$app" ]; then
+    if [ "$console_uid" -eq 0 ]; then
+        echo '请登录 Mac 并退出 LidKeep 后，再运行安装。' >&2
+        exit 1
+    fi
+    resume_interrupted_restoration
+    if ! stop_previous; then
+        # An older App can try to stop a missing Engine when only Recovery
+        # is loaded. Its last disconnect lets Recovery retire. Retry once
+        # only after observing that transition, with the same checks.
+        if registered "$engine" || ! registered "$recovery_job"; then exit 1; fi
+        require_restored
+        workers_running || exit 1
+        # Last disconnect normally schedules retirement in 0.5 s.
+        remaining=10
+        while :; do
+            [ "$remaining" -gt 0 ] || exit 1
+            /bin/sleep 0.2
+            remaining=$((remaining - 1))
+            workers_running || break
+        done
+        [ -x "$app" ] || exit 1
+        verify_previous
+        require_restored
+        if registered "$engine"; then exit 1; fi
+        stop_previous
+    fi
+elif workers_running; then
+    # Finder removal can leave on-demand registrations with no old App.
+    echo 'LidKeep 正在恢复系统休眠，请稍后重试安装。' >&2
+    exit 1
+fi
+
+remove_job() {
+    if registered "$1"; then
+        # bootout can return while the worker is still handling SIGTERM.
+        # A concurrent remover can also finish first. Observe, never resubmit.
+        /bin/launchctl bootout "$1" || :
+        remaining=100
+        while registered "$1"; do
+            if [ "$remaining" -eq 0 ]; then
+                echo '后台服务尚未退出，请稍后重试安装。' >&2
+                exit 1
+            fi
+            /bin/sleep 0.2
+            remaining=$((remaining - 1))
+        done
+    fi
+}
+
+# Resolve both before mutating either. A failed query exits in registered().
+registered "$recovery_job" || :
+require_restored
+remove_job "$engine"
+verify_jobs existing
+require_absent "$engine"
+require_restored
+remove_job "$recovery_job"
+verify_jobs existing
+require_absent "$engine"
+require_absent "$recovery_job"
+require_restored

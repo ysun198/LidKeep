@@ -1,0 +1,275 @@
+# SPDX-FileCopyrightText: 2026 LidKeep contributors
+# SPDX-License-Identifier: GPL-3.0-only
+
+"""Local validation receipts, bound to their actual inputs and artifact.
+
+These receipts prevent accidental stale acceptance; they are not an attestation
+against somebody who can edit the source and the receipts themselves.
+"""
+import hashlib
+import json
+import os
+from pathlib import Path
+import platform
+import re
+import subprocess
+import tempfile
+from check_isolation import CASES as ISOLATION_CASES
+from bundle_layout import APP_ICON, EXECUTABLES, LEGAL_FILES, PROJECT, archive_update_channel
+
+ROOT = PROJECT
+QUALITY_RECEIPT = 'quality-check.json'
+RUNTIME_RECEIPT = 'runtime-check.json'
+POLICY_CASES = 5 * 18 * 4 * 2 * 80 * 216
+SPARKLE_PROBES = {'signed_feed', 'verified_swap', 'signature_rejected', 'truncated', 'untagged'}
+PROTOCOL_MUTATIONS = {
+    'missingGuardian', 'missingAck', 'skipFence', 'forgetPreference', 'revive',
+    'restoreReservation', 'skipWriteIntent', 'ignoreCancellation', 'publishAfterCancellation',
+    'rewriteAfterHandoff', 'forgetLidRequest',
+}
+ACTIVATION_CASES = {
+    'activation-cancellation': ('activation-pause', 'activation-disconnect', 'activation-expire', 'activation-foreign'),
+    'deadline-before-write': ('activation-expire',),
+    'deadline-after-write': ('activation-expire',),
+}
+PRE_ENABLE_EXITS = ('after-journal', 'after-guardian', 'after-arm', 'after-write-intent', 'after-preference')
+# Each process case needs a specific observation in addition to a restored power setting.
+PROCESS_OBSERVATIONS = {
+    **{name: ('engineExited',) for name in PRE_ENABLE_EXITS},
+    'engine-stop': ('engineStopped',),
+    'recovery-stop': ('recoveryStopped',),
+    'both-stop': ('engineStopped', 'recoveryStopped'),
+    'recovery-lock-stall': ('engineExited',),
+    'before-restore': ('engineExited',),
+    'after-switch-return': ('engineStopped', 'returnedWhileStopped', 'engineExited', 'idleReplacement'),
+    'edit-before-commit': ('sameSessionStopped', 'recoveryAppliedOldLimit', 'batterySample', 'noRelaxation', 'sameEngine'),
+    'after-restore': ('engineExited',),
+    'watchdog-pipe-close': ('watchdogRetired',),
+}
+READINESS_STEPS = (('slow', True), ('early-exit', False), ('retry-after-exit', True),
+                   ('deadline', False), ('retry-after-deadline', True))
+FAULT_CASES = (*PROCESS_OBSERVATIONS, 'watchdog-readiness', *ACTIVATION_CASES)
+FLOW_STEPS = {'duration', 'battery', 'duration-off', 'restore-policy', 'heartbeat'}
+
+
+def file_sha256(path):
+    checksum = hashlib.sha256()
+    with path.open('rb') as source:
+        for block in iter(lambda: source.read(1024 * 1024), b''):
+            checksum.update(block)
+    return checksum.hexdigest()
+
+
+def input_files(root, folders, files=()):
+    paths = [root / name for name in files]
+    paths += [p for folder in folders for p in (root / folder).rglob('*')
+              if p.is_file() and p.name != '.DS_Store' and '__pycache__' not in p.parts
+              and p.suffix not in {'.pyc', '.pyo'}]
+    return sorted(paths)
+
+
+def hashes(root, folders, files=()):
+    return {p.relative_to(root).as_posix(): file_sha256(p) for p in input_files(root, folders, files)}
+
+
+def quality_files(root=ROOT):
+    return input_files(root, ('Sources', 'Tests', 'Resources', 'script', 'packaging'),
+                       ('Package.swift', 'Package.resolved', '.swift-format', *LEGAL_FILES))
+
+
+def quality_inputs(root=ROOT):
+    inputs = {}
+    paths = quality_files(root)
+    icon = root / APP_ICON
+    if os.path.lexists(icon):
+        if icon.resolve() != root.resolve() / APP_ICON or not icon.is_file():
+            raise ValueError('Expected a local, regular App icon')
+        paths.append(icon)
+    for path in paths:
+        name = path.relative_to(root).as_posix()
+        if (path.suffix == '.sh' or name.startswith('packaging/scripts/')) and not path.stat().st_mode & 0o100:
+            raise ValueError(f'Missing script executable bit: {name}')
+        inputs[name] = file_sha256(path)
+    return inputs
+
+
+def safety_inputs(root=ROOT):
+    # Reuse a fault matrix for a UI-only change; a normal run still binds the
+    # entire final App. Protocol, native bridge and lifecycle changes invalidate it.
+    paths = hashes(root, ('Sources/LidKeepCore', 'Sources/LidKeepSystem', 'Sources/LidKeepEngine',
+                         'Sources/LidKeepRecovery', 'Sources/LidKeepValidation',
+                         'Sources/LidKeepApp/Services', 'Sources/LidKeepApp/App', 'Sources/LidKeepApp/Models',
+                         'Sources/LidKeepLauncher', 'Resources/LaunchDaemons'), ('Package.swift', 'Package.resolved'))
+    for name in ('script/validate_runtime.py', 'script/validation.py', 'script/app_bundle.py', 'script/bundle_layout.py',
+                 'script/release_signing.py', 'script/sign_sparkle_framework.py', 'script/validate_xpc.sh',
+                 'Resources/Info.plist'):
+        path = root / name
+        if path.exists(): paths[name] = file_sha256(path)
+    return paths
+
+
+def runtime_environment():
+    commands = {'macos': ['sw_vers', '-productVersion'], 'os_build': ['sw_vers', '-buildVersion'],
+                'swift_version': ['xcrun', 'swift', '--version'],
+                'sdk_version': ['xcrun', '--sdk', 'macosx', '--show-sdk-version']}
+    return {'architecture': platform.machine(),
+            **{k: subprocess.check_output(v, text=True).strip() for k, v in commands.items()}}
+
+
+def write_receipt(path, value):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.NamedTemporaryFile(mode='w', dir=path.parent, delete=False) as stream:
+        temporary = Path(stream.name)
+        try:
+            json.dump(value, stream, ensure_ascii=False, indent=2)
+            stream.write('\n')
+            stream.close()
+            os.replace(temporary, path)
+        finally: temporary.unlink(missing_ok=True)
+
+
+def read_receipt(path):
+    try: return json.loads(path.read_text())
+    except (OSError, ValueError) as error:
+        raise ValueError(f'Missing or unreadable validation: {path.name}') from error
+
+
+def require_checks(checks):
+    required = {'format', 'debug', 'isolation', 'release', 'packaging'}
+    if not required.issubset(checks) or any(checks[k].get('status') != 'passed' for k in required):
+        raise ValueError('The local quality gate is incomplete.')
+    swift = checks['debug']
+    suites = swift.get('suites', {})
+    model = swift.get('protocol_model', {})
+    if (swift != checks['release'] or not {'LidKeepCoreTests', 'LidKeepAppTests'}.issubset(suites)
+            or not re.fullmatch('[a-f0-9]{64}', swift.get('test_ids_sha256', ''))
+            or any(count <= 0 for count in suites.values()) or sum(suites.values()) != swift.get('tests')
+            or any(model.get(key, 0) <= 0 for key in ('states', 'transitions', 'recovery_paths'))
+            or swift.get('policy_cases', 0) < POLICY_CASES
+            or not PROTOCOL_MUTATIONS.issubset(swift.get('mutations', []))):
+        raise ValueError('Missing or inconsistent Debug and Release suite or model evidence.')
+    if swift.get('archive_update_channel') != archive_update_channel():
+        raise ValueError('Compiled service definitions disagree with the installer update channel.')
+    packaging = checks['packaging']
+    if (not ISOLATION_CASES.keys() <= set(checks['isolation'].get('cases', []))
+            or packaging.get('tests', 0) < len(SPARKLE_PROBES)
+            or not SPARKLE_PROBES.issubset(packaging.get('sparkle', []))):
+        raise ValueError('Missing isolation, packaging or Sparkle results.')
+
+
+def require_quality(root=ROOT, build=None):
+    receipt = read_receipt(root / 'dist' / QUALITY_RECEIPT)
+    if receipt.get('status') != 'passed' or receipt.get('inputs') != quality_inputs(root):
+        raise ValueError('Run script/check.sh for the current source and tests before distribution.')
+    require_checks(receipt.get('checks', {}))
+    if build and receipt.get('swift_version') != build.get('swift_version'):
+        raise ValueError('Quality checks and App were built with different Swift toolchains.')
+    return receipt
+
+
+def valid_activation(case, mode, result):
+    # Missing the deadline before submission must leave power untouched.
+    # Missing it in the native call must undo the write before replying.
+    opens = mode == 'activation-foreign'
+    writes = opens or case == 'deadline-after-write'
+    pause = result.get('pause_seconds')
+    return (result.get('power_write_seen') is writes and result.get('start_acknowledged') is opens
+            and result.get('paused') is True and result.get('engine_survived') is True
+            and result.get('journal_writes') == (2 if opens or case != 'activation-cancellation' else 1)
+            and (not opens or result.get('foreign_rejections') == 3)
+            and (mode == 'activation-expire' or result.get('pending_reservation') is True)
+            and (mode != 'activation-pause' or (type(pause) in (int, float) and 0 <= pause < 0.8))
+            and result.get('flag_at_reply') is opens)
+
+
+def valid_readiness(result, expected_start):
+    return (result.get('start_acknowledged') is expected_start and result.get('flag_at_reply') is expected_start
+            and result.get('paused') is True and result.get('journal_writes') == (2 if expected_start else 1)
+            and (expected_start or result.get('error') == '保护服务尚未准备好，请稍后重试。'))
+
+
+def saw_fault(name, observed):
+    return all(observed.get(event) is True for event in PROCESS_OBSERVATIONS[name])
+
+
+def complete_case(name, case):
+    if (case.get('passed') is not True or case.get('configuration') != 'debug'
+            or case.get('app_survived') is not True or not case.get('injected_sources')
+            or set(case.get('instrumented_binary_sha256', {})) != set(EXECUTABLES)):
+        return False
+    if name in ACTIVATION_CASES:
+        attempts = case.get('attempts', {})
+        return all(valid_activation(name, mode, attempts.get(mode, {})) for mode in ACTIVATION_CASES[name])
+    if name == 'watchdog-readiness':
+        attempts = case.get('attempts', [])
+        return (case.get('engine_survived') is True and len(attempts) == len(READINESS_STEPS)
+                and all(item.get('name') == label and valid_readiness(item, expected)
+                        for item, (label, expected) in zip(attempts, READINESS_STEPS)))
+    elapsed = case.get('seconds_from_request')
+    observed = case.get('observed', {})
+    return (name in PROCESS_OBSERVATIONS and saw_fault(name, observed)
+            and case.get('start_acknowledged') is (name not in PRE_ENABLE_EXITS)
+            and case.get('sleep_restored') is True
+            and type(elapsed) in (float, int) and 0 <= elapsed < (11 if name == 'recovery-lock-stall' else 14)
+            and (name != 'watchdog-pipe-close' or
+                 (case.get('engine_survived') is True and observed.get('engineExited') is False)))
+
+
+def complete_flow(flow):
+    latency = flow.get('latency', {})
+    return (flow.get('instance_unchanged') is True and set(latency) == FLOW_STEPS
+            and all(latency[step].get('samples') == 20 for step in FLOW_STEPS)
+            and flow.get('edits') == 20 * len(FLOW_STEPS))
+
+
+def complete_cycles(normal):
+    cycles = normal.get('rapid_start_pause_cycles')
+    if type(cycles) is not int or cycles < 10:
+        return False
+    expected = {'start': cycles, 'pause': cycles - 1, 'duration': cycles - 1, 'policy': cycles - 1}
+    observed = normal.get('stale_rejections')
+    return observed == expected and all(type(n) is int for n in observed.values())
+
+
+def require_runtime(root=ROOT, build=None):
+    build = build or read_receipt(root / 'dist/current-build.json')
+    receipt = read_receipt(root / 'dist' / RUNTIME_RECEIPT)
+    if build.get('configuration') != 'release' or receipt.get('status') != 'passed':
+        raise ValueError('A complete Release runtime validation is required.')
+    environment = runtime_environment()
+    if receipt.get('environment') != environment:
+        raise ValueError('Runtime validation belongs to another OS or toolchain environment.')
+    if any(build.get(k) != environment[k] for k in ('swift_version', 'sdk_version')):
+        raise ValueError('The App and runtime validation used different toolchains or SDKs.')
+    if receipt.get('inputs') != quality_inputs(root):
+        raise ValueError('Runtime validation does not match the current inputs.')
+    binaries = build.get('binary_sha256')
+    if not isinstance(binaries, dict) or set(binaries) != set(EXECUTABLES):
+        raise ValueError('The App manifest must identify all three executables.')
+    if receipt.get('binary_sha256') != binaries:
+        raise ValueError('Runtime validation does not match the current App binaries.')
+    for name, expected in binaries.items():
+        actual = file_sha256(root / 'dist/LidKeep.app/Contents/MacOS' / name)
+        if actual != expected: raise ValueError(f'The validated binary changed: {name}')
+    normal = receipt.get('normal', {})
+    lifecycle = ('passed', 'quit_from_active', 'auxiliary_client_alive', 'service_processes_stopped',
+                 'start_without_gui_rejected')
+    flow = normal.get('flow', {})
+    if (any(normal.get(key) is not True for key in lifecycle) or normal.get('quit_exit_code') != 0
+            or not complete_cycles(normal) or normal.get('idle', {}).get('seconds', 0) < 5
+            or not complete_flow(flow)
+            or receipt.get('identity_passes') != 6):
+        raise ValueError('Normal lifecycle or XPC identity validation is incomplete.')
+    faults = receipt.get('faults', {})
+    if faults.get('inputs') != safety_inputs(root) or faults.get('environment') != environment:
+        raise ValueError('Run the runtime fault matrix for the current safety implementation.')
+    cases = faults.get('cases', {})
+    if any(not complete_case(case, cases.get(case, {})) for case in FAULT_CASES):
+        raise ValueError('The runtime fault matrix is incomplete.')
+    return receipt
+
+
+def require_distribution(root=ROOT, build=None):
+    build = build or read_receipt(root / 'dist/current-build.json')
+    require_quality(root, build)
+    require_runtime(root, build)

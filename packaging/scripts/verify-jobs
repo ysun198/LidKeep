@@ -1,0 +1,80 @@
+#!/bin/sh
+# SPDX-FileCopyrightText: 2026 LidKeep contributors
+# SPDX-License-Identifier: GPL-3.0-only
+
+set -eu
+
+# The signed package carries a second copy of the payload in its private scripts
+# directory. Check the complete pair before stopping or starting either worker.
+directory=$(/usr/bin/dirname "$0")
+verify_jobs() {
+    for role in engine recovery; do
+        job="/Library/LaunchDaemons/com.ysun.lidkeep.$role.plist"
+        if [ "$1" = existing ] && [ ! -e "$job" ] && [ ! -L "$job" ]; then
+            continue
+        fi
+        if [ -f "$job" ] && [ ! -L "$job" ]; then
+            # Root-owned, with neither group nor other write permission.
+            case "$(/usr/bin/stat -f '%u:%Lp' "$job")" in
+                0:*[0145][0145]) if /usr/bin/cmp -s "$job" "$directory/$role.plist"; then continue; fi ;;
+            esac
+        fi
+        echo "无法确认 LidKeep 后台服务文件，请检查 $job。" >&2
+        exit 1
+    done
+}
+
+# Use the same observation as ManagedServices.JobRemoval. An unavailable launchd is not proof of absence.
+registered() {
+    if /bin/launchctl print "$1" >/dev/null 2>&1; then
+        return 0
+    elif [ "$?" -eq 113 ]; then
+        return 1
+    fi
+    echo '无法确认后台服务状态，请稍后重试安装。' >&2
+    exit 1
+}
+
+engine=system/com.ysun.lidkeep.engine
+recovery_job=system/com.ysun.lidkeep.recovery
+duty='/Library/Application Support/LidKeep/owned-switch'
+
+pending() {
+    [ -e "$duty" ] || [ -L "$duty" ]
+}
+
+require_restored() {
+    if pending; then
+        echo 'LidKeep 尚未确认系统休眠已恢复。' >&2
+        exit 1
+    fi
+}
+
+# Only the service can settle the journal. Wait at most the worker's
+# 20-second exit budget, then leave Recovery in place for the next attempt.
+await_restoration() {
+    remaining=100
+    while pending; do
+        if [ "$remaining" -eq 0 ] || [ ! -f "$duty" ] || [ -L "$duty" ]; then
+            require_restored
+            return
+        fi
+        /bin/sleep 0.2
+        remaining=$((remaining - 1))
+    done
+}
+
+require_absent() {
+    if registered "$1"; then
+        echo '后台服务已重新载入，请稍后重试安装。' >&2
+        exit 1
+    fi
+}
+
+# A package can also run the file check independently of either handoff.
+if [ "${0##*/}" = verify-jobs ]; then
+    case "${1:-}" in
+        existing|installed) verify_jobs "$1" ;;
+        *) exit 1 ;;
+    esac
+fi

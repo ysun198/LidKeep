@@ -1,0 +1,131 @@
+#!/usr/bin/env python3
+# SPDX-FileCopyrightText: 2026 LidKeep contributors
+# SPDX-License-Identifier: GPL-3.0-only
+
+"""Publish only the signed feed and versioned App ZIP to the update repository."""
+
+import base64
+import hashlib
+import json
+from pathlib import Path
+import subprocess
+import tempfile
+import time
+from urllib.parse import quote
+import xml.etree.ElementTree as ET
+
+from generate_update_feed import prepare_update, signed_archives, write_feed
+from export_distribution import export as export_distribution
+from source_notice import source_url
+from update_source import APPCAST_URL, ASSET_TAG, ASSET_URL_PREFIX, FEED_FILE, REPOSITORY
+from validation import file_sha256
+
+API = f'repos/{REPOSITORY}'
+
+
+def gh(*arguments, data=None, missing_ok=False):
+    result = subprocess.run(
+        ['gh', *arguments], input=data, text=True, capture_output=True, timeout=90,
+    )
+    if result.returncode:
+        if missing_ok and 'HTTP 404' in result.stderr:
+            return None
+        raise ValueError(result.stderr.strip() or result.stdout.strip())
+    return result.stdout
+
+
+def remote_feed():
+    response = gh('api', f'{API}/contents/{FEED_FILE}?ref=main', missing_ok=True)
+    if response is None:
+        return None, None
+    file = json.loads(response)
+    if file.get('encoding') != 'base64' or not file.get('sha'):
+        raise ValueError('GitHub 返回的更新清单不完整。')
+    return file['sha'], base64.b64decode(''.join(file['content'].split()), validate=True)
+
+
+def wait_for_download(url, expected_sha, seconds=330):
+    deadline = time.monotonic() + seconds
+    with tempfile.TemporaryDirectory(prefix='lidkeep-download-sample-') as directory:
+        response = Path(directory) / 'download'
+        while time.monotonic() < deadline:
+            received = subprocess.run([
+                '/usr/bin/curl', '-q', '--proto', '=https', '--fail', '--location', '--silent', '--show-error',
+                '--connect-timeout', '8', '--max-time', '30', '--header', 'Cache-Control: no-cache',
+                '--output', str(response), url,
+            ], capture_output=True)
+            if received.returncode == 0 and file_sha256(response) == expected_sha:
+                return
+            time.sleep(3)
+    raise ValueError(f'无法确认 GitHub 返回已验证的文件：{url}')
+
+
+def release_id():
+    release_api = f'{API}/releases/tags/{ASSET_TAG}'
+    response = gh('api', release_api, missing_ok=True)
+    if response is None:
+        gh('release', 'create', ASSET_TAG, '--repo', REPOSITORY, '--target', 'main',
+           '--prerelease', '--title', 'LidKeep updates', '--notes', 'Signed LidKeep App update archives.')
+        response = gh('api', release_api)
+    release = json.loads(response)
+    if release['draft']:
+        raise ValueError('LidKeep 更新资产 Release 当前为草稿。')
+    return int(release['id'])
+
+
+def release_assets(identifier):
+    pages = json.loads(gh('api', f'{API}/releases/{identifier}/assets', '--paginate', '--slurp'))
+    return {asset['name']: asset for page in pages for asset in page if asset['state'] == 'uploaded'}
+
+
+def publish_archive(archive, referenced):
+    identifier = release_id()
+    assets = release_assets(identifier)
+    if referenced - {archive.name} - assets.keys():
+        raise ValueError('GitHub 缺少更新清单引用的历史 ZIP。')
+    expected = file_sha256(archive)
+    asset = assets.get(archive.name)
+    if asset is None:
+        upload = f'https://uploads.github.com/{API}/releases/{identifier}/assets?name={quote(archive.name)}'
+        asset = json.loads(gh('api', '--hostname', 'github.com', '--method', 'POST', upload,
+                              '--header', 'Content-Type: application/zip', '--input', str(archive)))
+    if (asset['name'] != archive.name or asset['state'] != 'uploaded'
+            or asset.get('digest') != f'sha256:{expected}'):
+        raise ValueError('同名 GitHub 更新 ZIP 与本次构建不一致。')
+    wait_for_download(ASSET_URL_PREFIX + quote(archive.name), expected)
+
+
+def commit_feed(contents, sha):
+    payload = dict(message='Update signed LidKeep appcast', branch='main',
+                   content=base64.b64encode(contents).decode('ascii'))
+    if sha is not None:
+        payload['sha'] = sha
+    gh('api', '--method', 'PUT', f'{API}/contents/{FEED_FILE}', '--input', '-', data=json.dumps(payload))
+
+
+def require_published_source(stage, archive):
+    # Source publication is always a separate, deliberate operation. This
+    # read-only check must succeed before the first update-repository write.
+    source, digest = export_distribution(stage)
+    if source.name != archive.stem + '.source.zip':
+        raise ValueError('源码包版本与已验收的更新包不一致。')
+    wait_for_download(source_url(archive.stem), digest, seconds=30)
+
+
+def main():
+    with tempfile.TemporaryDirectory(prefix='lidkeep-update-publish-') as directory:
+        stage = Path(directory)
+        tool, archive, item = prepare_update(stage, reviewed=True)
+        require_published_source(stage, archive)
+        repo = json.loads(gh('api', API))
+        if repo['visibility'] != 'public' or repo['default_branch'] != 'main':
+            raise ValueError('LidKeep 的更新仓库需要提供公开的 main 更新清单。')
+        sha, previous = remote_feed()
+        feed = write_feed(stage, tool, item, previous)
+        referenced = set(signed_archives(ET.parse(feed)))
+        publish_archive(archive, referenced)
+        contents = feed.read_bytes()
+        if contents != previous:
+            commit_feed(contents, sha)
+        wait_for_download(APPCAST_URL, hashlib.sha256(contents).hexdigest())
+    print('LIDKEEP_UPDATE_PUBLISHED', APPCAST_URL)

@@ -1,0 +1,36 @@
+.build/
+dist/
+.local/
+.swiftpm/
+.codex/
+.DS_Store
+__pycache__/
+*.py[cod]
+.env
+.env.*
+*.p12
+*.p8
+*.key
+*.pem
+*.cer
+*.certSigningRequest
+*.pfx
+*.mobileprovision
+*.provisionprofile
+*.dSYM/
+*.app/
+*.pkg
+*.dmg
+
+# Local research and reference images.
+docs/references/CODE_PROOF.md
+docs/references/CONTROL_CENTER_SOURCE.md
+docs/references/conflict-toast.png
+docs/references/*.research.md
+docs/references/RELEASE_ACCEPTANCE_HISTORY.md
+
+# Official artwork is maintained independently.
+/marketing/
+
+# The corresponding-source archive includes dependency snapshots.
+/Dependencies/

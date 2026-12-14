@@ -1,0 +1,39 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<key>AssociatedBundleIdentifiers</key>
+	<array>
+		<string>com.ysun.lidkeep</string>
+	</array>
+	<key>ExitTimeOut</key>
+	<integer>20</integer>
+	<key>KeepAlive</key>
+	<dict>
+		<key>SuccessfulExit</key>
+		<false/>
+	</dict>
+	<key>Label</key>
+	<string>com.ysun.lidkeep.engine</string>
+	<key>MachServices</key>
+	<dict>
+		<key>com.ysun.lidkeep.engine</key>
+		<true/>
+	</dict>
+	<key>ProcessType</key>
+	<string>Standard</string>
+	<key>Program</key>
+	<string>/Applications/LidKeep.app/Contents/MacOS/LidKeepEngine</string>
+	<key>RunAtLoad</key>
+	<false/>
+	<key>SpawnConstraint</key>
+	<dict>
+		<key>signing-identifier</key>
+		<string>com.ysun.lidkeep.engine</string>
+		<key>team-identifier</key>
+		<string>FU7NG39K5N</string>
+	</dict>
+	<key>UserName</key>
+	<string>root</string>
+</dict>
+</plist>
