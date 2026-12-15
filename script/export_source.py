@@ -18,7 +18,7 @@ from validation import quality_files
 
 MANIFEST = 'script/source-files.txt'
 DOCUMENTS = {'.gitignore', '.gitattributes', '.github/ISSUE_TEMPLATE/bug_report.md',
-             '.github/PULL_REQUEST_TEMPLATE.md', 'README.md', 'CONTRIBUTING.md', 'SECURITY.md',
+             '.github/PULL_REQUEST_TEMPLATE.md', 'README.md', 'README.en.md', 'CONTRIBUTING.md', 'SECURITY.md',
              'docs/ACCEPTANCE.md', 'docs/ARCHITECTURE.md',
              'docs/DISTRIBUTION.md', 'docs/MAINTENANCE.md', 'docs/references/UPDATE_REMINDERS.md'}
 # Detect common accidental inclusions. The manifest and review of its contents

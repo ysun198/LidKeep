@@ -1,5 +1,7 @@
 # LidKeep
 
+**简体中文** · [English](README.en.md)
+
 LidKeep 让 Apple Silicon MacBook 在合盖后继续运行，支持电池供电和无外接显示器。系统要求 macOS 15 或更高版本。App 无需登录，安装或随系统启动后，合盖运行默认关闭。
 
 ## 使用

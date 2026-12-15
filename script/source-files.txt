@@ -9,6 +9,7 @@ LICENSE
 NOTICE
 Package.resolved
 Package.swift
+README.en.md
 README.md
 Resources/Info.plist
 Resources/LaunchDaemons/com.ysun.lidkeep.engine.plist
