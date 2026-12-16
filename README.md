@@ -1,8 +1,8 @@
-<h1 align="center"><picture><img src="https://raw.githubusercontent.com/ysun198/LidKeep/refs/tags/installer-0.33.0-194/logo.png" width="96" height="96" alt=""></picture><br>LidKeep</h1>
+<h3 align="center"><picture><img src="https://raw.githubusercontent.com/ysun198/LidKeep/edcd5367027b2d9e6e4d2e159c005ca52d37dcff/logo.png" width="96" height="96" alt=""></picture><br>LidKeep｜你去生活，工作继续</h3>
 
 <p align="center">
-  <strong>合上 MacBook，任务继续运行。</strong><br>
-  用电池也行，无需外接显示器。
+  <strong>任务持续运行，关上电脑也不停</strong><br>
+  <sub>让 MacBook 合盖不休眠，无需插电或外接屏幕</sub>
 </p>
 
 <p align="center">
@@ -14,16 +14,10 @@
 
 <p align="center">
   <picture>
-    <source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/ysun198/LidKeep/refs/tags/installer-0.33.0-194/menu-dark.png">
-    <img src="https://raw.githubusercontent.com/ysun198/LidKeep/refs/tags/installer-0.33.0-194/menu-light.png" width="608" alt="在菜单栏开启合盖运行，查看 30 分钟倒计时，再关闭合盖运行">
+    <source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/ysun198/LidKeep/edcd5367027b2d9e6e4d2e159c005ca52d37dcff/menu-dark.png">
+    <img src="https://raw.githubusercontent.com/ysun198/LidKeep/edcd5367027b2d9e6e4d2e159c005ca52d37dcff/menu-light.png" width="608" alt="在菜单栏开启合盖运行，查看 30 分钟倒计时，再关闭合盖运行">
   </picture>
 </p>
-
-### 让下载再跑半小时
-
-点菜单栏里的小电脑，选 **倒计时 → 30 分钟后**，再点 **开启合盖运行**。时间一到，Mac 就能正常休眠。
-
-用电池时，LidKeep 默认在电量降到 **20%** 时停止。你也可以自己设定停止电量，或用快捷键随时开关。
 
 > 合盖时请保持通风。放进包里前，请先关闭合盖运行，确认 Mac 已休眠。
 

@@ -1,8 +1,8 @@
-<h1 align="center"><picture><img src="https://raw.githubusercontent.com/ysun198/LidKeep/refs/tags/installer-0.33.0-194/logo.png" width="96" height="96" alt=""></picture><br>LidKeep</h1>
+<h3 align="center"><picture><img src="https://raw.githubusercontent.com/ysun198/LidKeep/edcd5367027b2d9e6e4d2e159c005ca52d37dcff/logo.png" width="96" height="96" alt=""></picture><br>LidKeep | Life calls. Work goes on.</h3>
 
 <p align="center">
-  <strong>Close the lid. Your Mac stays awake.</strong><br>
-  No charger or external display needed.
+  <strong>Close your MacBook. Tasks keep running.</strong><br>
+  <sub>No charger or external display needed.</sub>
 </p>
 
 <p align="center">
@@ -14,16 +14,10 @@
 
 <p align="center">
   <picture>
-    <source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/ysun198/LidKeep/refs/tags/installer-0.33.0-194/menu-dark.png">
-    <img src="https://raw.githubusercontent.com/ysun198/LidKeep/refs/tags/installer-0.33.0-194/menu-light.png" width="608" alt="Turning on LidKeep in the menu bar, checking a 30-minute timer and turning it off again">
+    <source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/ysun198/LidKeep/edcd5367027b2d9e6e4d2e159c005ca52d37dcff/menu-dark.png">
+    <img src="https://raw.githubusercontent.com/ysun198/LidKeep/edcd5367027b2d9e6e4d2e159c005ca52d37dcff/menu-light.png" width="608" alt="Turning on LidKeep in the menu bar, checking a 30-minute timer and turning it off again">
   </picture>
 </p>
-
-### Give a download another half hour
-
-Click the laptop in the menu bar. Choose **倒计时 → 30 分钟后** (Timer → 30 minutes), then **开启合盖运行** (Keep awake). When the timer runs out, your Mac can sleep again.
-
-On battery power, LidKeep stops at **20%** by default. You can change the cutoff or set a keyboard shortcut to toggle LidKeep anytime.
 
 > Keep your MacBook well ventilated. Before putting it in a bag, turn off LidKeep and make sure your Mac is asleep.
 
