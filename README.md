@@ -1,4 +1,4 @@
-<h3 align="center"><picture><img src="https://raw.githubusercontent.com/ysun198/LidKeep/edcd5367027b2d9e6e4d2e159c005ca52d37dcff/logo.png" width="96" height="96" alt=""></picture><br>LidKeep｜你去生活，工作继续</h3>
+<h3 align="center"><picture><img src="https://raw.githubusercontent.com/ysun198/LidKeep/a6ee761378a6c443dcfa5ce05895b3feed85b11d/logo.png" width="96" height="96" alt=""></picture><br>LidKeep｜你去生活，工作继续</h3>
 
 <p align="center">
   <strong>任务持续运行，关上电脑也不停</strong><br>
@@ -14,8 +14,8 @@
 
 <p align="center">
   <picture>
-    <source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/ysun198/LidKeep/edcd5367027b2d9e6e4d2e159c005ca52d37dcff/menu-dark.png">
-    <img src="https://raw.githubusercontent.com/ysun198/LidKeep/edcd5367027b2d9e6e4d2e159c005ca52d37dcff/menu-light.png" width="608" alt="在菜单栏开启合盖运行，查看 30 分钟倒计时，再关闭合盖运行">
+    <source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/ysun198/LidKeep/a6ee761378a6c443dcfa5ce05895b3feed85b11d/menu-dark.webp">
+    <img src="https://raw.githubusercontent.com/ysun198/LidKeep/a6ee761378a6c443dcfa5ce05895b3feed85b11d/menu-light.webp" width="608" alt="在菜单栏开启合盖运行，查看 30 分钟倒计时，再关闭合盖运行">
   </picture>
 </p>
 

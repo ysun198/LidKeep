@@ -1,4 +1,4 @@
-<h3 align="center"><picture><img src="https://raw.githubusercontent.com/ysun198/LidKeep/edcd5367027b2d9e6e4d2e159c005ca52d37dcff/logo.png" width="96" height="96" alt=""></picture><br>LidKeep | Life calls. Work goes on.</h3>
+<h3 align="center"><picture><img src="https://raw.githubusercontent.com/ysun198/LidKeep/a6ee761378a6c443dcfa5ce05895b3feed85b11d/logo.png" width="96" height="96" alt=""></picture><br>LidKeep | Life calls. Work goes on.</h3>
 
 <p align="center">
   <strong>Close your MacBook. Tasks keep running.</strong><br>
@@ -14,8 +14,8 @@
 
 <p align="center">
   <picture>
-    <source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/ysun198/LidKeep/edcd5367027b2d9e6e4d2e159c005ca52d37dcff/menu-dark.png">
-    <img src="https://raw.githubusercontent.com/ysun198/LidKeep/edcd5367027b2d9e6e4d2e159c005ca52d37dcff/menu-light.png" width="608" alt="Turning on LidKeep in the menu bar, checking a 30-minute timer and turning it off again">
+    <source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/ysun198/LidKeep/a6ee761378a6c443dcfa5ce05895b3feed85b11d/menu-dark.webp">
+    <img src="https://raw.githubusercontent.com/ysun198/LidKeep/a6ee761378a6c443dcfa5ce05895b3feed85b11d/menu-light.webp" width="608" alt="Turning on LidKeep in the menu bar, checking a 30-minute timer and turning it off again">
   </picture>
 </p>
 
