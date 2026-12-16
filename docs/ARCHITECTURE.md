@@ -1,0 +1,335 @@
+# LidKeep 的运行合同
+
+一次明确的用户开启，授予一个有边界的会话。只有当前控制台用户的 App 仍在、恢复服务独立同意、安全策略仍成立，Engine 才能持有系统的全局禁眠设置。结束会话会撤销这份许可。磁盘记录、旧回复、重新登录、唤醒或下一次启动都不能据此再开启。
+
+## 为什么选择全局设置
+
+目标同时包含电池供电、无外屏和闭盖持续运行。决定架构成本的是开关的寿命。它是系统级持久偏好，进程退出后仍可能保持。能写入它的组件必须事先安排独立恢复。
+
+| 路线 | 适用性与依据 |
+| --- | --- |
+| 公开的防空闲休眠断言 | 适合开盖后台任务。Apple 区分空闲休眠与合盖等强制休眠，KeepingYouAwake 也明确要求保持开盖。[Apple QA1340](https://developer.apple.com/library/archive/qa/qa1340/_index.html) · [KeepingYouAwake 固定版本](https://github.com/newmarcel/KeepingYouAwake/blob/2be93dd7f390b23fbca934ff3b1ac03468a80077/README.md) |
+| 按进程的合盖断言 | 系统可聚合进程请求，但 `AppliesOnLidClose` 受私有授权限制。此前本机探针未获授权。[Apple 断言实现](https://github.com/apple-oss-distributions/PowerManagement/blob/d415e45501842834a280930c3eed9186544a67f0/pmconfigd/PMAssertions.c#L2358-L2365) |
+| 直接更改内核的合盖控制位 | [XNU 的调用方](https://github.com/apple-oss-distributions/xnu/blob/main/iokit/Kernel/RootDomainUserClient.cpp#L501-L505)传入系统电源服务共用的标志。[内核实现](https://github.com/apple-oss-distributions/xnu/blob/main/iokit/Kernel/IOPMrootDomain.cpp#L4203-L4227)按位设置和清除，未提供属于本 App 的会话标识。直接更改该位仍要协调其他写入者，还会依赖内部接口。保留在方案比较中，产品不调用它 |
+| 全局禁眠 | 系统提供设置路径，内核依据全局值参与休眠决策。公开源码解释机制，具体版本的应用和恢复仍需运行观察。[Apple pmset 实现](https://github.com/apple-oss-distributions/PowerManagement/blob/d415e45501842834a280930c3eed9186544a67f0/pmset/pmset.m#L5424-L5439) · [XNU 睡眠判断](https://github.com/apple-oss-distributions/xnu/blob/main/iokit/Kernel/IOPMrootDomain.cpp#L7095-L7115) |
+| 同类产品 | MacMiniMode 的守护进程定期检查并可重设全局值。LidKeep 要求用户显式开启，并在其他程序修改控制位后退出。Amphetamine Enhancer 的独立恢复组件提供了职责拆分的先例，其公开仓库仅覆盖辅助工具。[MacMiniMode 固定源码](https://github.com/Pama-Lee/MacMiniMode/blob/da1efae7ad7afcf2dfacf6076fec97b1c1d513aa/Sources/daemon/main.swift) · [Enhancer 恢复脚本](https://github.com/x74353/Amphetamine-Enhancer/blob/20b6f4c5452bea55c7de8e57f5baa0cdd4b39d8c/Xcode%20Project/Amphetamine%20Enhancer/Scripts/amphetamine-enhancer-cdmManager.sh) |
+
+本机 macOS 27.2 SDK 的 `IOPMLib.h` 仍说明防空闲休眠时合盖可以触发睡眠，并将 `kIOPMAssertionTypePreventSystemSleep` 标为不受支持。公开源码只说明公开版本中的实现。内部接口、某个返回值或一次开盖实测都不能保证真实合盖效果。
+
+实现只在获取归属时写一次 true。系统没有为不同 App 排定优先级。LidKeep 要求一次会话独占控制权，能预先识别的冲突在取得归属前拒绝。运行中失去控制就撤销。将来若有可在目标硬件上使用、进程退出时操作系统会收回的公开合盖接口，应重新评估持久日志和独立恢复进程的必要性。
+
+### 为什么保留独立恢复
+
+普通防空闲断言不能保证电池供电时的闭盖任务。[Apple 对睡眠原因的说明](https://developer.apple.com/library/archive/qa/qa1340/_index.html)将合盖列为强制休眠。全局开关可以满足更广的使用场景，代价是必须承担进程退出后的恢复责任。[pmset 的持久化路径](https://github.com/apple-oss-distributions/PowerManagement/blob/d415e45501842834a280930c3eed9186544a67f0/pmset/pmset.m#L740-L745)先写系统偏好，再由系统传给内核。偏好写入成功与内核控制位生效可能发生在不同时间。读取到 false 并不能免除已发起写入的恢复义务。
+
+由同一个进程写入并自救，无法处理它本身停顿或退出。独立 Recovery 能处理进程退出、会话过期与重启遗留。两服务同时停顿，或其中一个长时间占有事务锁时，需要一条不依赖两者继续执行的恢复路径。会话看门狗只保护一次接管，先阻止旧写入者继续运行，再结清恢复义务。它不能续建会话。额外进程、分阶段持锁和交接回执是这项保证的直接成本。验收中的 `both-stop`、`recovery-lock-stall` 与 `watchdog-pipe-close` 分别检查两种停顿和正常退出时的误杀风险。
+
+[系统适配层](../Sources/LidKeepSystem/Power/SystemPower.swift)在运行时查找 `IOPMSetSystemPowerSetting`。本次使用的 macOS 27.2 SDK 公开 `IOPMLib.h` 未声明这个接口。符号不可用时拒绝开启。若改为启动 `pmset` 子进程执行开启，即使终止了 Engine，子进程也可能在失去许可后才完成写入，还需要额外追踪写入身份。现有实现在 Engine 内直接提交，只有恢复为 false 失败时才调用 `pmset`。此选择依赖目标系统的实测。原生调用开始后不能原子取消，若确认时请求已经失效，必须先撤销设置或保留待恢复义务，并拒绝报告开启成功。独立程序恰好写入相同值的情况仍然无法归属。
+
+### 冲突从哪里识别
+
+菜单、全局快捷键和状态查询共用同一套判断。优先使用可归属到进程的实际请求。对于 macOS 只记录开关值的路径，另识别有证据表明会干预他人会话的运行程序。
+
+| 可观察的证据 | 决策和用户提示 |
+| --- | --- |
+| powerd 报告有效且显式适用于合盖的活动请求 | 用公开的 `IOPMCopyAssertionsByProcess` 读取系统按所有者 PID 分组的快照。排除已关闭或已被系统挂起的请求，再核对布尔属性 `AppliesOnLidClose` 及 powerd 在 Apple Silicon 上实际计入合盖策略的类型。按有效类型匹配，兼容只返回请求类型的记录。从仍在运行的 App 取得名称。相同应用归并，提示「请先退出 XX。」有多个可识别应用时合并名称。只有匿名请求时提示「请稍后重试。」断言描述和“代表其他 PID”字段不用于点名。[Apple 分组接口实现](https://github.com/apple-oss-distributions/IOKitUser/blob/323ead896d04424f87184d8f6ff0cce811aab106/pwr_mgt.subproj/IOPMAssertions.c#L3204-L3294) · [powerd 的合盖判定](https://github.com/apple-oss-distributions/PowerManagement/blob/d415e45501842834a280930c3eed9186544a67f0/pmconfigd/PMAssertions.c#L1389-L1431) · [断言挂起](https://github.com/apple-oss-distributions/PowerManagement/blob/d415e45501842834a280930c3eed9186544a67f0/pmconfigd/PMAssertions.c#L4549-L4572) |
+| macOS 的接电提示 | 将 Apple 签名的 PowerChime 持有的 `com.apple.chimeOnAttach` 亮屏请求视为系统接电反馈。核对系统枚举的拥有者、签名标识和有效请求类型。其他拥有者的同名请求和该进程持有的其他合盖请求照常判定 |
+| 正在运行的 UU 远程或 Sleepless | 这类程序能操作其他进程设下的全局值，可能在 LidKeep 开启以后才首次写入。桌面端按运行中的产品身份预检。UU 4.48.1（633）与 4.48.3（635）已有实机证据。Sleepless 源码显示它反复读取全局状态，并会在电池触及阈值或进入低电量模式时清除禁眠。[Sleepless 的状态同步](https://github.com/thisissyu/sleepless/blob/edc3740bc2300a0cf19aa7b62315f91a2a09060a/App.swift#L515-L520) · [电池处理](https://github.com/thisissyu/sleepless/blob/edc3740bc2300a0cf19aa7b62315f91a2a09060a/App.swift#L622-L638) |
+| Mac mini Mode 的标准启动定义、参数和实际运行的 root 守护进程 | 提示「请先停用 Mac mini Mode。」其菜单的「退出」仅结束菜单进程，独立服务仍会周期性校正开关。只运行菜单或仅安装均可通过预检。[菜单退出实现](https://github.com/Pama-Lee/MacMiniMode/blob/da1efae7ad7afcf2dfacf6076fec97b1c1d513aa/Sources/menubar/main.swift#L104) · [服务定义](https://github.com/Pama-Lee/MacMiniMode/blob/da1efae7ad7afcf2dfacf6076fec97b1c1d513aa/Resources/com.macminimode.daemon.plist) |
+| 无 LidKeep 归属时，系统禁眠已打开，或运行中全局值被外部清除 | 挡住开启或结束本次会话。确认全局禁眠已打开且无法归属时，提示「请先恢复系统休眠。」证据已经消失时只提示重试。未登记的工具如果还没有写入，也没有登记合盖请求，首次写入前无法提前点名。写入相同值亦可能无可见变化。[Apple 全局设置实现](https://github.com/apple-oss-distributions/PowerManagement/blob/d415e45501842834a280930c3eed9186544a67f0/pmset/pmset.m#L5424-L5439) |
+| 当前断言表或系统开关无法确认 | 拒绝接管，提示稍后重试。若已经发现具体控制器，则优先显示可执行的解决动作 |
+
+普通 `caffeinate -i`、保持显示器点亮、网络传输、没有合盖标记的 `PreventSystemSleep` 和系统显示器插拔标记均可与 LidKeep 共存。单一断言的兼容性依据系统公开的类型和有效属性判定。具有私有授权的进程可以提出真正的合盖请求，LidKeep 使用公开的只读接口查询这些记录。[Apple 的属性定义](https://github.com/apple-oss-distributions/IOKitUser/blob/323ead896d04424f87184d8f6ff0cce811aab106/pwr_mgt.subproj/IOPMLibPrivate.h#L667-L686)
+
+每次显式开启都重新采样。App 通过签名存活连接报告桌面许可，Recovery 在给出新鲜证明、接管和每次续期时独立查 powerd。已有进程中途增加请求也能撤销当前代次，随后释放的旧请求不能重新开启。多桌面连接取共同许可，按每条连接的递增序号屏蔽晚到的报告。健康查询和退出仍然可用。正常空闲没有扫描定时器。桌面只监听已核实控制器的启停，并复用现有活动心跳。
+
+## 状态与所有者
+
+| 所有者 | 状态或数据 | 它可以决定的事 |
+| --- | --- | --- |
+| Core 的 `EngineLease`、`SessionTiming` | 不可变的代次、签发顺序、启动标识、会话、用户和写入进程。时长只能为不限时或通过校验的倒计时 | 计算截止时间、核对身份和编辑前后合同。Engine 与 Recovery 使用同一份判定规则，各自读取时钟、电源和控制台用户 |
+| `EngineController` | 空闲、等待开启确认、等待接电、准备变更、已应用、正在恢复。准备变更持有候选合同及其物理归属 | 唯一能提交系统禁眠。当前状态持有唯一命令所有者。准备阶段的快照只发布已确认合同，完成后才发布候选合同 |
+| `PowerChangeObserver` | 两服务各自记录正在进行的电源切换或最近一次开放的连续时钟时间 | 两服务按发出时间检查请求是否属于本次唤醒。本地续期也等切换完成。迟到的清理回调无法开放后一次休眠 |
+| RecoveryController | 生命周期为启动、就绪、启动中收到退出、退出。许可为无、有效、已撤销。有效许可记住接管标识，等待接电时可为空。只有尚未确认提交的编辑同时保留原合同及编辑标识。记录观察分为无、待核对、待授权预约、已授权预约、可能已写入和待恢复 | 独立决定许可是否还有效。首次启动、重试及启动期间收到睡眠或退出，都先阻止旧写入者，再恢复。撤销保留写入者及首个原因，旧代次不能越过有限诊断历史重新取权 |
+| 会话看门狗 | 启动准备、持锁保护、正常解除或独立恢复 | 启动时校验父进程身份和本次接管后取得启用锁。准备期未确认则退出。进入保护后遇到管道关闭、期限已过或续期无效，先核对同一次接管的结束回执。已结清则退出。义务仍在或无法确认时，先终止原写入者，再处理需要恢复的系统设置 |
+| `RootStore` 与恢复证据 | 无记录、预约、可能已写入、已交还开关、已处理电源但尚未释放记录、结清或无法验证。结清可表示等待接电或会话终止 | 记录一次接管还需做什么。Engine、Recovery 和看门狗共用同一判定。任何回执都不能建立会话 |
+| XPC 连接、健康请求和定时调度 | 连接存活、查询或确认在途、回复或超时。调度只保留最早截止时间和活动期采样 | 报告实况与触发重新检查。传输完成、计时器和重试没有开启权限 |
+| Recovery 的 App 生命周期 | 接受当前控制台客户端、唯一所有者已申请卸载、正在结束进程或移除安装 | 失去当前控制台 App 时立即撤销已有许可，随后安排恢复。退出进程的宽限期只影响收尾。卸载在原有附着上封闭新请求 |
+| [ServiceChannel](../Sources/LidKeepApp/Services/ServiceChannel.swift) | 每条 XPC 通道各自只有未连接、等待确认或已就绪。连接及其标识一起更换 | 过期的确认和断连回调无权改变新连接。请求失败与系统断开只通知一次。主动关闭不触发重连。服务明确拒绝请求时保留连接 |
+| [ServiceMaintenance](../Sources/LidKeepApp/Services/ServiceMaintenance.swift) | 当前读取、桌面许可上报、断线后的下一次尝试。它们只在对应的连接生命周期里有效 | 同类刷新合并。失联时让旧任务立即失效。仅在 App 允许时重连，不能重新发出用户命令 |
+| [EngineObservations](../Sources/LidKeepApp/Models/EngineObservations.swift) | 服务未就绪、等待授权、连接中、持有已确认快照。连接中暂存同一实例的最新推送 | 首次回复后才可操作。每条已确认连接只认一个服务实例。按修订处理重复和晚到的结果。目标消失、改变或服务更换时废弃旧手势 |
+| AppState 的命令 | 可操作、正在执行、重启预约、退出中。AppKit 单独持有系统的退出应答 | 菜单、快捷键、设置、更新与卸载共用入口。重启或退出使此前的快捷键手势失效 |
+| 安装与注册 | 已安装、缺失、不完整或等待系统授权。Recovery 应用附着、launchd 和安装器各自提供状态 | 两份[安装原件](../Resources/LaunchDaemons)同时决定安装内容、允许清理的文件和更新频道。App 只在这一对文件齐全且匹配时按已安装处理。[Recovery](../Sources/LidKeepSystem/Services/ManagedServices.swift) 遇到任何未知文件会保留整组。包替换会使旧进程身份失效 |
+| 偏好、快捷键、提示与更新 | 本地偏好及输入草稿，按下与松开，中断记录的待提示状态，Sparkle 下载与可安装状态，卡片展示和关闭 | 只产生用户请求或展示结果。`SessionPresentation` 提供运行状态，内部原因保留给诊断。只有 Sparkle 能确认更新已经可以安装 |
+| 构建和分发 | 本地构建与验收、Apple 公证与装订、更新资产和签名清单发布 | 回执绑定对应输入和产物。GitHub 清单在对应 ZIP 可取且摘要一致后推进 |
+
+### 接口如何限制状态
+
+[命令中的整数](../Sources/LidKeepCore/EngineCommand.swift)分别由两个值类型约束。自动关闭只接受 0 或 1–1440 分钟，停止电量只接受 20–99。菜单输入和偏好在进入命令前转换。外来请求、恢复许可与快照的解码也必须经过同一构造器。合法值沿用协议中的整数表示。非法消息整体拒绝，避免把错误时长解释为无限期。关闭倒计时时保留的上次选择只由 App 保存。
+
+关闭用「没有会话」表示。进入运行策略的合同一定携带 `SessionTiming` 和 `BatteryPolicy`。不限时无需截止时间，倒计时从经过校验的起点和分钟数计算唯一截止时间，生效区间为左闭右开。菜单和诊断使用的 `KeepMode` 只描述结果。策略入口只会返回继续运行、等待接电或结束。
+
+生产入口用同一组真实时钟、系统电源与已认证的 Recovery 连接创建控制器。原始开关写入、恢复记录的创建与结清、看门狗构造及替换确认回调都留在 `LidKeepSystem` 模块内。单元测试使用 `@testable` 注入替身。编译检查同时覆盖抽象接口和具体类型，包含已经切换到服务 actor 的调用者。这是源码依赖约束。运行时身份由系统签名、进程归属和 XPC 准入另行核验。
+
+### 快照和输出
+
+[XPC 协议](../Sources/LidKeepCore/IPC.swift)第 6 版用 `EngineSnapshot.Control` 区分空闲、切换中和已提交会话。每次进入空闲都生成新标识。切换中没有操作目标。已提交会话同时携带代次、计时、电池策略和应用标记。编辑等待确认时仍显示原合同。系统控制位、归属与会话许可各自有真实来源。判定正在禁眠须同时满足会话已应用、仍有归属、系统开关为真。
+
+[策略](../Sources/LidKeepCore/Policy.swift)只产生运行、等待接电、结束三种结果。只有结束携带 `StopReason`。等待接电允许原会话稍后继续，不能用作撤销原因。健康检查把代次与停止原因合成一份 `SessionRevocation`，只有两项都缺席才表示未报告撤销。接收方不会拿残缺的撤销记录续期。Recovery 使用同一套判定处理持锁核对和锁忙时的写入者检查。只有取得锁并核对记录后才能结清义务。
+
+模式、时长、截止时间和剩余秒数都从同一份会话和采样时刻派生。`--status` 继续输出原有的扁平字段供诊断，传输解码不会从这些派生字段反推许可。App、Engine、Recovery 作为同一包更换，旧协议不能作为当前 App 的就绪依据。[EngineRuntime](../Sources/LidKeepEngine/EngineRuntime.swift) 比较快照内容时忽略采样时间、心跳年龄和计数器。状态改变时，同一份编码数据用于推送和回复。重新计时即便分钟数相同也会改变内容。
+
+### 用户意图的有效范围
+
+按下快捷键时看到关闭，松开时也看到关闭，中间仍可能已经运行并结束过一次。只比较开关或可选的会话代次会把两个空闲期当成同一个。每次收到的快照修订也不适合充当操作目标，因为普通心跳会使修订递增。
+
+- App 在生成菜单动作或按键按下时记住本地操作顺序和观察是否连续。新操作、重启预约、断连、失去可操作状态或换会话使手势失效。同一会话的计时更新、等待接电和恢复供电不打断手势。
+- 派发任务前确定目标和期限。任务执行时、桌面检查返回后再次核对。请求发出后，合法的结果推送可能先于回复到达。此时按服务实例和修订接收结果，不能再要求目标仍旧相同。[Apple 关于 actor 重入的说明](https://developer.apple.com/videos/play/wwdc2021/10133/)解释了为什么跨越挂起点需要重新验证状态。
+- [请求](../Sources/LidKeepCore/EngineCommand.swift)在创建和解码时共用一条规则。开启须有空闲标识，编辑和手动关闭须有会话代次。查询、心跳与退出清理才可作用于当前状态。App 将退出清理单独命名为 `shutdown`，沿用第 6 版协议的 `pause` 与 `current` 组合。没有操作目标的旧请求和互相矛盾的组合都无法进入服务调度。
+- 请求的形状合格仍可能已过期。Engine 在串行执行器上核对调用者、期限和目标身份。过时的空闲标识不能开启下一次运行，旧代次不能编辑或结束新会话。校验到本次空闲后直接开始接管，重复开启不再兼任刷新操作。定时到期和状态刷新由已有的时钟和观察路径处理。
+- [运行许可](../Sources/LidKeepCore/Lease.swift)创建时自行生成 UUID，按值编辑保留原标识。Recovery 收到许可时直接按 UUID 解码。第 6 版消息中的字段仍是 `generation` 字符串。旧恢复记录仍按原始标识读取，以便处理上一版留下的恢复义务。
+- 诊断输出沿用 `awake`、`battery` 等字符串和扁平字段。还没有已提交会话时，兼容字段 `mode` 可能为 `paused`。确认退出、移除服务及验证安装均使用 `isIdle`，要求真正空闲且已经交还归属。外部工具持有全局设置时仍需单独核对归属。
+
+### 编辑结束时保留什么
+
+用户把 30 分钟改成 75 分钟，后台刚确认就自动关闭。此时画面应显示关闭，下次选择仍应为 75 分钟。若后来又提交了 45 分钟，迟到的 75 分钟就不能再改写偏好。两次编辑属于同一会话，停止原因也可能相同。
+
+[Engine](../Sources/LidKeepSystem/Session/EngineController.swift) 只在[提交成功](#两个服务何时改用新设置)后将本次编号放入快照的可选字段 `committedEdit`。它与 Recovery 观察的提交标识来自同一次写入。准备中沿用上次提交，自动接管、心跳、恢复及停止保留该值。下次提交替换它，接受新的开启请求时先清空，即使这次开启最终失败。重启不从磁盘重建。空闲快照不保存设置，编号不给调用方任何控制权限。没有增加文件、请求或用户可见状态。
+
+[Swift 对 actor 调度的说明](https://github.com/swiftlang/swift-evolution/blob/main/proposals/0306-actors.md)指出，串行处理不保证按等待顺序执行。[观察顺序与偏好](../Sources/LidKeepApp/Models/EngineObservations.swift)分别回答两个问题。哪个状态更新，按服务实例和修订号判断。哪些设置可以补回，按[用户选择](../Sources/LidKeepApp/Models/RunOptions.swift)、会话和提交编号判断。诊断历史不参与保存偏好。
+
+| 收到的消息 | 菜单和下次使用的设置 |
+| --- | --- |
+| 当前有运行中的会话 | 以最新快照为准。关闭倒计时后，只有相应的编辑回复能补回本机记住的时长 |
+| 已提交的回复晚于恢复或停止通知 | 回复中的会话要匹配原操作，两条消息还要带有相同且非空的提交编号。只补回已提交的设置，画面和操作目标保持最新 |
+| 编辑回复本身已是空闲 | 正常到时或达到停止电量、没有错误且仍处在同一空闲期时，记住这次明确选择。它只供下次使用 |
+| 保护失联、过热、取消或其他中断 | 沿用已确认的设置。错误文字为空也不能证明提交成功 |
+| 旧服务没提供编号、已断线或被更新操作取代 | 已观察到的运行设置仍有效。缺少证明时放弃用迟到回复补写，不重发命令 |
+
+[Apple 对 XPC 中断的说明](https://developer.apple.com/documentation/foundation/nsxpcconnection/interruptionhandler)允许下一次发送重建连接，连接对象的身份不足以证明后台进程未变。首次连接时可缓存推送，查询回复到达后只比较同一实例内的修订号。已确认的连接收到其他实例的消息时，收回操作入口并重连。[时序实验与反例](ACCEPTANCE.md#编辑结果和消息次序)
+
+### 开启、编辑和结束
+
+1. App 在用户触发开启时记录连续时钟和 8 秒截止时间。桌面预检、主线程等待和 XPC 往返都消耗同一份时间。Engine 校验控制台用户、安装、连接和命令归属。显式开启在等待 Recovery 前就占据唯一请求位置。其他连接的开启、编辑或暂停无权改变它。截止时间随原请求穿过 XPC、接管预约和独立确认。
+2. Engine 持事务锁写入有期限的接管预约，释放事务锁后等待看门狗和 Recovery。看门狗取得启用锁。Recovery 单独持事务锁核对接管标识、写入者和自己的最新电源读数。等待接电可以登记会话。即使确认期间恰好接电，没有匹配的预约也不会获得写入许可。每次尝试都有独立的阶段。新的接管先持有预约，取得看门狗后才能申请 Recovery 确认。确认返回后才进入提交。申请途中旧看门狗回复和提交后的重复确认都无权推进状态。等待接电和已有接管的编辑无需创建新看门狗。暂停、后到命令和接管失效均可在确认到来前撤销尝试。
+3. Engine 收到独立确认后核对接管记录、授权和电源。写入意图落盘后、系统确认开关后，均使用同一套判定重新检查请求期限、连接、看门狗和实时电源。写入前要看到开关关闭，写入后要看到开启。前者失败时 Engine 确知尚未调用系统，可结清预约。后者失败时必须先恢复，并在恢复失败时保留义务。完成核对才进入运行态。仅接电策略遇到拔电时可转入等待，后续接电使用新接管标识，保留原会话和倒计时。
+4. 只有空闲状态接受显式开启。旧空闲标识在进入下一阶段后立即失效。更改电池策略保留截止时间，更改时长从当前时刻重新计时。Engine 将自动接管、显式开启和编辑分开。后两者持有用户应答，只有编辑持有原许可，候选许可由它按值改出。编辑等待独立确认时保留原有显示和看门狗期限。两服务按[同一规则](../Sources/LidKeepCore/Lease.swift)决定结果和下一次检查时间，取旧许可与候选许可中最早失效的条件，包含各自的客户端心跳、Engine 心跳和倒计时。新心跳不能单方面延长旧许可。
+5. 所有者关闭、断连或系统休眠先在内存撤销许可，再取事务锁恢复。预约尚未进入写入阶段时直接结清。可能写入且没有交还证明时，提交持久 false 并确认实际控制位，记下已交还开关。随后核对是否仍需请求合盖休眠。两步都完成才能原子移动记录。中断后只继续没有完成证明的步骤。
+
+Engine 先读电源与归属，再读取唤醒时钟和连续时钟。旧设置与候选设置用同一个时刻判断。第一次校验修改请求时原设置来自本次请求，等待确认后来自同一份保存的上下文。只读快照在读完状态后计算剩余时间，本身不触发写入。定时器已经归零但尚未确认停止时，菜单等待服务报告结果。
+
+### 两个服务何时改用新设置
+
+例如用户把停止电量从 50% 调到 20%。Recovery 批准后、Engine 收到回复前，只有 Recovery 观察到瞬间拔电，电量恰好是 50%。这时必须按原设置结束。如果 Engine 已经提交，之后的同一读数应当允许运行。把批准当成提交会过早解除保护，等下次心跳才解除又可能让已经取消的倒计时误停。
+
+- Engine 对每次编辑分配独立 UUID。同一会话、同一次接管、甚至相同的新设置都可能对应多次编辑。[保护服务](../Sources/LidKeepSystem/Session/RecoveryController.swift)同一时刻只保留一个待提交提议。提交前，不接受其他编辑或用心跳替代提交。沿用现有接管时，新旧设置必须都允许继续。等待接电时可以按新设置申请一次独立接管。两种情况下，原会话的结束条件都有效。
+- [Engine](../Sources/LidKeepSystem/Session/EngineController.swift)在最终复核通过后、释放事务锁和回复前公布编辑标识。结果仍在等待接电也要公布。公布失败则结束会话并进入原有恢复流程。普通开启、自动接管和续期无需写入。Recovery 在下次检查、心跳或新审批时只认本次标识。提前安排的旧检查可以唤醒一次，但不能直接决定结束。
+- [RootStore](../Sources/LidKeepSystem/Session/RootStore.swift)复用已有的 `state.lock`。写入者持有 [flock](https://developer.apple.com/library/archive/documentation/System/Conceptual/ManPages_iPhoneOS/man2/flock.2.html)，Recovery 在锁忙时仍可读取。只有内存中已批准的一条提议能消费该记录。审批时拒绝已经存在的编号。重启后只处理恢复义务，不从文件重建运行许可。
+- **读满 16 字节也可能读到半次提交。** [Darwin 允许短写](https://github.com/apple-oss-distributions/xnu/blob/main/bsd/vfs/vfs_vnops.c#L1296-L1333)。直接覆盖 UUID 时，旧值的末尾可能碰巧与新值相同。Engine 先用 [pwrite](https://developer.apple.com/library/archive/documentation/System/Conceptual/ManPages_iPhoneOS/man2/pwrite.2.html) 在偏移 15 写入目标末字节按位取反的值，成功后再从偏移 0 写入整个编号。第一步失败不继续。第二步只写入前 0 至 15 字节时，末字节必然不匹配。固定写零对末字节为零的编号无效。[三种方案的对照](ACCEPTANCE.md#写入失败时保护服务看见了什么)覆盖这两步之间的停顿和第二步的短写。
+- 确认只占原来的 16 字节，无需新增文件、持久化同步或第三次 XPC 往返。保留原限制直到读到完整、相符的编号。此规则仅用于一次编辑的单个写入者。后面的电源回执记录已经发生的操作，多个进程可确认同一件事，不能先抹掉另一进程已写好的证明。
+- 锁忙时 Recovery 仍须判断是否需要终止停滞的写入者。先读取实际控制位，再看提交记录，最后读取两个时钟。若提交恰在系统读取中完成，可以按新设置判断。无锁检查无法把外部系统、文件和进程调度合成一个原子操作。
+- [内部授权消息](../Sources/LidKeepCore/EngineCommand.swift)把必填的 `lease` 键改为 `proposedLease`。只添加可选标识会被旧解码器忽略。新旧服务混用时首次授权即失败，需配套替换两服务。App 的第 6 版命令、持久恢复记录和可见状态不变。
+
+### 确认编辑时拔掉充电器
+
+已有禁眠和保存新设置有不同的条件。例子是用户原来只允许接电运行，在开启电池运行的确认返回前拔掉了充电器。
+
+- [IOKit 的电源通知](https://github.com/apple-oss-distributions/IOKitUser/blob/323ead896d04424f87184d8f6ff0cce811aab106/ps.subproj/IOPowerSources.h#L289-L317)驱动日常采样。审批和提交各自读取电源，不假定下一条通知会先到。Engine 进入提交时仍保留接管阶段，区分等待、申请和已生效。Recovery 在审批时核对同一接管的记录，和定期检查共用结清流程。
+- 运行中的禁眠必须同时满足原设置和候选设置。如果需要等待接电，Engine 或 Recovery 先交还开关，Engine 在确认结清后解除看门狗。低电量、计时到期等结束条件优先。尚未禁眠的等待会话可以申请允许电池运行。
+- 仍在等待确认的编辑保留原会话、新设置和一次回复机会。旧设置继续显示，物理状态已切换为等待。迟到的批准只能保存设置。即使已重新接电，下一次禁眠也必须重新取得接管记录、看门狗和独立确认。
+- Recovery 的有效许可记住最近批准的接管标识。心跳只续期。已经解除接管时，只有该标识及同一会话的等待回执同时匹配，才允许完成这次编辑，随后消耗该标识。磁盘回执不能单独给出许可。撤销、重启、其他预约和重复回复都不能再使用它。
+- 菜单仅在确实没有接电且已确认设置要求接电时显示充电提示。其他等待重新接管的情况沿用「正在切换…」。
+
+已经生效的接管由[同一套规则](../Sources/LidKeepCore/Policy.swift)判断。下表中假定用户、时限、热状态和电量均符合条件。两个服务在各自的决策点使用各自采到的值。开关归属与结清结果在事务锁内核对。锁忙时的独立检查只决定是否应阻止写入者继续。
+
+| 当前证据 | 处理 | 接回电源 |
+| --- | --- | --- |
+| 原接管仍在，开关为真，两份设置均允许 | 沿用原接管 | 不重复写入 |
+| 原接管仍在，开关为真，至少一份设置要求接电 | 先看到限制的服务交还开关，保存等待回执。Recovery 在回复前完成这一步 | 会话仍有效时可按已确认设置重新申请 |
+| 原接管仍在，开关被清除或读数未知 | 结束会话并履行恢复责任。即使同时拔电，也不能进入等待 | 需用户重新开启 |
+| 同一次接管已有等待回执 | 旧接管已结清，开关关闭是预期结果。收回旧看门狗，不能把回执当作新授权 | 需要新的接管标识和独立确认 |
+
+对应回归见[编辑期间断电](../Tests/LidKeepCoreTests/ActivationInterleavingTests.swift)、[授权与撤销](../Tests/LidKeepCoreTests/RecoveryStateTests.swift)和[菜单投影](../Tests/LidKeepAppTests/AppStateTests.swift)。
+
+### Recovery 如何判断一份预约
+
+用户在等待接电时允许电池运行，Engine 会在同一会话内申请新的接管。此时旧许可仍处于等待接电。Recovery 可能在新申请到达前检查到预约。用「等待接电」直接处理这份新预约会提前将它清掉，用户的修改随即失败。[恢复控制器](../Sources/LidKeepSystem/Session/RecoveryController.swift) 按当前接管的阶段处理。
+
+| 当前证据 | 能决定的事 | 再检查的条件 |
+| --- | --- | --- |
+| 只看到了待授权预约 | 保留预约到截止时间。旧许可到期、热保护、失去用户或主动撤销仍可停止。仅处于等待接电时保留旧许可。没有收到允许写入的回复，Engine 无权提交 | 预约、旧许可或恢复重试最早到期。重复检查不延长预约。仅看过这份预约又失去记录时，不能据此改动系统 |
+| 已授权，写入意图尚未落盘 | 核对该次接管与已批准的许可，电源改变可以提前撤销授权。确定没有写入时只结清记录 | 同时考虑预约和已批准许可的期限。授权之后丢失记录且没有结束回执时，需要考虑可能已经写入 |
+| 同一次接管已经有写入意图 | 从这里开始承担物理恢复责任，不能继续把预约到期当成会话到期。实际设置、写入者和许可共同决定能否维持运行 | 按许可检查。即使事务锁忙，确认同一次写入意图后也可移除预约的检查期限。任何已开始的恢复仍要完成 |
+| 已交还全局开关 | 不再写开关。若没有电源处理完成的证明，值为 false 时先确认[本次休眠请求仍然有效](#归还开关后何时请求休眠)，再复查合盖状态。若已变回 true，尊重新的控制者 | 读数未知或请求失败时保留余下的义务。重试和重启均重新核对回执 |
+| 同一次接管已有电源处理完成的证明 | 不再请求休眠。持事务锁的服务按原有规则释放记录 | 电源处理完毕不能恢复会话，也不能代替释放记录 |
+| 当次接管有对应结束回执 | 接受「等待接电」或「会话结束」的结清结果 | 不再为这个接管写入。没有待办、许可或预约时停止轮询 |
+
+Engine 与 Recovery 都调用 [LeaseRules](../Sources/LidKeepCore/Lease.swift) 计算同一许可的剩余时长。客户端和 Engine 心跳各自使用唤醒时间，倒计时和预约使用包含睡眠的连续时间。各自在本时钟里做差，然后取最小值。Recovery 在系统设置读取完成后才取时钟，持锁和锁忙路径共同使用同一份采样与判断。[XNU 时钟定义](https://github.com/apple-oss-distributions/xnu/blob/xnu-11215.1.10/osfmk/mach/mach_time.h#L55-L62) · [Apple 关于减少定时唤醒的说明](https://developer.apple.com/library/archive/documentation/Performance/Conceptual/power_efficiency_guidelines_osx/Timers.html)
+
+### 为什么交还开关和请求休眠分两步
+
+合盖休眠请求失败时，其他应用可能已接管刚交还的开关。重放整个恢复过程会清掉对方的设置。反过来，仅凭一次 false 就省略恢复，也可能遗漏已写入却还未生效的偏好。[Apple 的偏好实现](https://github.com/apple-oss-distributions/IOKitUser/blob/323ead896d04424f87184d8f6ff0cce811aab106/pwr_mgt.subproj/IOPMEnergyPrefs.c#L1480-L1534)先同步偏好再通知，[pmset 的状态读取](https://github.com/apple-oss-distributions/PowerManagement/blob/d415e45501842834a280930c3eed9186544a67f0/pmset/pmset.m#L1107-L1117)读取这个持久偏好。LidKeep 另从 [IORegistry](../Sources/LidKeepSystem/Power/SystemPower.swift) 读取内核当时的控制位。
+
+[恢复流程](../Sources/LidKeepSystem/Session/SleepRestoration.swift)和[存储层](../Sources/LidKeepSystem/Session/RootStore.swift)按同一次会话代次和接管标识核对三种事实。它们不能互相替代。
+
+| 已经完成的动作 | 证明和下一步 |
+| --- | --- |
+| 全局开关已交还 | 在本次接管记录的 `com.ysun.lidkeep.power.returned` 属性写入证明。还须判断是否需要请求休眠 |
+| 电源处理完成，但暂时不能释放记录 | 看门狗无权释放记录，或持锁者无法完成改名时，在同一记录的 `com.ysun.lidkeep.power.settled` 属性写入证明。系统接受请求、开盖取消、其他应用接手或原先的清醒时段已结束，都能结束这一步。失败或状态不明不能写入。迟到的开关回执无法覆盖这项证明 |
+| 事务结清 | 只有事务锁持有者能把 `owned-switch` 原子改名为 `waiting-switch-…` 或 `restored-switch-…`。正常关闭直接走这一步，省去单独的电源完成记录。安装器仍从 `owned-switch` 判断有无待办 |
+
+只记录开关的归还会有一个问题。看门狗可能已经决定不休眠，服务恢复后却用几秒后的盖子状态重新发出旧请求。单补一份完成记录也有问题，两个进程可以在记录出现前同时开始操作。
+
+因此，开关的归还不等待休眠决策。[恢复方](../Sources/LidKeepSystem/Session/SleepRestoration.swift)可以并行准备电源连接，准备和关闭连接都不持有休眠决策锁。只有最后一步在已核验的状态目录上用 [非阻塞独占锁](https://developer.apple.com/library/archive/documentation/System/Conceptual/ManPages_iPhoneOS/man2/flock.2.html) 串行执行最后的判断、请求和回执写入。进入后先复查对方是否已经完成。即便自己的连接失败，对方的完成回执仍然有效。其他应用的合盖请求和最终系统属性放在锁内复核，避免在检查与提交之间再等待文件读取。看门狗只取自己已有的启用锁和这把短期锁，不反向等待事务锁。遇到竞争立即返回重试。持锁者退出后内核释放锁。若进程在复核、调用系统或写回执时暂停，主动合盖请求仍可能推迟。代价还包括竞争时可能有两份临时连接。[两进程对照](ACCEPTANCE.md#两个恢复方如何交接)记录了前后的差异。
+
+系统偏好、软件休眠和磁盘回执没有跨接口的原子提交。提前写完成记录可能永久漏掉请求，所以明确处理完毕后才写。若系统已接收请求但进程在留证前退出，后来者会重新检查现场，仍符合条件时可能重复请求。[两种提交顺序的进程实验](ACCEPTANCE.md#两个恢复方如何交接)覆盖这一限制。开关交还后、第一份回执落盘前崩溃，或回执丢失又没有其他证明时，仍按可能已写入处理。磁盘写入失败还有一个独立的问题，原进程知道已处理到哪一步，接手进程也需要知道。
+
+**记录跟随接管**　写入意图仍通过同步临时文件、原子改名和同步目录提交。[RootStore](../Sources/LidKeepSystem/Session/RootStore.swift) 在改名前用 [fsetxattr](https://developer.apple.com/library/archive/documentation/System/Conceptual/ManPages_iPhoneOS/man2/setxattr.2.html) 创建两个 32 字节的空属性。准备失败时不提交意图，也不改变系统设置。预先写入全零值用于验证可用性，不能证明系统会为后续写入保留空间。
+
+更新进度时，在同一个文件描述符上核对文件身份、接管标识、会话代次和阶段，写入对应摘要，执行 `fsync` 并再查路径。读取日志时从同一个文件取属性。只有完整匹配的摘要有效。两个动作各写自己的属性，无需改写另一方的进度。结清时属性随文件改名，独立读者可以从结清文件复核。取消的预约没有这些证明。下一次有效接管清理旧回执时一同清理。仍可读取旧版本的 `returned-switch-…` 和 `settled-power-…`，新接管不再创建这两类文件。
+
+**持久回执写不进去时**　原进程保留结果，并通过已有的 `state.lock` 将这一步告诉其他进程。文件在系统运行目录中，独立于状态目录。写入方不需要再取事务锁。Engine、Recovery 和看门狗在就绪前各自打开并核验文件，保留描述符到退出。这样即使恢复时无法再打开文件，原参与者仍可交接。事务只在操作期间持有 [flock](https://developer.apple.com/library/archive/documentation/System/Conceptual/ManPages_iPhoneOS/man2/flock.2.html)，拒绝同一实例重入。取得锁后再次核对原路径与文件身份，文件已被替换就不能用旧锁开始新事务。
+
+| 范围，含起点不含终点 | 用途 | 能确认的事实 |
+| --- | --- | --- |
+| 0–16 字节 | [已批准的编辑](#两个服务何时改用新设置) | 仅确认已有提案的标识。未写过时读到的全零值无效 |
+| 16–48 字节 | 交还开关 | 本次接管不再重复交还，仍要判断合盖休眠 |
+| 48–80 字节 | 电源处理完毕 | 包含交还开关，不代替事务结清 |
+
+日志属性与控制文件采用相同的 [SHA-256](https://developer.apple.com/documentation/cryptokit/sha256) 摘要。输入为动作前缀、固定宽度的接管标识和会话代次的 UTF-8 字节。摘要只用于精确匹配。控制文件的读写双方用 [pread](https://developer.apple.com/library/archive/documentation/System/Conceptual/ManPages_iPhoneOS/man2/pread.2.html) 和 [pwrite](https://developer.apple.com/library/archive/documentation/System/Conceptual/ManPages_iPhoneOS/man2/pwrite.2.html) 指定位置。只有完整匹配才缩小恢复义务。迟到的开关确认不会盖掉电源处理结果。新的接管标识不同，不必先清空旧值。没有接管标识的旧记录沿用原恢复规则。
+
+控制文件只供同一次启动的进程交接，不做持久化同步，不能用于重建会话或批准新的控制操作。若两个位置都无法写入，原进程仍在内存保留操作进度。持事务锁的服务可以通过改名结清。没有结清证明的看门狗要把电源处理结果交给其他进程才能退出。若只剩自己知道结果，就在原有重试流程中补交，期间继续占有启用锁，不重复已经完成的操作。代价是持续的写入失败可能延后下一次开启。
+
+日志属性已提交时，即使临时控制文件消失，接手者仍可确认进度。只有控制文件成功时不能依赖它跨重启保留。如果日志和控制文件都无法写入，下一进程可能在原进程补交前重复操作。选择依据见[交接方案对比](ACCEPTANCE.md#写入失败后谁还记得进度)。
+
+监测中的 `ownershipWrites` 仅统计预约和写入意图两次写入。交接回执、写入失败时的临时确认、最终改名和诊断另计。以上事实都不增加菜单状态。
+
+`last-stop.json` 只保存最近一次停止原因。两个控制器先处理恢复，再尝试记录原因。同代次保留首个原因。诊断文件无法安全读取或写入时，当前进程只在内存保留一条。不会为此修改系统开关、拒绝查询与下一次开启，或启动后台重试。此时跨进程或重启后可能缺失原因，且不能用后来的诊断补写覆盖另一次会话。
+
+Engine、Recovery 和看门狗共用 RootStore 的证据判定。回执按接管标识保存，仍可读取早期构建使用的固定名称回执。后续预约取消不会覆盖旧回执。新的写入完成后，Recovery 已转移观察，新看门狗已接过启用锁，Engine 才清理更早的回执。即使事务锁忙，Recovery 和看门狗在终止写入者前也会查询自己的回执。
+
+看门狗的启动握手有 2 秒预算，也受本次请求的期限约束。许可在拉起子进程前已写入管道。准备失败时，Engine 先结清预约，再关闭通道。已确认解除时，Engine 发送退场信号并关闭通道。下一看门狗在自己的期限内等待启用锁。日志区分超时、管道关闭和异常数据，读取被信号中断时仍按原截止时间等待。[Apple `poll(2)` 手册](https://developer.apple.com/library/archive/documentation/System/Conceptual/ManPages_iPhoneOS/man2/poll.2.html)
+
+`/private/var/run` 下的 root 事务锁串行化两服务的电源操作，独立启用锁防止看门狗恢复时下一代写入。状态目录被移除或替换不会换掉这两个锁。恢复记录包含接管标识、会话代次、启动标识和 Engine 进程身份，内存中的会话许可始终独立。写入进程的存活、路径、签名和信号绑定同一个内核审计令牌。若原进程仍存活而身份校验失败，Recovery 保留恢复义务并重试。RootStore 打开并验证状态目录，将记录读取、原子改名和删除绑定到同一目录描述符。写入前后还要核对原路径的设备号、文件号、权限和所有者。原目录被替换时，旧服务不能使用新目录的回执。[Apple 进程接口](https://github.com/apple-oss-distributions/xnu/blob/xnu-11215.1.10/libsyscall/wrappers/libproc/libproc.h)
+
+### 归还开关后何时请求休眠
+
+恢复系统设置后，不能假定 Mac 已经进入睡眠。XNU 公开实现会[写入设置并投递事件](https://github.com/apple-oss-distributions/xnu/blob/f6217f891ac0bb64f3d375211650a4c1ff8ca1ea/iokit/Kernel/IOPMrootDomain.cpp#L2055-L2059)，[处理这个事件](https://github.com/apple-oss-distributions/xnu/blob/f6217f891ac0bb64f3d375211650a4c1ff8ca1ea/iokit/Kernel/IOPMrootDomain.cpp#L8386-L8389)时只更新禁眠状态。另一方面，[软件请求](https://github.com/apple-oss-distributions/xnu/blob/f6217f891ac0bb64f3d375211650a4c1ff8ca1ea/iokit/Kernel/IOPMrootDomain.cpp#L2867-L2895)按软件休眠处理，系统调用不会替应用复查之前的盖子读数。只交还开关可能留下尚未执行的合盖休眠，盲目请求休眠又可能中断已经重新开盖的用户。
+
+**休眠请求何时失效**
+
+全局设置可跨重启生效，主动休眠只属于当时那段清醒时间。两个后台服务都用自己的 [SleepGate](../Sources/LidKeepSystem/Power/PowerChangeObserver.swift) 同时约束接管和休眠请求。[系统确定要睡眠](https://developer.apple.com/library/archive/qa/qa1340/_index.html)或报告已唤醒时，先关闭准入，再排队收尾。[归还设置并答复系统](https://developer.apple.com/documentation/iokit/1557064-ioallowpowerchange)时无需再主动请求睡眠。启动标识不同的记录仍要恢复设置，但不能让另一轮启动的 Mac 睡眠。损坏的记录本身也只能要求恢复。存储不可用时，仍在处理本次接管的进程持有独立的接管标识。
+
+看门狗没有通知回调，新启动的服务也可能错过通知。于是[接管记录](../Sources/LidKeepSystem/Session/RootStore.swift)在原有预约写入里多存一个时间差上界。使用 [XNU 的连续时钟与运行时钟](https://github.com/apple-oss-distributions/xnu/blob/f6217f891ac0bb64f3d375211650a4c1ff8ca1ea/osfmk/kern/clock.c#L1609-L1626)，前者在睡眠期间仍推进。开始时先读运行时钟再读连续时钟，得到差值上界。恢复时反过来读，得到下界。只有下界超过原上界，[这组读数](../Sources/LidKeepSystem/Power/ContinuousTime.swift)才足以说明中间睡过。两次读取间被调度出去只会放宽边界。若读数间隔盖住一次短睡眠，仍可能漏判。这项判断只用于撤销请求。旧格式缺少上界时，仍检查启动标识和实时通知，时钟只能覆盖本次恢复调用。
+
+**发出请求前的最后检查**
+
+合盖策略也可能滞后。[powerd](https://github.com/apple-oss-distributions/PowerManagement/blob/d415e45501842834a280930c3eed9186544a67f0/pmconfigd/PMAssertions.c#L1271-L1343)会根据外屏模式和活动请求更新合盖控制位。[XNU 更改控制位](https://github.com/apple-oss-distributions/xnu/blob/f6217f891ac0bb64f3d375211650a4c1ff8ca1ea/iokit/Kernel/IOPMrootDomain.cpp#L4541-L4568)时没有同步重发两项合盖属性的保证。若另一应用需要合盖运行，LidKeep 可能正是因此而退出。此时只看旧属性就主动休眠，会打断刚接手的应用。
+
+[LidSleepRequest](../Sources/LidKeepSystem/Power/SystemPower.swift)先允许一次快速的开盖否决。若仍有可能需要睡眠，按以下顺序检查。
+
+1. 用 [IORegistryEntryCreateCFProperties](https://developer.apple.com/documentation/iokit/1514310-ioregistryentrycreatecfpropertie) 读取完整属性表。仅当禁眠已关闭、盖子已合上、系统合盖策略允许睡眠时才建立电源连接。只接受布尔值。
+2. 连接可能阻塞。连接成功后若清醒时段仍然有效，复用[与启用时相同的判定](../Sources/LidKeepSystem/Power/LidSleepAssertions.swift)，确认此刻没有其他应用持有适用于合盖的请求。即使它曾导致本次退出，也要以当前请求为准。
+3. 再取一张完整属性表，三个条件仍同时满足且清醒时段复核通过，才调用一次 [IOPMSleepSystem](https://developer.apple.com/documentation/iokit/1557121-iopmsleepsystem)。连接由不可复制的值持有。提交失败、失去锁、请求过期或已有其他进程处理时都要释放。
+
+| 遇到的情况 | 恢复方的处理 |
+| --- | --- |
+| 原请求已失效、另一程序已重新禁眠、有活动合盖请求、盖子已打开或合盖策略不要求入睡 | 到此结束，不请求休眠，不再清除开关 |
+| 当前仍需判断且必要字段未知、无法查询合盖请求、连接失败或系统拒绝 | 保留休眠请求的恢复义务。重试重新判断现场条件，不能重写已交还的开关 |
+| App 退出或移除服务 | [移除检查](../Sources/LidKeepSystem/Services/ServiceRemovalConfirmation.swift)只读电源。整份快照和独立复读必须一致。若收到 Engine 回复，它还须是已空闲状态。禁眠仍开启时仅接受后台刚明确识别的外部设置 |
+
+[XNU 复制属性表时持锁](https://github.com/apple-oss-distributions/xnu/blob/f6217f891ac0bb64f3d375211650a4c1ff8ca1ea/iokit/Kernel/IORegistryEntry.cpp#L543-L558)，但[更新盖子与合盖策略是分开的写入](https://github.com/apple-oss-distributions/xnu/blob/f6217f891ac0bb64f3d375211650a4c1ff8ca1ea/iokit/Kernel/IOPMrootDomain.cpp#L4461-L4500)。单张表能避免应用自行拼接不同时刻的字段，不能把硬件变化、内核发布、用户态检查和睡眠请求合为一个原子操作。最后一次读取之后仍可能开盖。系统返回成功只表示接受该请求。以上源码用于选择实现，不能代替目标机型合盖和外屏实测。
+
+**为什么退出时 App 不补发休眠请求**
+
+读到全局开关为关，无法区分从未接管、正在交还和已经处理完但回复丢失。此前 App 在没有确认时还会发起一次独立请求，既不持有接管记录，也不参与跨进程的最终互斥。[现在 App 的接口](../Sources/LidKeepSystem/Power/SystemPower.swift)只有读取。GUI 和维护入口都由后台依据本次责任决定是否请求，用户无需判断哪个服务还在。若后台和看门狗全部不可用，App 仍可核实开关，不能证明系统已执行合盖睡眠，也不以一次无归属的睡眠指令代替证明。
+
+### 电源和时间
+
+- 供电来源和电量只取自同一张电源快照里唯一在位的内置电池。读取其供电状态和容量，用整数向下取整百分比。缺失、重复、字段无效或 UPS 正在放电时，不授予合盖运行许可。Apple 的开源实现中，汇总接口会另查活动电源，读取失败时还可能返回接电。这里不再借助这个接口推断供电。[电源字段](https://github.com/apple-oss-distributions/IOKitUser/blob/323ead896d04424f87184d8f6ff0cce811aab106/ps.subproj/IOPSKeys.h) · [汇总接口实现](https://github.com/apple-oss-distributions/IOKitUser/blob/323ead896d04424f87184d8f6ff0cce811aab106/ps.subproj/IOPowerSources.c)
+- 电源和休眠偏好变化通过同一队列订阅。IOKit 的 `kIOPSNotifyTimeRemaining` 同时覆盖剩余电量估计和供电来源切换。观察者持有每个注册令牌，销毁时逐个注销。休眠确认和开合盖仍走原生电源端口。[IOKit 通知说明](https://github.com/apple-oss-distributions/IOKitUser/blob/323ead896d04424f87184d8f6ff0cce811aab106/ps.subproj/IOPowerSources.h)
+- 计时器只负责唤醒检查。服务保留最早时限，提前触发时重新等待，被取消或已处理的时限不能再次提交。健康回调与事务共用同一套会话判定。只有当前连接的证明有效，编辑期间还要核对原合同。App 端按包含睡眠的时间核对回复，即使超时任务尚未被调度也会拒绝迟到结果。[Apple 定时器语义](https://developer.apple.com/documentation/dispatch/dispatchsourcetimer/schedule%28deadline%3Arepeating%3Aleeway%3A%29-24w9r)
+- 用户时长按包含睡眠的单调连续时钟计，心跳采用本次启动内的唤醒时间。看门狗期限取 Engine、客户端、Recovery 证明和用户截止时间的最早值。正常收尾留 250 ms，续期在接收时重新比较原截止时间。
+- 原生回调先关闭控制入口，再将清理排进服务队列。唤醒清理完成时建立新的受理起点，两服务仅接收此后发出且仍有效的请求。延迟穿过休眠的启动、编辑、暂停与健康请求都无法进入新的受理周期。后台独立持有恢复权限，许可撤销不等待磁盘锁。[Apple 睡眠与唤醒回调](https://developer.apple.com/library/archive/qa/qa1340/_index.html) · [Apple 连续时钟](https://developer.apple.com/documentation/kernel/mach_continuous_time)
+- App 保活间隔 4 秒，客户端心跳 20 秒失效，Engine 心跳 8 秒失效。Recovery 证明有效 5 秒，健康请求和调度分别预留 2 秒和 1 秒。稳定空闲依赖通知，活动期另有 30 秒遥测补查。通知、快照缓存和图标动画都不能延长许可。
+- [Engine](../Sources/LidKeepSystem/Session/EngineController.swift) 按会话阶段决定谁能请求证明。空闲查询与[活动续期](../Sources/LidKeepCore/Lease.swift)共用 2 秒的刷新时点。有当前连接和本次启动的有效确认时，前 2 秒可复用，此后按需重查。读取电源和日志后仍按 5 秒硬期限核验。超时或断连时，桌面许可未知。只有当前服务实例的有效拒绝能说明该会话遇到冲突。
+- [健康连接](../Sources/LidKeepSystem/IPC/RecoveryHealthClient.swift)分开处理就绪检查和带合同的续期。开启必须独立确认。准备变更时不能用提议中的合同续期。会话运行或等待接电时，查询只核对已有证明。否则一次空查询就可能推迟下一次心跳，而 Recovery 手中的合同并未续期。合同编码失败时终止本次连接。连接可用、服务健康与是否允许控制各有独立依据。参见 [gRPC 对连接保活与服务健康的区分](https://grpc.io/docs/guides/keepalive/)。
+- 允许电池供电时，合盖后从充电器切到健康电池沿用同一会话、倒计时和系统归属。仅接电策略在拔电时交还归属，若机器保持唤醒，接回电源可在原截止时间内重新接管。使用电池且达到阈值、未知电量、未知合盖状态、热压力 serious 或 critical、实际睡眠、用户切换、期限或关键进程失联均结束会话。[Apple 电源变化接口](https://developer.apple.com/documentation/iokit/1523868-iopsnotificationcreaterunloopsou)
+- 全局布尔值没有按应用的所有权。并发外部写入者、所有恢复进程同时无法推进或系统持续拒绝写入，均超出软件所能保证的范围。独立恢复的验证假设和硬件边界见[验收](ACCEPTANCE.md)。
+
+### 更新与发行
+
+[已安装 App](../Sources/LidKeepApp/Updates/InstalledUpdates.swift)从签名包和当前服务定义确定更新源。[更新控制器](../Sources/LidKeepApp/Updates/LidKeepUpdater.swift)只保留一个展示状态。检查中、检查结论和可安装版本互斥。可安装版本同时持有展示数据和 Sparkle 提供的安装操作，菜单、设置页和桌面提醒使用同一份数据。三个入口都要传回用户看到的版本名与构建号。两者都相符且 App 仍允许重启时，才调用当前安装操作。关闭卡片只影响本次构建的桌面展示。
+
+[发行候选](../packaging/release_candidate.py)把源码和质量输入、当前签名构建、实机回执、首次安装包和更新 ZIP 连在一起。生成清单与发布复用同一个校验入口。在线历史与本机历史可能不同，因此发布时只复用经过本机核对的当前版本条目，再合并已验签的在线历史。流程与恢复边界见[分发](DISTRIBUTION.md)。
+
+## 模块与交互
+
+Swift 6 的 MainActor 拥有 AppKit/SwiftUI 状态。两个服务各自以 ServiceActor 串行执行，持锁事务中不挂起。XPC 使用固定角色标识、同签名团队与 UID 边界，回复、超时和断开竞争同一个一次性完成器。App 请求另查当前控制台用户，后台健康接口只接受 root Engine。App 校验 Engine 回复和推送中的版本名、构建号和协议版本。安装器管理模式和开发注册模式共用同一套会话协议。
+
+`Sources/LidKeepCore` 定义合同和纯策略。`LidKeepSystem/Session` 管事务与恢复，`Power` 管系统观测和读写，`IPC` 管身份与通信，`Services` 管安装及调度。`LidKeepEngine` 和 `LidKeepRecovery` 连接原生事件与对应控制器。`LidKeepLauncher` 只启动 App，`LidKeepValidation` 只用于开发验收。
+
+App 内按 App、Models、Menu、Settings、Services、Updates 分工。顶栏使用原生菜单和开合图标。菜单只区分关闭、切换中、等待接电和已开启。切换时保留一行不可操作的提示。低电量和过热拦下用户主动开启时各给一句建议，后台错误留在诊断里。展开时按 Engine 提供的会话截止时间逐秒刷新剩余时间。Engine 为每次观测分配修订号。命令回复和对应推送共用同一快照。首次连接时推送可以先到，App 只缓存最新一份。收到主动查询的回复后，同一服务实例选取较新修订，才开放操作并更新记录、偏好和通知。断连清空缓存，新进程的修订号独立计数。异步恢复后需重新确认先前假设，参见 [Apple 的 Swift actor 设计说明](https://developer.apple.com/videos/play/wwdc2021/10133/)。
+
+[Swift 的 actor 重入规则](https://github.com/swiftlang/swift-evolution/blob/main/proposals/0306-actors.md#actor-reentrancy)允许等待回复时处理其他事件。App 将命令准入与后台工作分开。
+
+- 相同连接上的重复查询共用在途任务。期间需要显式复查注册时，当前读完后再查一次。断线即释放旧任务的位置，旧回复不能更新新状态或清除新任务。等待回复不阻挡退出。
+- 桌面变化在派发时取最新状态。等待确认时如有新事件，再采一次。上报过程仍由 Recovery 按连接和序号裁决。退出时取消尚未派发的上报。
+- 每段连续断线至多自动尝试五次，间隔依次为 0.2、1、2、4、8 秒。命令和重启预约结束后继续未执行的尝试。自动注册成功后还要收到状态回复，才能算恢复。注册本身达到系统等待上限或需要授权时交回用户处理。显式重试、退出和安装失效会终止前一轮。重连只读取状态，不会重放开启或编辑。
+
+### 哪一份 App 还可以操作
+
+[安装观察器](../Sources/LidKeepSystem/Services/InstallationObserver.swift)跟踪当前 App 与可执行文件的设备号和文件号。启动时先确认能监视这份安装，再启用更新、快捷键和服务连接。不能确认时，菜单和设置显示「请从“应用程序”重新打开 LidKeep」。退出这份副本时没有需要交还的会话，也不联系已安装的后台。
+
+[连接状态](../Sources/LidKeepApp/Models/EngineObservations.swift)把安装失效作为本进程的终点。普通断线允许重连，安装失效则丢弃快照、结束保活并使已有手势失效。迟到的推送、回复与断线事件都不能重建目标或改写设置。把这条规则只放在按钮上仍会漏掉后台推送。
+
+已启动的 App 仍要完成收尾。退出会等已受理的命令返回，然后交还控制并核对恢复结果。依据 [AppKit 的退出协议](https://developer.apple.com/documentation/appkit/nsapplication/reply%28toapplicationshouldterminate%3A%29)，App 在收尾完成后答复系统。不能确认时保持打开。有效副本自动重连，成功后仍保留「暂时无法退出，请稍后重试。」
+
+卸载还要求用户确认指向的原安装仍然有效。等待在途命令、重新连接都可能让其他事件先执行。每次等待结束后，[AppState](../Sources/LidKeepApp/App/AppState.swift)同时核对已收到的失效通知和当前磁盘身份，再决定是否继续。Recovery 另查后台自身的安装、控制台用户和唯一连接。已接收移除请求后，修改登录项和移到废纸篓仍须核对原件。文件系统与跨进程请求之间没有原子事务，不能由此保证真实升级和卸载同时发生时的所有结果。
+
+### 中断后重试需要联系谁
+
+[Apple 对按需服务的说明](https://developer.apple.com/library/archive/documentation/MacOSX/Conceptual/BPSystemStartup/Chapters/CreatingLaunchdJobs.html)区分已登记的通信端点与当前进程。两份文件说明安装器交付了什么，launchd 登记说明请求能送往哪里，进程表说明旧程序是否仍在运行。正常使用仍要求两份原件完整。只有收尾和卸载按[当前可用的服务](../Sources/LidKeepSystem/Services/JobRemoval.swift)选择路径。
+
+| 现场 | 安装前请求停止 | 显式卸载 |
+| --- | --- | --- |
+| 文件、注册均完整，至少一个进程在运行 | 连接 Recovery，请 Engine 交还控制 | 由 Recovery 确认唯一连接并执行清理 |
+| 文件、注册均完整，进程均已结束 | 直接复核电源，避免唤醒服务 | 仍须经 Recovery 授权 |
+| Engine 已注销且进程消失，仅 Recovery 还登记着，保留其原件或两份文件都已删除 | 直接复核电源，安装器另查恢复记录 | 单独连接 Recovery 继续清理，不重建 Engine |
+| 两份定义、两项注册和全部进程均已消失 | 直接复核电源 | 复核电源后允许处理剩余的 App |
+
+其他不完整组合不允许宣布卸载完成。安装包可以在两项状态均可查、原件未被改动且没有进程时修复残缺安装。任何未知定义、无法确定的注册或必要进程查询都不能当成已清理。没有 Engine 回执时，两次独立读数都必须确认系统禁眠已关闭。
+
+**安装重试多检查一次待办。** 安装器将未结清的 `owned-switch` 交给后台服务处理。两项都登记且有工作进程时，仍由旧 App 正常请求关闭。对由安装器管理的旧版，若工作进程已退出或服务注册不完整，，[安装前脚本](../packaging/scripts/preinstall)先核对旧安装和 Recovery 的身份，按需恢复保护服务，等记录结清后再请求原 App 确认停止。[安装后脚本](../packaging/scripts/postinstall)同样等保护服务处理完待办，重新验证交付内容，再允许新 Engine 加载。安装器从文件、注册和义务重新判断下一步，无须更新另一份可能过期的步骤清单。两段脚本共用[作业与恢复检查](../packaging/scripts/verify-jobs)。详见[中断重试](DISTRIBUTION.md)。
+
+[连接准备](../Sources/LidKeepApp/Services/ServiceRegistration.swift)在主线程外查询，等待连接后重新判断。中途条件改变，旧请求终止。菜单卸载不要求 Engine 应答。命令行卸载在两项均可用时会先向 Engine 请求交还，提交移除前还要核对发起请求的 App。文件检查、注册查询和服务执行之间没有系统级事务，Recovery 必须继续做下面的复核。
+
+### 谁确认卸载完成
+
+[Recovery](../Sources/LidKeepRecovery/RecoveryRuntime.swift)接受唯一客户端的卸载请求后封闭新准入。客户端断开，控制器先交还系统设置，再把耗时的服务查询交给后台队列。普通退出只结束进程，保留安装器管理的作业。
+
+1. [移除流程](../Sources/LidKeepSystem/Services/JobRemoval.swift)先核对原安装和两份作业文件，再请求停止 Engine。作业仍存在时只查询，不重复提交停止指令。等待按作业的 20 秒退出时限计，单个查询另有限时。超时或无法确认时保留保护，由现有恢复调度重试。
+2. Engine 的注册消失后，原控制器在服务队列重新检查恢复记录。若出现新义务，先完成恢复。原安装观察器跨等待和重试保留，核对 App、可执行文件和状态目录。原件已更换时，旧进程结束，不得把卸载许可转给新副本。
+3. 再查 Engine 和两份定义，只删除当前仍属于本安装的普通文件。删除部分文件后中断可以从剩余文件继续。最后再确认 Engine 没有重新注册，才请求移除 Recovery 自身。独立开发版通过 [SMAppService.unregister](https://developer.apple.com/documentation/servicemanagement/smappservice/unregister%28%29) 处理内嵌注册，不删除安装包的文件。
+4. Recovery 无法等待自己退出。[App](../Sources/LidKeepApp/Services/ServiceRegistration.swift)在收到允许或丢失回执后释放原连接。只有两份定义均已消失、固定路径无残留进程、两个系统作业均已移除，才能完成后续卸载。明确拒绝立即返回。检查在主线程之外执行。
+
+本机 `launchctl help bootout` 提醒 `--wait` 可能一直不返回。当前实现对 `launchctl print` 只使用退出状态，0 表示仍登记，113 表示找不到服务，其他结果均不能确认。113 是在本机核对的约定，仍需在支持的各系统版本实测。[退出时序与反例](ACCEPTANCE.md#服务移除的先后顺序)
+
+### 一次操作能改变什么
+
+菜单、快捷键和设置页都使用 [AppState 的交互标识](../Sources/LidKeepApp/App/AppState.swift)。它由本地操作修订号和[后台目标的连续性](../Sources/LidKeepApp/Models/EngineObservations.swift)共同确定。不直接比较两张快照。心跳或同一会话内的供电变化无需打断输入。目标消失再恢复、换服务、断线、其他操作抢先提交或预约过重启，都会让原输入失效。Engine 收到请求后仍要独立复核请求目标与时限。
+
+- [原生菜单](../Sources/LidKeepApp/Menu/NativeStatusMenu.swift)在显示和跟踪期间保留原操作及更新版本。子菜单重绘不能改掉用户的目标。菜单关闭后才送达的动作读取刚关闭那份选择，下一次重绘只准备下次展示。依照 Apple 的 [menuWillOpen](https://developer.apple.com/documentation/appkit/nsmenudelegate/menuwillopen%28_%3A%29) 和 [menuDidClose](https://developer.apple.com/documentation/appkit/nsmenudelegate/menudidclose%28_%3A%29) 约定，打开与关闭回调不修改菜单项。
+- [自动停止设置](../Sources/LidKeepApp/Settings/AutomaticStopSettings.swift)只保存输入中的文字和拖动中的百分比。失焦、提交、松手或离开设置页时，先取走草稿，再检查它能否交给当前会话。失效时显示已确认值。没有拖动过程的键盘与辅助功能调整直接核对当前目标。
+
+每次开启被拦下时，App 尝试提交一条 macOS 通知。系统横幅不可用或提交失败时，顶栏菜单直接显示同一句操作指令，关闭菜单即收起。重复尝试沿用同一个通知标识，成功开启后清除这条提示。
+
+后台保存会话停止时的时间和原因用于诊断，并通过签名快照回报运行中的会话标识。App 只为确认运行过的本用户会话生成中断记录。确认开盖后尝试发送 macOS 本地通知，系统接受请求后按会话标识去重。通知和顶栏菜单统一显示「合盖运行意外中断」。菜单保留提示至下一次成功开启。通知权限在首次成功开启后请求。
+
+App 在主线程通过 `PreferenceStore` 读写倒计时、电池策略和中断记录。生产环境沿用原有 `UserDefaults` 的键和类型，测试只使用内存。启动时读取偏好不创建会话。
+
+等待接电时菜单补充一行说明。显式刷新会重新检查桌面环境，空闲时没有轮询。手动复制的诊断保留供排查的系统详情。设置窗口固定 740×460 pt，侧栏 200 pt，不能移动或缩放，保留最小化。电池模式下始终显示停止电量。倒计时和电量选项在关闭时只改偏好。菜单和快捷键共用同一手势判定。快捷键须完成有效的按下与松开手势，录制、输入源变化、睡眠和退出会废弃旧手势。
+
+设置中保留通用、自动停止、关于三页。Sparkle 在后台下载并验证 App ZIP，收到可安装回调后才允许显示「更新已就绪」。卡片在合盖运行关闭、开盖亮屏、桌面连续 8 秒无输入时出现。AppState 持有重启预约并暂停会话命令，「重启」走正常退出的休眠恢复流程。App 的本地开盖监听让后台空闲且显示器保持点亮时也会重新检查提示。[卡片尺寸与交互](references/UPDATE_REMINDERS.md)
+
+PKG 持有固定路径的 root 作业定义。App、Engine 和 Recovery 位于同一签名 App，安装和升级整体替换该包。三个程序在入口校验固定开发者团队和各自签名标识，通过后才接触本地状态和 XPC。包元数据提供显示版本和构建号，XPC 协议版本由 Core 单独定义。签名更新清单按两项服务定义的摘要提供兼容的 ZIP。旧后台失去包身份时停止接收工作，恢复后结束进程。显式卸载与 PKG 安装负责删除或变更持久的服务注册。[分发与兼容条件](DISTRIBUTION.md)

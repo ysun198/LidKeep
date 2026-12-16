@@ -1,0 +1,49 @@
+#!/bin/sh
+set -eu
+
+[ "${3:-}" = / ] || exit 1
+. "$(/usr/bin/dirname "$0")/verify-jobs"
+app=/Applications/LidKeep.app
+console_uid=$(/usr/bin/stat -f %u /dev/console)
+verify_payload() {
+    test -d "$app" && test ! -L "$app" || exit 1
+    /usr/bin/codesign --verify --strict --deep --all-architectures -R='@LIDKEEP_REQUIREMENT@' "$app"
+    verify_jobs installed
+}
+verify_payload
+# A retry always goes through preinstall. A job arriving after the handoff
+# cannot be adopted solely because its label matches.
+require_absent "$engine"
+require_absent "$recovery_job"
+
+# Sparkle preserves the owner and group of the installed bundle. The logged-in
+# owner can update it without elevation when /Applications is writable.
+if [ "$console_uid" -eq 0 ]; then
+    /usr/bin/chgrp -h admin "$app"
+else
+    /usr/sbin/chown -h "$console_uid:admin" "$app"
+fi
+/bin/chmod -h 775 "$app"
+# Recovery must be registered before the writer can start.
+jobs=/Library/LaunchDaemons
+/bin/launchctl bootstrap system "$jobs/com.ysun.lidkeep.recovery.plist"
+await_restoration
+verify_payload
+registered "$recovery_job" || exit 1
+require_absent "$engine"
+require_restored
+/bin/launchctl bootstrap system "$jobs/com.ysun.lidkeep.engine.plist"
+
+# A successful first load says nothing about the pair after the second.
+# This is also the completion check for unattended installs.
+verify_payload
+registered "$engine" || exit 1
+registered "$recovery_job" || exit 1
+require_restored
+
+# The interactive wizard starts the App. Command-line callers own relaunch.
+if [ -z "${COMMAND_LINE_INSTALL:-}" ] && [ "$console_uid" -ne 0 ]; then
+    /bin/launchctl asuser "$console_uid" /usr/bin/sudo -H -u "#$console_uid" /usr/bin/open -n "$app"
+    /bin/launchctl asuser "$console_uid" /usr/bin/sudo -H -u "#$console_uid" \
+        "$app/Contents/MacOS/LidKeep" --verify-installation
+fi

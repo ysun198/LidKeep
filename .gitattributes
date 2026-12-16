@@ -1,0 +1,4 @@
+* text=auto eol=lf
+*.pdf binary
+# These exact bytes determine the installed launchd service channel.
+/Resources/LaunchDaemons/*.plist -text

@@ -1,0 +1,23 @@
+LidKeep — a macOS menu bar utility
+Copyright (C) 2026 LidKeep contributors
+SPDX-License-Identifier: GPL-3.0-only
+
+LidKeep is free software. You may redistribute and/or modify it under the
+terms of version 3 only of the GNU General Public License as published by
+the Free Software Foundation. See LICENSE for the complete terms.
+
+LidKeep is distributed in the hope that it will be useful, but WITHOUT ANY
+WARRANTY, including the implied warranties of MERCHANTABILITY or FITNESS
+FOR A PARTICULAR PURPOSE. See the GNU General Public License for details.
+
+This grant covers the project's original code, build and installation
+scripts, tests, documentation and menu bar artwork. Third-party components
+retain their respective terms. See ThirdPartyNotices.txt in app resources
+or Resources/ThirdPartyNotices.txt in the source tree.
+
+No trademark rights in the LidKeep name or official logo are granted.
+See BRANDING.md for the scope of the separate brand policy.
+
+For the source of an official build, download the matching .source.zip
+alongside the installer at https://github.com/ysun198/LidKeep/releases.
+For a modified build contact its distributor for the matching source.

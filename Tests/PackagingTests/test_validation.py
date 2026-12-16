@@ -1,0 +1,286 @@
+import hashlib
+from pathlib import Path
+import sys
+import tempfile
+import unittest
+from unittest.mock import patch
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[2] / 'script'))
+import validation as gate
+from check_quality import run_check, summarized_check
+
+DISCOVERED = ['LidKeepCoreTests.CoreTests/testA', 'LidKeepCoreTests.CoreTests/testB',
+              'LidKeepCoreTests.PolicyTests/testMatrix', 'LidKeepAppTests.AppTests/testA',
+              'LidKeepAppTests.AppTests/testB']
+PASSED = ''.join(f"Test Case '-[{name.replace('/', ' ')}]' passed (0.01 seconds).\n" for name in DISCOVERED)
+SWIFT_RUN = PASSED + f"""Test Suite 'LidKeepCoreTests.xctest' passed
+    Executed 3 tests, with 0 failures
+POLICY_MATRIX cases=12441600
+MANAGED_CHANNEL {gate.archive_update_channel()}
+PROTOCOL_MODEL states=3 transitions=4 safety=passed
+PROTOCOL_MODEL recovery_paths=2 ranking=passed
+Test Suite 'LidKeepAppTests.xctest' passed
+    Executed 2 tests, with 0 failures
+""" + ''.join(f'PROTOCOL_MUTATION {name}: counterexample\n' for name in sorted(gate.PROTOCOL_MUTATIONS))
+
+
+class ValidationTests(unittest.TestCase):
+    def test_fixture_leak_rejects_an_otherwise_successful_run(self):
+        leak = 'import os, pathlib; pathlib.Path(os.environ["LIDKEEP_TEST_ROOT"], "leak").touch()'
+        with self.assertRaisesRegex(RuntimeError, 'left 1 test fixture'):
+            run_check('format', [sys.executable, '-c', leak])
+
+    def setUp(self):
+        self.work = tempfile.TemporaryDirectory(prefix='LidKeep-receipt-test-')
+        self.addCleanup(self.work.cleanup)
+        self.root = Path(self.work.name)
+        self.environment = {'architecture': 'arm64', 'macos': 'test OS', 'os_build': 'test build',
+                            'swift_version': 'test Swift', 'sdk_version': 'test SDK'}
+        environment = patch.object(gate, 'runtime_environment', return_value=self.environment)
+        environment.start()
+        self.addCleanup(environment.stop)
+        for folder in ('Sources/LidKeepCore', 'Tests', 'script', 'packaging', 'dist/LidKeep.app/Contents/MacOS'):
+            (self.root / folder).mkdir(parents=True)
+        for name in ('Package.swift', 'Package.resolved', '.swift-format', 'Sources/LidKeepCore/Core.swift',
+                     'Tests/CoreTests.swift', gate.APP_ICON):
+            path = self.root / name
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text(name)
+        binaries = {}
+        for name in ('LidKeep', 'LidKeepEngine', 'LidKeepRecovery'):
+            data = name.encode()
+            (self.root / 'dist/LidKeep.app/Contents/MacOS' / name).write_bytes(data)
+            binaries[name] = hashlib.sha256(data).hexdigest()
+        self.build = {'configuration': 'release', 'binary_sha256': binaries,
+                      'swift_version': 'test Swift', 'sdk_version': 'test SDK'}
+        isolation = gate.ISOLATION_CASES
+        outputs = {'format': '', 'debug': SWIFT_RUN, 'release': SWIFT_RUN,
+                   'isolation': ''.join(f'PASS: {case}\n' for case in isolation),
+                   'packaging': ''.join('SPARKLE_PROBE ' + case + '\n' for case in gate.SPARKLE_PROBES)
+                   + 'Ran 10 tests in 0.05s\n\nOK\n'}
+        self.quality = {'status': 'passed', 'inputs': gate.quality_inputs(self.root), 'swift_version': 'test Swift',
+                        'checks': {k: summarized_check(k, v, discovered=DISCOVERED) for k, v in outputs.items()}}
+        normal = {'passed': True, 'quit_from_active': True, 'auxiliary_client_alive': True,
+                  'service_processes_stopped': True, 'start_without_gui_rejected': True, 'quit_exit_code': 0,
+                  'rapid_start_pause_cycles': 10, 'stale_rejections': {'start': 10, 'pause': 9, 'duration': 9, 'policy': 9},
+                  'flow': {'instance_unchanged': True, 'edits': 100,
+                           'latency': {name: {'samples': 20} for name in gate.FLOW_STEPS}},
+                  'idle': {'seconds': 5}}
+        fault = {'passed': True, 'configuration': 'debug', 'app_survived': True,
+                 'injected_sources': {'source.swift': 'fixture'}, 'instrumented_binary_sha256': binaries.copy()}
+        self.runtime = {'status': 'passed', 'inputs': gate.quality_inputs(self.root), 'environment': self.environment,
+                        'binary_sha256': binaries, 'normal': normal, 'identity_passes': 6,
+                        'faults': {'inputs': gate.safety_inputs(self.root), 'environment': self.environment,
+                                   'cases': {k: fault.copy() for k in gate.FAULT_CASES}}}
+        cases = self.runtime['faults']['cases']
+        for name, events in gate.PROCESS_OBSERVATIONS.items():
+            cases[name].update(start_acknowledged=name not in gate.PRE_ENABLE_EXITS, sleep_restored=True,
+                               seconds_from_request=1, observed={event: True for event in events})
+        cases['watchdog-pipe-close']['observed']['engineExited'] = False
+        cases['watchdog-pipe-close']['engine_survived'] = True
+        cases['watchdog-readiness'].update(engine_survived=True, attempts=[
+            {'name': name, 'paused': True, 'journal_writes': 2 if opens else 1,
+             'flag_at_reply': opens, 'start_acknowledged': opens, 'error': None if opens else '保护服务尚未准备好，请稍后重试。'}
+            for name, opens in gate.READINESS_STEPS])
+        for case, modes in gate.ACTIVATION_CASES.items():
+            self.runtime['faults']['cases'][case]['attempts'] = {
+                mode: {
+                    'power_write_seen': mode == 'activation-foreign' or case == 'deadline-after-write',
+                    'start_acknowledged': mode == 'activation-foreign', 'paused': True, 'engine_survived': True,
+                    'journal_writes': 1 if case == 'activation-cancellation' and mode != 'activation-foreign' else 2,
+                    'pending_reservation': True, 'foreign_rejections': 3, 'pause_seconds': 0.1,
+                    'flag_at_reply': mode == 'activation-foreign',
+                } for mode in modes}
+        self.save()
+
+    def save(self):
+        gate.write_receipt(self.root / 'dist' / gate.QUALITY_RECEIPT, self.quality)
+        gate.write_receipt(self.root / 'dist' / gate.RUNTIME_RECEIPT, self.runtime)
+
+    def testCyclesRequireIndependentStaleRejectionsOnTheSameConnection(self):
+        normal = self.runtime['normal']
+        expected = normal['stale_rejections'].copy()
+        for key in expected:
+            for invalid in (0, expected[key] - 1, float(expected[key]), None):
+                with self.subTest(key=key, invalid=invalid), self.assertRaisesRegex(ValueError, 'lifecycle'):
+                    normal['stale_rejections'] = {**expected, key: invalid}
+                    self.save()
+                    gate.require_runtime(self.root, self.build)
+
+    def testCurrentCompleteEvidenceIsAccepted(self):
+        gate.require_distribution(self.root, self.build)
+
+    def testSkippedTargetsModelsOrZeroTestsCannotBecomeAPass(self):
+        checks = self.quality['checks']
+        for output in (SWIFT_RUN.replace('LidKeepAppTests', 'OtherTests'),
+                       SWIFT_RUN.replace('3 tests', '0 tests'), SWIFT_RUN.replace('3 tests', '2 tests'),
+                       SWIFT_RUN.replace('safety=passed', 'safety=failed'),
+                       SWIFT_RUN.replace('ranking=passed', 'ranking=skipped'),
+                       SWIFT_RUN.replace('cases=12441600', 'cases=0'),
+                       SWIFT_RUN.replace('publishAfterCancellation: counterexample', 'publishAfterCancellation: missing')):
+            with self.subTest(output=output), self.assertRaises(ValueError):
+                gate.require_checks({**checks, 'release': summarized_check('release', output, discovered=DISCOVERED)})
+        for label, output in [('packaging', 'Ran 0 tests in 0.001s\nOK'), ('isolation', 'PASS: positive')]:
+            with self.subTest(label=label), self.assertRaises(ValueError):
+                gate.require_checks({**checks, label: summarized_check(label, output)})
+
+    def testCombinedAndSeparateXCTestBundlesProveTheSameCases(self):
+        combined = SWIFT_RUN.replace("Test Suite 'LidKeepCoreTests.xctest' passed\n    Executed 3 tests, with 0 failures\n", '')
+        combined = combined.replace('LidKeepAppTests.xctest', 'LidKeepPackageTests.xctest').replace('2 tests', '5 tests')
+        result = summarized_check('debug', combined, discovered=DISCOVERED[::-1])
+        self.assertEqual(result, self.quality['checks']['debug'])
+
+    def testEveryDiscoveredTestMustPassExactlyOnceEvenWithMatchingCounts(self):
+        first = PASSED.splitlines(keepends=True)[0]
+        for output, cases in [(SWIFT_RUN.replace(first, ''), DISCOVERED),
+                              (SWIFT_RUN.replace('testA', 'testB', 1), DISCOVERED),
+                              (SWIFT_RUN.replace('testA', 'testC', 1), DISCOVERED),
+                              (SWIFT_RUN, DISCOVERED + DISCOVERED[:1]), (SWIFT_RUN, [])]:
+            with self.subTest(output=output, cases=cases), self.assertRaises(ValueError):
+                summarized_check('debug', output, discovered=cases)
+
+    def testModesCannotTradeOnePassingCaseForAnotherInTheSameTarget(self):
+        cases = [name.replace('testB', 'testC') for name in DISCOVERED]
+        release = summarized_check('release', SWIFT_RUN.replace('testB', 'testC'), discovered=cases)
+        self.assertEqual(release['suites'], self.quality['checks']['debug']['suites'])
+        with self.assertRaises(ValueError):
+            gate.require_checks({**self.quality['checks'], 'release': release})
+
+    def testCountsAloneCannotStandInForASignedSwapOrRejection(self):
+        checks = self.quality['checks']
+        for case in gate.SPARKLE_PROBES:
+            probes = sorted(gate.SPARKLE_PROBES - {case}) + ['unrelated']
+            packaging = dict(checks['packaging'], sparkle=probes)
+            with self.subTest(case=case), self.assertRaisesRegex(ValueError, 'Sparkle'):
+                gate.require_checks({**checks, 'packaging': packaging})
+
+    def testFaultAndLifecycleNeedMoreThanAPassFlag(self):
+        self.runtime['normal']['flow']['edits'] = 0
+        self.save()
+        with self.assertRaisesRegex(ValueError, 'lifecycle'): gate.require_runtime(self.root, self.build)
+        self.runtime['normal']['flow']['edits'] = 100
+        self.runtime['faults']['cases'][gate.FAULT_CASES[0]] = {'passed': True}
+        self.save()
+        with self.assertRaisesRegex(ValueError, 'fault matrix'): gate.require_runtime(self.root, self.build)
+
+    def testProcessFaultsRequireTheObservedFailureAndRestoration(self):
+        cases = self.runtime['faults']['cases']
+        for name, events in gate.PROCESS_OBSERVATIONS.items():
+            with self.subTest(case=name):
+                case = cases[name]
+                self.assertTrue(gate.complete_case(name, case))
+                for event in events:
+                    with patch.dict(case['observed'], {event: False}):
+                        self.assertFalse(gate.complete_case(name, case))
+                for change in ({'start_acknowledged': not case['start_acknowledged']},
+                               {'seconds_from_request': 14}, {'sleep_restored': False}):
+                    self.assertFalse(gate.complete_case(name, {**case, **change}))
+        with patch.dict(cases['recovery-lock-stall'], seconds_from_request=11):
+            self.assertFalse(gate.complete_case('recovery-lock-stall', cases['recovery-lock-stall']))
+
+    def testWatchdogReadinessRequiresBothRetriesInOrder(self):
+        name = 'watchdog-readiness'
+        case = self.runtime['faults']['cases'][name]
+        attempts = case['attempts']
+        for missing in ([], attempts[:-1], attempts[::-1]):
+            self.assertFalse(gate.complete_case(name, {**case, 'attempts': missing}))
+        for item in attempts:
+            with patch.dict(item, flag_at_reply=not item['flag_at_reply']):
+                self.assertFalse(gate.complete_case(name, case))
+
+    def testOneHundredRepeatedHeartbeatsCannotSubstituteForTheEditSequence(self):
+        self.runtime['normal']['flow']['latency'] = {'heartbeat': {'samples': 100}}
+        self.save()
+        with self.assertRaisesRegex(ValueError, 'lifecycle'):
+            gate.require_runtime(self.root, self.build)
+
+    def testDeadlineCasesRequireOppositeWriteEvidenceAndSameSafeOutcome(self):
+        for case in ['deadline-before-write', 'deadline-after-write']:
+            evidence = self.runtime['faults']['cases'][case]
+            attempt = evidence['attempts']['activation-expire']
+            self.assertTrue(gate.complete_case(case, evidence))
+            for field in ['power_write_seen', 'start_acknowledged', 'paused', 'engine_survived']:
+                with self.subTest(case=case, field=field):
+                    with patch.dict(attempt, {field: not attempt[field]}):
+                        self.assertFalse(gate.complete_case(case, evidence))
+        with patch.dict(attempt, flag_at_reply=True):
+            self.assertFalse(gate.complete_case('deadline-after-write', evidence))
+
+    def testTwoIdenticalSwiftChannelsMustStillMatchThePackage(self):
+        checks = self.quality['checks']
+        channel = gate.archive_update_channel()
+        wrong = 'managed-' + 'f' * 64
+        for change in ['', f'MANAGED_CHANNEL {channel}\nMANAGED_CHANNEL {channel}', f'MANAGED_CHANNEL {wrong}']:
+            with self.subTest(change=change), self.assertRaisesRegex(ValueError, 'channel'):
+                output = SWIFT_RUN.replace(f'MANAGED_CHANNEL {channel}', change)
+                result = summarized_check('debug', output, discovered=DISCOVERED)
+                gate.require_checks({**checks, 'debug': result, 'release': result})
+
+    def testTwoIdenticallyIncompleteModelRunsDoNotPass(self):
+        checks = self.quality['checks']
+        for bad in [*(SWIFT_RUN.replace(name, 'extraMutation') for name in gate.PROTOCOL_MUTATIONS),
+                    SWIFT_RUN.replace('cases=12441600', 'cases=777600')]:
+            with self.assertRaises(ValueError):
+                result = summarized_check('debug', bad, discovered=DISCOVERED)
+                gate.require_checks({**checks, 'debug': result, 'release': result})
+
+    def testValidationAndIdentityChangesInvalidateFaultReuse(self):
+        for name in ('Resources/Info.plist', 'script/validate_xpc.sh'):
+            path = self.root / name
+            path.parent.mkdir(parents=True, exist_ok=True)
+            baseline = gate.safety_inputs(self.root)
+            path.write_text('changed')
+            self.assertNotEqual(gate.safety_inputs(self.root), baseline)
+
+    def testChangingOnlyATestInvalidatesTheReceipt(self):
+        (self.root / 'Tests/CoreTests.swift').write_text('changed test')
+        with self.assertRaises(ValueError): gate.require_quality(self.root, self.build)
+
+    def test_losing_script_execute_access_invalidates_unchanged_bytes(self):
+        script = self.root / 'script/check.sh'
+        script.touch(mode=0o755)
+        self.quality['inputs'] = gate.quality_inputs(self.root)
+        self.save()
+        gate.require_quality(self.root, self.build)
+        script.chmod(0o644)
+        with self.assertRaisesRegex(ValueError, 'executable bit'):
+            gate.require_quality(self.root, self.build)
+
+    def testAppArtworkIsPartOfTheReleaseInputs(self):
+        (self.root / gate.APP_ICON).write_bytes(b'new icon')
+        with self.assertRaises(ValueError): gate.require_quality(self.root, self.build)
+
+    def testGeneratedMetadataDoesNotInvalidateTheReceipt(self):
+        (self.root / 'packaging/.DS_Store').write_bytes(b'Finder metadata')
+        gate.require_quality(self.root, self.build)
+
+    def testMissingCheckCannotBecomeAPass(self):
+        del self.quality['checks']['isolation']; self.save()
+        with self.assertRaises(ValueError): gate.require_quality(self.root, self.build)
+
+    def testReplacedBinaryIsRejectedEvenWithTheOldManifest(self):
+        (self.root / 'dist/LidKeep.app/Contents/MacOS/LidKeepEngine').write_bytes(b'changed')
+        with self.assertRaises(ValueError): gate.require_runtime(self.root, self.build)
+
+    def testMissingProductCannotPassWithTwoMatchingButIncompleteReceipts(self):
+        del self.build['binary_sha256']['LidKeepRecovery']
+        self.save()
+        with self.assertRaisesRegex(ValueError, 'three executables'):
+            gate.require_runtime(self.root, self.build)
+
+    def testIncompleteFaultMatrixIsRejected(self):
+        del self.runtime['faults']['cases'][gate.FAULT_CASES[0]]; self.save()
+        with self.assertRaises(ValueError): gate.require_runtime(self.root, self.build)
+
+    def testDifferentToolchainAndDebugArtifactAreRejected(self):
+        with self.assertRaises(ValueError): gate.require_quality(self.root, {**self.build, 'swift_version': 'other'})
+        with self.assertRaises(ValueError): gate.require_runtime(self.root, {**self.build, 'configuration': 'debug'})
+
+    def testFailedLatestAttemptCannotReuseAnOlderPass(self):
+        self.runtime['status'] = 'failed'; self.save()
+        with self.assertRaises(ValueError): gate.require_runtime(self.root, self.build)
+
+    def testFaultsFromAnotherEnvironmentCannotBeReused(self):
+        self.runtime['faults']['environment'] = {**self.environment, 'os_build': 'older build'}
+        self.save()
+        with self.assertRaises(ValueError): gate.require_runtime(self.root, self.build)
