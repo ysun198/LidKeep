@@ -1,51 +1,37 @@
-# LidKeep
+<h1 align="center">
+  <img src="https://raw.githubusercontent.com/ysun198/LidKeep/refs/tags/installer-0.33.0-194/logo.png" width="108" height="108" alt=""><br>
+  LidKeep
+</h1>
 
-**简体中文** · [English](README.en.md)
+<p align="center">
+  <strong>合上 MacBook，任务继续运行。</strong><br>
+  用电池也行，无需外接显示器。
+</p>
 
-LidKeep 让 Apple Silicon MacBook 在合盖后继续运行，支持电池供电和无外接显示器。系统要求 macOS 15 或更高版本。App 无需登录，安装或随系统启动后，合盖运行默认关闭。
+<p align="center">
+  <a href="https://github.com/ysun198/LidKeep/releases/download/installer-0.33.0-194/LidKeep-0.33.0-194-arm64.pkg"><strong>下载 0.33.0（PKG）</strong></a> &nbsp;·&nbsp;
+  <a href="docs/GUIDE.md">使用指南</a> &nbsp;·&nbsp;
+  <a href="README.en.md">English</a><br>
+  <sub>Apple 芯片的 MacBook &nbsp;·&nbsp; macOS 15 或更高版本 &nbsp;·&nbsp; 已通过 Apple 公证</sub>
+</p>
 
-## 使用
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/ysun198/LidKeep/refs/tags/installer-0.33.0-194/menu-dark.png">
+    <img src="https://raw.githubusercontent.com/ysun198/LidKeep/refs/tags/installer-0.33.0-194/menu-light.png" width="640" alt="在菜单栏开启合盖运行，查看 30 分钟倒计时，再关闭合盖运行">
+  </picture>
+</p>
 
-- 点击顶栏图标，选择「开启合盖运行」。再次选择可关闭。可在设置中录制一个全局开关快捷键。
-- 首次使用默认不自动关闭、电池供电时继续运行、电量降至 20% 停止。倒计时可选 15、30、60 分钟，或在设置中输入 1–1440 分钟。倒计时开始后，顶栏菜单的「倒计时」一项按秒显示剩余时间，仍可从此项选择时长。运行中重设时长从后台受理请求时重新计时，更改电池选项保留原截止时间。
-- 选择电池供电时「合盖后休眠」，拔电后释放禁眠。若 Mac 一直醒着，重新接电可继续同一会话。实际睡眠、会话到期、热压力过高或使用电池时达到所选阈值，都会结束本次运行。
-- 点击开启或按快捷键时，LidKeep 检查系统禁眠开关和其他程序的合盖请求。有冲突时，macOS 通知会说明该退出哪些应用。系统横幅不可用时，顶栏菜单会打开并显示同一句话。普通播放、下载和防空闲休眠均可继续。处理后可再次开启。
-- 合盖运行首次成功开启后，LidKeep 会请求系统通知权限。运行意外中断后，开盖时可收到系统通知。顶栏菜单也会显示「合盖运行意外中断」，再次成功开启后收起。
-- 首次打开已签名、公证的 PKG 安装。日常更新在后台下载并校验。合盖运行停止且桌面空闲时，看到「更新已就绪」后点击「重启」。
-- 从 Finder 再次打开 App 或选择「设置…」可进入设置。关于页可查看版本、许可与源码，检查更新和复制诊断。
+### 让下载再跑半小时
 
-合盖后请保持通风。避免把正在执行高负载任务的 MacBook 放进包里。
+点菜单栏里的小电脑，选 **倒计时 → 30 分钟后**，再点 **开启合盖运行**。时间一到，Mac 就能正常休眠。
 
-## 工作区
+用电池时，LidKeep 默认在电量降到 **20%** 时停止。你也可以自己设定停止电量，或用快捷键随时开关。
 
-| 位置 | 内容 |
-| --- | --- |
-| [Sources](Sources) | App、会话合同、系统适配、两个后台服务和独立验收客户端 |
-| [Tests](Tests) | 策略、控制器、有限状态模型、界面和封装回归 |
-| [Resources](Resources) | App 版本与元数据、服务定义及第三方声明 |
-| [script](script) | 构建、签名、本机软件与运行验收 |
-| [packaging](packaging) | PKG、安装脚本、公证与更新源 |
-| `.build/` | 可再生成的 SwiftPM 依赖与构建缓存 |
-| `dist/` | 当前本机产物与验收回执。发行文件在 `releases/`，更新暂存文件在 `update-feed/`，旧证据在 `history/` |
+> 合盖时请保持通风。放进包里前，请先关闭合盖运行，确认 Mac 已休眠。
 
-## 开发
+---
 
-使用 Apple Silicon Mac、带 Swift 6.2 或更新版本工具链的 Xcode 和 Python 3.9+。第一次构建时 SwiftPM 下载固定版本的依赖。请从独立源码目录开始，先运行软件检查。该步骤无需发行团队证书，无需启用后台服务，也不修改系统休眠设置。
+[0.33.0（194）](https://github.com/ysun198/LidKeep/releases/tag/installer-0.33.0-194) 发布于开源之前。当前源码对应后续版本，按 [GPL-3.0-only](LICENSE) 授权。[品牌与图标](BRANDING.md) 单独管理。
 
-```sh
-./script/check.sh
-```
-
-单独调试策略可用 `xcrun swift test --filter PolicyTests`。运行界面和控制器测试可用 `xcrun swift test --filter AppStateTests`。测试通过替身驱动会话，不需要连接已安装的服务。更新测试在系统临时目录创建两份使用随机标识和临时签名的测试 App，通过本机回环地址下载。Sparkle 在退出时替换测试 App。测试不连接正式更新源，不替换已安装的 LidKeep。
-
-如需独立签名的 App，请按[社区构建](docs/MAINTENANCE.md#社区构建)使用自己的 Apple 开发团队。该构建不使用官方图标，不接收官方更新。参与开发前请阅读[贡献指南](CONTRIBUTING.md)和[安全反馈说明](SECURITY.md)。
-
-**带权限的运行入口仅用于已配置签名的官方开发机。** `./script/build_and_run.sh` 会退出旧实例并替换 `dist/LidKeep.app`。已安装 PKG 时还会同步替换系统服务使用的安装副本。签名、服务路径、恢复日志和更新源共同标识一个产品。独立发行需要自己的产品身份、状态目录、签名和更新源，避免与现有安装共享权限或覆盖其状态。
-
-## 源码范围与许可
-
-本项目的原创代码、测试、构建和安装脚本、文档与顶栏状态图按 [GNU GPL 第 3 版](LICENSE)（`GPL-3.0-only`，仅此版本）授权。版权和免责说明见 [NOTICE](NOTICE)。可以使用、修改和商业分发。分发时请保留许可声明，按 GPL 提供对应源码，并标明改动及日期。
-
-LidKeep 名称和官方 App 图标按[品牌说明](BRANDING.md)单独管理。官方叠光图标及签名凭据不在源码包内。KeyboardShortcuts 与 Sparkle 的许可见[第三方声明](Resources/ThirdPartyNotices.txt)。官方开源发行版的“关于”页可定位 `SOURCE.txt`，其中记录该构建对应的源码地址。
-
-行为与模块边界见[架构](docs/ARCHITECTURE.md)。自动化检查和实机验证范围见[验收](docs/ACCEPTANCE.md)。构建、调试和收尾见[维护](docs/MAINTENANCE.md)，签名、公证及安装见[分发](docs/DISTRIBUTION.md)。
+[从源码构建](docs/MAINTENANCE.md#社区构建) · [参与贡献](CONTRIBUTING.md) · [反馈问题](https://github.com/ysun198/LidKeep/issues) · [第三方许可](Resources/ThirdPartyNotices.txt)

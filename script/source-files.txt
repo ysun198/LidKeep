@@ -127,6 +127,8 @@ Tests/PackagingTests/test_validation.py
 docs/ACCEPTANCE.md
 docs/ARCHITECTURE.md
 docs/DISTRIBUTION.md
+docs/GUIDE.en.md
+docs/GUIDE.md
 docs/MAINTENANCE.md
 docs/references/UPDATE_REMINDERS.md
 packaging/build_pkg.py

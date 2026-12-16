@@ -20,7 +20,8 @@ MANIFEST = 'script/source-files.txt'
 DOCUMENTS = {'.gitignore', '.gitattributes', '.github/ISSUE_TEMPLATE/bug_report.md',
              '.github/PULL_REQUEST_TEMPLATE.md', 'README.md', 'README.en.md', 'CONTRIBUTING.md', 'SECURITY.md',
              'docs/ACCEPTANCE.md', 'docs/ARCHITECTURE.md',
-             'docs/DISTRIBUTION.md', 'docs/MAINTENANCE.md', 'docs/references/UPDATE_REMINDERS.md'}
+             'docs/DISTRIBUTION.md', 'docs/GUIDE.en.md', 'docs/GUIDE.md',
+             'docs/MAINTENANCE.md', 'docs/references/UPDATE_REMINDERS.md'}
 # Detect common accidental inclusions. The manifest and review of its contents
 # remain authoritative. No file content is sent to a scanning service.
 PRIVATE = re.compile(rb'-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----|\bgh[pousr]_[A-Za-z0-9]{30,}'
