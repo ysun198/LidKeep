@@ -33,6 +33,4 @@
 
 ---
 
-[0.33.0 (194)](https://github.com/ysun198/LidKeep/releases/tag/installer-0.33.0-194) predates the open-source release. The current source is for a later version and is licensed under [GPL-3.0-only](LICENSE). The [name and icon](BRANDING.md) are covered separately.
-
-[Build from source](docs/GUIDE.en.md#build-from-source) · [Contribute](CONTRIBUTING.md) · [Report an issue](https://github.com/ysun198/LidKeep/issues) · [Third-party notices](Resources/ThirdPartyNotices.txt)
+[Build from source](docs/GUIDE.en.md#build-from-source) · [Contribute](CONTRIBUTING.md) · [Report an issue](https://github.com/ysun198/LidKeep/issues) · [License](LICENSE) · [Third-party notices](Resources/ThirdPartyNotices.txt)

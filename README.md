@@ -33,6 +33,4 @@
 
 ---
 
-[0.33.0（194）](https://github.com/ysun198/LidKeep/releases/tag/installer-0.33.0-194) 发布于开源之前。当前源码对应后续版本，按 [GPL-3.0-only](LICENSE) 授权。[品牌与图标](BRANDING.md) 单独管理。
-
-[从源码构建](docs/MAINTENANCE.md#社区构建) · [参与贡献](CONTRIBUTING.md) · [反馈问题](https://github.com/ysun198/LidKeep/issues) · [第三方许可](Resources/ThirdPartyNotices.txt)
+[从源码构建](docs/MAINTENANCE.md#社区构建) · [参与贡献](CONTRIBUTING.md) · [反馈问题](https://github.com/ysun198/LidKeep/issues) · [开源协议](LICENSE) · [第三方许可](Resources/ThirdPartyNotices.txt)
