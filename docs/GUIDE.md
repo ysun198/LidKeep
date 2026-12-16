@@ -40,6 +40,6 @@ Mac 实际进入睡眠、倒计时结束、系统热压力过高，或使用电�
 
 ## 源码与版本
 
-[0.33.0（194）](https://github.com/ysun198/LidKeep/releases/tag/installer-0.33.0-194) 发布于开源之前。后续官方开源构建可在 **关于 → 许可与源码** 中点击 **GPL-3.0-only**，打开记录该构建源码地址的 `SOURCE.txt` 所在目录。
+在 **设置 → 关于** 查看版本和构建号，再到[版本发布页](https://github.com/ysun198/LidKeep/releases)下载同一版本的 `.source.zip`。
 
 [社区构建](MAINTENANCE.md#社区构建) · [参与贡献](../CONTRIBUTING.md) · [架构](ARCHITECTURE.md) · [测试与验收](ACCEPTANCE.md) · [安装与分发](DISTRIBUTION.md) · [版权声明](../NOTICE)

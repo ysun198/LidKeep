@@ -159,6 +159,7 @@ script/release_signing.py
 script/sign_sparkle_framework.py
 script/source-files.txt
 script/source_notice.py
+script/sync_release_links.py
 script/update_source.py
 script/validate_runtime.py
 script/validate_xpc.sh

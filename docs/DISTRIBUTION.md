@@ -48,7 +48,7 @@ python3 -B script/export_distribution.py dist
 
 该工具只在本地生成 `LidKeep-<版本>-<构建号>-arm64.source.zip`，目标存在就停止。它复用[独立源码清单](../script/source-files.txt)，从上游读取 KeyboardShortcuts 和 Sparkle 对应版本，核对 Git 提交与许可。解压后的 `Dependencies/` 包含依赖源码和来源记录，省略 Sparkle 测试磁盘镜像等样本及 KeyboardShortcuts 示例。正常构建仍由 SwiftPM 获取锁定的依赖。更换依赖时同步更新 [Sparkle 对照](../script/export_distribution.py)和[第三方声明](../Resources/ThirdPartyNotices.txt)。
 
-源码仓库预设为 `ysun198/LidKeep`。如需更改，在构建前修改 [SOURCE_REPOSITORY](../script/source_notice.py)。源码发布单独进行。将上一步生成的 ZIP 作为对应源码提交的 Release 附件，标签取文件名去掉 `.source.zip` 后的部分。签名 App 中的 `Contents/Resources/SOURCE.txt` 指向该附件。核对下载内容后再分发安装包或发布自动更新。更新脚本会重新生成对应源码并通过匿名 HTTPS 比较摘要。缺失或不符时停止，不代为上传源码，也不调整仓库可见性。
+源码仓库预设为 `ysun198/LidKeep`。如需更改，在构建前修改 [SOURCE_REPOSITORY](../script/source_notice.py)。在对应源码提交上创建 `installer-<版本>-<构建号>` 标签，把安装包和 `.source.zip` 放在同一份 GitHub Release 中。以该版本的 `.source.zip` 为准。更新脚本会重新生成对应源码并通过匿名 HTTPS 比较摘要。缺失或不符时停止，不代为上传源码，也不调整仓库可见性。
 
 ## 发行机配置
 
@@ -66,7 +66,7 @@ xcrun notarytool history --keychain-profile "$LIDKEEP_NOTARY_PROFILE"
 
 ## 本机发行顺序
 
-先在 [Info.plist](../Resources/Info.plist) 递增 `CFBundleVersion`，并按需更新 `CFBundleShortVersionString`。App、后台、安装包及更新清单均从这一份元数据读取版本。
+先在 [Info.plist](../Resources/Info.plist) 递增 `CFBundleVersion`，并按需更新 `CFBundleShortVersionString`。执行 `python3 -B script/sync_release_links.py`，中英文首页和使用指南的下载链接会从同一份元数据生成。此命令只更新本地文档。在新附件可下载后再更新公开首页。已发布的构建号不复用。
 
 | 命令 | 输入与效果 |
 | --- | --- |

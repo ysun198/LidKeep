@@ -44,7 +44,7 @@ If the problem persists, [open an issue](https://github.com/ysun198/LidKeep/issu
 
 ## Build from source
 
-[0.33.0 (194)](https://github.com/ysun198/LidKeep/releases/tag/installer-0.33.0-194) predates the open-source release. In later official open-source builds, click **GPL-3.0-only** under **关于 → 许可与源码** (About → License and source) to reveal `SOURCE.txt` in Finder. It contains the source URL for that build.
+Check the version and build number in **设置 → 关于** (Settings → About), then download the matching `.source.zip` from [Releases](https://github.com/ysun198/LidKeep/releases).
 
 For the current source, use a Mac with Apple silicon, Xcode with Swift 6.2 or later, and Python 3.9 or later. Run `./script/check.sh` from the project root. SwiftPM fetches the pinned dependencies on the first build. The checks require no official certificates or running LidKeep services and leave system sleep settings unchanged.
 

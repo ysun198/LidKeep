@@ -16,6 +16,7 @@ import build_community as community
 import export_distribution as distribution
 from bundle_layout import APP_ICON, IDENTITY_FILE, LEGAL_FILES, MANAGED_KEY, PROJECT, daemon_files, release_stem
 from source_notice import notices, source_url, verify_notices
+from sync_release_links import updated_documents
 
 
 class OpenSourceTests(unittest.TestCase):
@@ -24,6 +25,28 @@ class OpenSourceTests(unittest.TestCase):
         self.addCleanup(work.cleanup)
         self.root = Path(work.name) / 'LidKeep'
         self.info = plistlib.loads((PROJECT / 'Resources/Info.plist').read_bytes())
+
+    def test_installer_links_and_source_use_the_same_release(self):
+        self.assertFalse(updated_documents(), 'Run python3 -B script/sync_release_links.py')
+        for name in ('README.md', 'README.en.md', 'docs/GUIDE.md', 'docs/GUIDE.en.md'):
+            path = self.root / name
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_bytes((PROJECT / name).read_bytes())
+        info = dict(self.info, CFBundleShortVersionString='1.2.3', CFBundleVersion='456')
+        (self.root / 'Resources').mkdir()
+        (self.root / 'Resources/Info.plist').write_bytes(plistlib.dumps(info))
+        base = 'https://github.com/ysun198/LidKeep/releases/download/installer-1.2.3-456/LidKeep-1.2.3-456-arm64'
+        self.assertEqual(source_url(release_stem(info)), base + '.source.zip')
+        changed = updated_documents(self.root)
+        self.assertEqual(len(changed), 4)
+        for path, text in changed.items():
+            self.assertEqual(text.count(base + '.pkg'), 1)
+            self.assertEqual(text.count('1.2.3'), 3)
+            path.write_text(text)
+        self.assertEqual(updated_documents(self.root), {})
+        (self.root / 'README.md').write_text('No installer link')
+        with self.assertRaisesRegex(ValueError, 'README.md'):
+            updated_documents(self.root)
 
     def test_community_identities_are_consistent_without_official_assets_or_feed(self):
         team = 'X012345678'

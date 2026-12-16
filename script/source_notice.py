@@ -2,13 +2,18 @@
 # SPDX-License-Identifier: GPL-3.0-only
 
 """One source location for the signed App, corresponding source and update checks."""
-from bundle_layout import LEGAL_FILES, PROJECT, release_stem
+from bundle_layout import ARCHITECTURE, LEGAL_FILES, PROJECT, release_stem
 
 SOURCE_REPOSITORY = 'ysun198/LidKeep'
 
 
+def release_asset_base(stem):
+    version_build = stem.removeprefix('LidKeep-').removesuffix(f'-{ARCHITECTURE}')
+    return f'https://github.com/{SOURCE_REPOSITORY}/releases/download/installer-{version_build}/{stem}'
+
+
 def source_url(stem):
-    return f'https://github.com/{SOURCE_REPOSITORY}/releases/download/{stem}/{stem}.source.zip'
+    return release_asset_base(stem) + '.source.zip'
 
 
 def notices(info, project=PROJECT, *, official):
