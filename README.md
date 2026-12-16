@@ -1,4 +1,4 @@
-<h3 align="center"><picture><img src="https://raw.githubusercontent.com/ysun198/LidKeep/a6ee761378a6c443dcfa5ce05895b3feed85b11d/logo.png" width="96" height="96" alt=""></picture><br>LidKeep｜你去生活，工作继续</h3>
+<h3 align="center"><picture><img src="https://raw.githubusercontent.com/ysun198/LidKeep/1ac86115467bae39224bca752e3e0dcab3801408/logo.png" width="96" height="96" alt=""></picture><br>LidKeep｜你去生活，工作继续</h3>
 
 <p align="center">
   <strong>任务持续运行，关上电脑也不停</strong><br>
@@ -14,12 +14,22 @@
 
 <p align="center">
   <picture>
-    <source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/ysun198/LidKeep/a6ee761378a6c443dcfa5ce05895b3feed85b11d/menu-dark.webp">
-    <img src="https://raw.githubusercontent.com/ysun198/LidKeep/a6ee761378a6c443dcfa5ce05895b3feed85b11d/menu-light.webp" width="608" alt="在菜单栏开启合盖运行，查看 30 分钟倒计时，再关闭合盖运行">
+    <source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/ysun198/LidKeep/1ac86115467bae39224bca752e3e0dcab3801408/menu-dark.webp">
+    <img src="https://raw.githubusercontent.com/ysun198/LidKeep/1ac86115467bae39224bca752e3e0dcab3801408/menu-light.webp" width="608" alt="在菜单栏开启合盖运行，查看 30 分钟倒计时，再关闭合盖运行">
   </picture>
 </p>
 
 > 合盖时请保持通风。放进包里前，请先关闭合盖运行，确认 Mac 已休眠。
+
+## 支持作者
+
+<p align="center">如果 LidKeep 帮到了你，欢迎请作者喝杯咖啡。</p>
+
+<p align="center">
+  <img src="https://raw.githubusercontent.com/ysun198/LidKeep/1ac86115467bae39224bca752e3e0dcab3801408/wechat-sponsor.png" alt="微信收款二维码" width="240" />
+  <br />
+  微信
+</p>
 
 ---
 

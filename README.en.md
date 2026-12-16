@@ -1,4 +1,4 @@
-<h3 align="center"><picture><img src="https://raw.githubusercontent.com/ysun198/LidKeep/a6ee761378a6c443dcfa5ce05895b3feed85b11d/logo.png" width="96" height="96" alt=""></picture><br>LidKeep | Life calls. Work goes on.</h3>
+<h3 align="center"><picture><img src="https://raw.githubusercontent.com/ysun198/LidKeep/1ac86115467bae39224bca752e3e0dcab3801408/logo.png" width="96" height="96" alt=""></picture><br>LidKeep | Life calls. Work goes on.</h3>
 
 <p align="center">
   <strong>Close your MacBook. Tasks keep running.</strong><br>
@@ -14,12 +14,22 @@
 
 <p align="center">
   <picture>
-    <source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/ysun198/LidKeep/a6ee761378a6c443dcfa5ce05895b3feed85b11d/menu-dark.webp">
-    <img src="https://raw.githubusercontent.com/ysun198/LidKeep/a6ee761378a6c443dcfa5ce05895b3feed85b11d/menu-light.webp" width="608" alt="Turning on LidKeep in the menu bar, checking a 30-minute timer and turning it off again">
+    <source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/ysun198/LidKeep/1ac86115467bae39224bca752e3e0dcab3801408/menu-dark.webp">
+    <img src="https://raw.githubusercontent.com/ysun198/LidKeep/1ac86115467bae39224bca752e3e0dcab3801408/menu-light.webp" width="608" alt="Turning on LidKeep in the menu bar, checking a 30-minute timer and turning it off again">
   </picture>
 </p>
 
 > Keep your MacBook well ventilated. Before putting it in a bag, turn off LidKeep and make sure your Mac is asleep.
+
+## Support the author
+
+<p align="center">If LidKeep helped you, feel free to buy the author a coffee.</p>
+
+<p align="center">
+  <img src="https://raw.githubusercontent.com/ysun198/LidKeep/1ac86115467bae39224bca752e3e0dcab3801408/wechat-sponsor.png" alt="WeChat payment QR code" width="240" />
+  <br />
+  WeChat（微信）
+</p>
 
 ---
 
