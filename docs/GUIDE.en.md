@@ -44,7 +44,7 @@ If the problem persists, [open an issue](https://github.com/ysun198/LidKeep/issu
 
 ## Build from source
 
-Check the version and build number in **设置 → 关于** (Settings → About), then download the matching `.source.zip` from [Releases](https://github.com/ysun198/LidKeep/releases).
+Check the version and build number in **设置 → 关于** (Settings → About). Open the [matching release](https://github.com/ysun198/LidKeep/releases) and choose **Source code (zip)** or **Source code (tar.gz)** under **Assets**.
 
 For the current source, use a Mac with Apple silicon, Xcode with Swift 6.2 or later, and Python 3.9 or later. Run `./script/check.sh` from the project root. SwiftPM fetches the pinned dependencies on the first build. The checks require no official certificates or running LidKeep services and leave system sleep settings unchanged.
 

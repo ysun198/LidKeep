@@ -152,7 +152,6 @@ script/bundle_layout.py
 script/check.sh
 script/check_isolation.py
 script/check_quality.py
-script/export_distribution.py
 script/export_source.py
 script/release_signing.py
 script/sign_sparkle_framework.py

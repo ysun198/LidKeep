@@ -1,7 +1,6 @@
 # SPDX-FileCopyrightText: 2026 LidKeep contributors
 # SPDX-License-Identifier: GPL-3.0-only
 
-import hashlib
 import json
 from pathlib import Path
 import plistlib
@@ -14,8 +13,8 @@ import zipfile
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / 'script'))
 import build_community as community
-import export_distribution as distribution
-from export_source import source_commit, source_files
+from app_bundle import binary_dependencies
+from export_source import source_commit, source_files, verify_github_archive
 from bundle_layout import APP_ICON, IDENTITY_FILE, LEGAL_FILES, MANAGED_KEY, PROJECT, daemon_files, release_stem
 from source_notice import notices, source_url, verify_notices
 from sync_release_links import updated_documents
@@ -38,7 +37,8 @@ class OpenSourceTests(unittest.TestCase):
         (self.root / 'Resources').mkdir()
         (self.root / 'Resources/Info.plist').write_bytes(plistlib.dumps(info))
         base = 'https://github.com/ysun198/LidKeep/releases/download/installer-1.2.3-456/LidKeep-1.2.3-456-arm64'
-        self.assertEqual(source_url(release_stem(info)), base + '.source.zip')
+        self.assertEqual(source_url(release_stem(info)),
+                         'https://github.com/ysun198/LidKeep/archive/refs/tags/installer-1.2.3-456.zip')
         changed = updated_documents(self.root)
         self.assertEqual(len(changed), 4)
         for path, text in changed.items():
@@ -124,13 +124,19 @@ class OpenSourceTests(unittest.TestCase):
                 verify_notices(self.root, self.info, official=True)
             (resources / name).write_bytes(data)
 
-    def test_source_tag_and_binary_pin_must_match(self):
-        with patch.object(distribution, 'binary_dependencies', return_value={}):
-            with self.assertRaisesRegex(ValueError, 'Sparkle'):
-                distribution.dependencies(PROJECT)
-        with patch.object(distribution.subprocess, 'check_output', return_value='different\n'):
-            with self.assertRaisesRegex(ValueError, 'revision'):
-                list(distribution.upstream_files(self.root, 'Sparkle', 'expected'))
+    def test_swiftpm_dependencies_match_notices_and_upstream_source_links(self):
+        pin, = json.loads((PROJECT / 'Package.resolved').read_bytes())['pins']
+        notes = (PROJECT / 'Resources/ThirdPartyNotices.txt').read_text()
+        docs = (PROJECT / 'docs/DISTRIBUTION.md').read_text()
+        self.assertEqual(pin['location'], 'https://github.com/sindresorhus/KeyboardShortcuts')
+        self.assertIn('KeyboardShortcuts ' + pin['state']['version'] + '\n' + pin['location']
+                      + '\nRevision: ' + pin['state']['revision'], notes)
+        self.assertIn(pin['location'] + '/tree/' + pin['state']['revision'], docs)
+        sparkle = binary_dependencies(PROJECT)['Sparkle']
+        self.assertEqual(sparkle, {'version': '2.10.1',
+                                  'checksum': '4c2e48a3e50ebcc2c88a58a4c7264a1a99c3c31857ce754357afb9cdb323022a'})
+        self.assertIn('Sparkle ' + sparkle['version'] + '\nhttps://github.com/sparkle-project/Sparkle', notes)
+        self.assertIn('https://github.com/sparkle-project/Sparkle/tree/ab7d71291238df6e0492143b120c9b696a35f603', docs)
 
     def test_source_export_pins_bytes_modes_and_commit_even_if_version_is_unchanged(self):
         def git(*args):
@@ -150,13 +156,9 @@ class OpenSourceTests(unittest.TestCase):
         git('add', '-f', '.')
         git('commit', '-qm', 'fixture')
         head = git('rev-parse', 'HEAD')
-        stem = release_stem(self.info)
-        record = self.root / 'dist/releases' / (stem + '.build.json')
-        record.parent.mkdir(parents=True)
-        record.write_text(json.dumps({'source_commit': head}))
 
         def revision():
-            return distribution.release_revision(self.root, stem, source_files(self.root))
+            return source_commit(self.root, source_files(self.root))
 
         self.assertEqual(revision(), head)
         path = self.root / 'Package.swift'
@@ -175,26 +177,33 @@ class OpenSourceTests(unittest.TestCase):
         git('add', 'Package.swift')
         self.assertEqual(revision(), head)
         git('commit', '--allow-empty', '-qm', 'same files, different commit')
-        with self.assertRaisesRegex(ValueError, '发行提交'):
-            distribution.export(self.root, self.root)
-        self.assertFalse((self.root / (stem + '.source.zip')).exists())
+        self.assertNotEqual(revision(), head)
 
-    def test_source_archive_includes_dependency_sources_and_checks_license_text(self):
-        self.root.mkdir()
-        files = {'KeyboardShortcuts': ('url', '3.1.0', 'revision'), 'Sparkle': ('url', '2.10.1', 'revision')}
-        fixture = [('LICENSE', b'MIT License', False), ('Sources/file.swift', b'source', False)]
-        with patch.object(distribution, 'release_revision', return_value='a' * 40), patch.object(
-            distribution, 'dependencies', return_value=files
-        ), patch.object(
-            distribution.subprocess, 'run'
-        ), patch.object(distribution, 'upstream_files', return_value=fixture) as upstream:
-            path, digest, commit = distribution.export(self.root)
-            self.assertEqual(digest, hashlib.sha256(path.read_bytes()).hexdigest())
-            self.assertEqual(path.name, release_stem(self.info) + '.source.zip')
-            with zipfile.ZipFile(path) as archive:
-                self.assertIn(commit.encode(), archive.read('LidKeep/Dependencies/SOURCES.txt'))
-                for name in files:
-                    self.assertEqual(archive.read(f'LidKeep/Dependencies/{name}/Sources/file.swift'), b'source')
-            upstream.return_value = [('LICENSE', b'new license', False)]
-            with self.assertRaisesRegex(ValueError, 'license'):
-                distribution.export(self.root)
+    def test_github_archives_match_the_tree_across_recompression(self):
+        path = self.root.with_suffix('.zip')
+        files = [('Package.swift', b'package', False), ('script/run', b'run', True)]
+
+        def archive(entries, compression=zipfile.ZIP_STORED):
+            with zipfile.ZipFile(path, 'w') as out:
+                for name, data, mode in entries:
+                    item = zipfile.ZipInfo(name)
+                    item.external_attr = mode << 16 or 1
+                    out.writestr(item, data, compress_type=compression)
+
+        normal = ('LidKeep-tag/Package.swift', b'package', 0)
+        executable = ('LidKeep-tag/script/run', b'run', 0o100755)
+        archive([normal, executable])
+        verify_github_archive(path, files)
+        archive([executable, normal], zipfile.ZIP_DEFLATED)
+        verify_github_archive(path, files)
+        for case in ([normal], [normal, executable, ('LidKeep-tag/extra', b'', 0)],
+                     [normal, (executable[0], b'RUN', executable[2])],
+                     [normal, (executable[0], b'run', 0)],
+                     [(normal[0], b'package', 0o120644), executable],
+                     [('other/Package.swift', b'package', 0), executable]):
+            with self.subTest(entries=case), self.assertRaises(ValueError):
+                archive(case)
+                verify_github_archive(path, files)
+        path.write_bytes(b'not an archive')
+        with self.assertRaises(ValueError):
+            verify_github_archive(path, files)

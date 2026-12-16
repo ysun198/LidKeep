@@ -32,5 +32,5 @@ docs/references/RELEASE_ACCEPTANCE_HISTORY.md
 # Official artwork is maintained independently.
 /marketing/
 
-# The corresponding-source archive includes dependency snapshots.
+# Local copies of upstream sources.
 /Dependencies/

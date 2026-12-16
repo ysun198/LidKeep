@@ -17,7 +17,7 @@ def release_asset_base(stem):
 
 
 def source_url(stem):
-    return release_asset_base(stem) + '.source.zip'
+    return f'https://github.com/{SOURCE_REPOSITORY}/archive/refs/tags/{release_tag(stem)}.zip'
 
 
 def notices(info, project=PROJECT, *, official):

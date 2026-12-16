@@ -448,30 +448,41 @@ class PackageTests(unittest.TestCase):
 
     def test_source_gate_requires_the_exact_public_file_before_writing_github(self):
         archive = Path('LidKeep-1.0-1-arm64.zip')
-        source = archive.with_suffix('.source.zip')
         commit = 'c' * 40
+        info = dict(CFBundleShortVersionString='1.0', CFBundleVersion='1')
+        files = [('Resources/Info.plist', plistlib.dumps(info), False)]
         with patch.object(publish, 'prepare_update', return_value=('tool', archive, 'item', commit)), patch.object(
-            publish, 'export_distribution', return_value=(source, 'digest', commit)
-        ) as export, patch.object(publish, 'gh', return_value=commit + '\n') as gh, patch.object(
-            publish, 'wait_for_download', side_effect=ValueError('source unavailable')
-        ) as download:
-            with self.assertRaisesRegex(ValueError, 'source unavailable'):
+            publish, 'source_files', return_value=files
+        ), patch.object(publish, 'source_commit', return_value=commit) as revision, patch.object(
+            publish, 'gh', return_value=commit + '\n'
+        ) as gh, patch.object(publish, 'download', return_value=False) as download, patch.object(
+            publish, 'verify_github_archive', side_effect=ValueError('bad archive')
+        ) as verify, patch.object(publish, 'publish_archive') as upload:
+            with self.assertRaisesRegex(ValueError, '无法下载'):
                 publish.main()
             tag = 'repos/ysun198/LidKeep/commits/refs/tags/installer-1.0-1'
             gh.assert_called_once_with('api', tag, '--jq', '.sha')
-            download.assert_called_once_with(publish.source_url(archive.stem), 'digest', seconds=30)
+            self.assertEqual(download.call_args.args[0], publish.source_url(archive.stem))
+            verify.assert_not_called()
+            download.return_value = True
+            with self.assertRaisesRegex(ValueError, 'bad archive'):
+                publish.main()
+            verify.assert_called_once_with(download.call_args.args[1], files)
             gh.return_value = 'd' * 40
             with self.assertRaisesRegex(ValueError, '源码标签'):
                 publish.main()
+            self.assertEqual(gh.call_args_list, [call('api', tag, '--jq', '.sha')] * 3)
             gh.reset_mock()
-            export.return_value = (source, 'digest', 'e' * 40)
+            revision.return_value = 'e' * 40
             with self.assertRaisesRegex(ValueError, '提交'):
                 publish.main()
-            export.return_value = (Path('other.source.zip'), 'other', commit)
-            with self.assertRaisesRegex(ValueError, '源码包版本'):
+            revision.return_value = commit
+            files[0] = (files[0][0], plistlib.dumps(dict(info, CFBundleVersion='2')), False)
+            with self.assertRaisesRegex(ValueError, '源码版本'):
                 publish.main()
-            self.assertEqual(download.call_count, 1)
+            self.assertEqual(download.call_count, 2)
             gh.assert_not_called()
+            upload.assert_not_called()
 
     def test_first_upload_posts_the_zip_to_the_release_asset_endpoint(self):
         with tempfile.TemporaryDirectory() as directory:

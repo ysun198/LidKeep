@@ -18,6 +18,7 @@ or Resources/ThirdPartyNotices.txt in the source tree.
 No trademark rights in the LidKeep name or official logo are granted.
 See BRANDING.md for the scope of the separate brand policy.
 
-For the source of an official build, download the matching .source.zip
-alongside the installer at https://github.com/ysun198/LidKeep/releases.
+For an official build, choose Source code (zip) or Source code (tar.gz)
+on its release page at https://github.com/ysun198/LidKeep/releases.
+The release notes also link to the upstream dependency sources.
 For a modified build contact its distributor for the matching source.

@@ -8,6 +8,7 @@ import base64
 import hashlib
 import json
 from pathlib import Path
+import plistlib
 import subprocess
 import tempfile
 import time
@@ -15,7 +16,8 @@ from urllib.parse import quote
 import xml.etree.ElementTree as ET
 
 from generate_update_feed import prepare_update, signed_archives, write_feed
-from export_distribution import export as export_distribution
+from bundle_layout import PROJECT, release_stem
+from export_source import source_commit, source_files, verify_github_archive
 from source_notice import SOURCE_REPOSITORY, release_tag, source_url
 from update_source import APPCAST_URL, ASSET_TAG, ASSET_URL_PREFIX, FEED_FILE, REPOSITORY
 from validation import file_sha256
@@ -44,17 +46,21 @@ def remote_feed():
     return file['sha'], base64.b64decode(''.join(file['content'].split()), validate=True)
 
 
+def download(url, destination):
+    received = subprocess.run([
+        '/usr/bin/curl', '-q', '--proto', '=https', '--fail', '--location', '--silent', '--show-error',
+        '--connect-timeout', '8', '--max-time', '30', '--header', 'Cache-Control: no-cache',
+        '--output', str(destination), url,
+    ], capture_output=True)
+    return received.returncode == 0
+
+
 def wait_for_download(url, expected_sha, seconds=330):
     deadline = time.monotonic() + seconds
     with tempfile.TemporaryDirectory(prefix='lidkeep-download-sample-') as directory:
         response = Path(directory) / 'download'
         while time.monotonic() < deadline:
-            received = subprocess.run([
-                '/usr/bin/curl', '-q', '--proto', '=https', '--fail', '--location', '--silent', '--show-error',
-                '--connect-timeout', '8', '--max-time', '30', '--header', 'Cache-Control: no-cache',
-                '--output', str(response), url,
-            ], capture_output=True)
-            if received.returncode == 0 and file_sha256(response) == expected_sha:
+            if download(url, response) and file_sha256(response) == expected_sha:
                 return
             time.sleep(3)
     raise ValueError(f'无法确认 GitHub 返回已验证的文件：{url}')
@@ -106,14 +112,18 @@ def commit_feed(contents, sha):
 def require_published_source(stage, archive, expected_commit):
     # Source publication is always a separate, deliberate operation. This
     # read-only check must succeed before the first update-repository write.
-    source, digest, commit = export_distribution(stage)
-    if source.name != archive.stem + '.source.zip' or commit != expected_commit:
-        raise ValueError('源码包版本或提交与已验收的更新包不一致。')
+    files = list(source_files(PROJECT))
+    info = plistlib.loads(next(data for name, data, _ in files if name == 'Resources/Info.plist'))
+    if release_stem(info) != archive.stem or source_commit(PROJECT, files) != expected_commit:
+        raise ValueError('源码版本或提交与已验收的更新包不一致。')
     tag = release_tag(archive.stem)
     remote = gh('api', f'repos/{SOURCE_REPOSITORY}/commits/refs/tags/{tag}', '--jq', '.sha')
-    if remote.strip() != commit:
+    if remote.strip() != expected_commit:
         raise ValueError('GitHub 源码标签与安装包的发行提交不一致。')
-    wait_for_download(source_url(archive.stem), digest, seconds=30)
+    source = stage / (tag + '.zip')
+    if not download(source_url(archive.stem), source):
+        raise ValueError('无法下载 GitHub 自动生成的源码包。')
+    verify_github_archive(source, files)
 
 
 def main():

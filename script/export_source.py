@@ -2,7 +2,7 @@
 # SPDX-FileCopyrightText: 2026 LidKeep contributors
 # SPDX-License-Identifier: GPL-3.0-only
 
-"""Create a local, reproducible LidKeep source archive without traversing Git history."""
+"""Validate release sources and export local snapshots for development."""
 import argparse
 import hashlib
 import os
@@ -80,6 +80,32 @@ def source_commit(root, files):
     if staged or tree != expected:
         raise ValueError('发行文件与 Git 提交不一致，请先核对并提交源码。')
     return commit
+
+
+def verify_github_archive(path, files):
+    """GitHub controls the ZIP wrapper. Compare the files, not the compressed bytes."""
+    expected = {name: (data, executable) for name, data, executable in files}
+    try:
+        with zipfile.ZipFile(path) as archive:
+            roots = {entry.filename.partition('/')[0] for entry in archive.infolist()}
+            if len(roots) != 1 or '' in roots:
+                raise ValueError('GitHub 源码包的根目录不一致。')
+            for entry in archive.infolist():
+                if entry.is_dir():
+                    continue
+                name = entry.filename.partition('/')[2]
+                if name not in expected:
+                    raise ValueError('GitHub 源码包有额外或重复的文件：' + name)
+                data, executable = expected.pop(name)
+                mode = entry.external_attr >> 16
+                # git archive omits Unix mode bits for ordinary non-executables.
+                if (stat.S_IFMT(mode) not in (0, stat.S_IFREG) or bool(mode & 0o111) != executable
+                        or entry.file_size != len(data) or archive.read(entry) != data):
+                    raise ValueError('GitHub 源码与发行提交不一致：' + name)
+    except zipfile.BadZipFile as error:
+        raise ValueError('无法读取 GitHub 源码包。') from error
+    if expected:
+        raise ValueError('GitHub 源码包缺少文件：' + min(expected))
 
 
 def export(destination, root=PROJECT):

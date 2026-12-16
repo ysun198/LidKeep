@@ -39,18 +39,14 @@ App、Engine 和 Recovery 启动时由 macOS 校验当前进程的签名。发�
 
 官方图标由维护者在本机单独提供，构建路径为 `marketing/icon-dieguang/LidKeep-Dieguang.icns`，此目录不进 Git。官方签名构建会核对该文件，社区构建不依赖它。见[品牌说明](../BRANDING.md)。
 
-每个正式构建对应一个 Git 提交。打包时核对提交中的文件、内容和执行权限，把完整提交号写入 `dist/releases/*.build.json` 的 `source_commit`。恢复打包、公证和导出源码均使用该提交。后续文档或工具变更不改变已发布构建的来源。
+每个正式构建对应一个 Git 提交。打包时核对提交中的文件、内容和执行权限，把完整提交号写入 `dist/releases/*.build.json` 的 `source_commit`。在[源码仓库](https://github.com/ysun198/LidKeep)给这个提交创建 `installer-<版本>-<构建号>` 标签。GitHub 会在 Release 的 Assets 下提供 **Source code (zip)** 和 **Source code (tar.gz)**，无需另传源码附件。
 
-完成打包后，在同一提交上导出对应源码。下载页在二进制旁提供免费源码链接，至少在二进制可下载期间保持有效。详见 [GPL 第 6 条](https://www.gnu.org/licenses/gpl-3.0.html#section6)。
+发布说明在安装包旁提供[源码 ZIP 地址](../script/source_notice.py)及下列依赖的上游源码链接。只要二进制仍可下载，就保留对应的源码入口。详见 [GPL 第 6 条](https://www.gnu.org/licenses/gpl-3.0.html#section6)。
 
-```sh
-mkdir -p dist
-python3 -B script/export_distribution.py dist
-```
+- [KeyboardShortcuts 3.1.0](https://github.com/sindresorhus/KeyboardShortcuts/tree/772133d9dbe800fdac0473226822994c5c162c58) 的源码提交由 [Package.resolved](../Package.resolved) 锁定。
+- [Sparkle 2.10.1](https://github.com/sparkle-project/Sparkle/tree/ab7d71291238df6e0492143b120c9b696a35f603) 以预编译框架交付。[Package.swift](../Package.swift) 锁定了下载地址和校验值。
 
-该工具只在本地生成 `LidKeep-<版本>-<构建号>-arm64.source.zip`，目标存在就停止。它复用[独立源码清单](../script/source-files.txt)，从上游读取 KeyboardShortcuts 和 Sparkle 对应版本，核对 Git 提交与许可。解压后的 `Dependencies/` 包含依赖源码和来源记录，省略 Sparkle 测试磁盘镜像等样本及 KeyboardShortcuts 示例。正常构建仍由 SwiftPM 获取锁定的依赖。更换依赖时同步更新 [Sparkle 对照](../script/export_distribution.py)和[第三方声明](../Resources/ThirdPartyNotices.txt)。
-
-源码仓库预设为 `ysun198/LidKeep`。如需更改，在构建前修改 [SOURCE_REPOSITORY](../script/source_notice.py)。给导出命令打印的提交创建 `installer-<版本>-<构建号>` 标签，把安装包和 `.source.zip` 放在同一份 GitHub Release 中。源码包中的 `Dependencies/SOURCES.txt` 记录项目和依赖的提交。自动更新发布前会核对远端标签指向的提交，重新生成对应源码并通过匿名 HTTPS 比较摘要。缺失或不符时停止，不代为上传源码，也不调整仓库可见性。
+首次构建由 SwiftPM 获取依赖。升级时同步核对上游提交、[第三方声明](../Resources/ThirdPartyNotices.txt)和[版本测试](../Tests/PackagingTests/test_open_source.py)。自动更新发布前会核对远端标签指向的提交，匿名下载 GitHub 生成的 ZIP，逐项比较文件路径、内容和执行权限。任何差异都会在写入更新仓库前中止发布。
 
 ## 发行机配置
 
@@ -77,7 +73,7 @@ xcrun notarytool history --keychain-profile "$LIDKEEP_NOTARY_PROFILE"
 | `packaging/package_distribution.sh package` | 通过发行预检后，用可信时间戳签名 App 和内嵌程序，生成公证输入 |
 | `packaging/package_distribution.sh notarize <发行 PKG 路径>` | 先公证并装订 App，从同一 App 生成更新 ZIP 和首装 PKG。签名、公证并装订 PKG 后，在本机暂存签名清单与更新 ZIP。按摘要和提交 ID 续接中断的请求 |
 | `packaging/package_distribution.sh appcast` | 在 `dist/update-feed/` 准备签名清单和当前更新 ZIP，供本机核对 |
-| `packaging/package_distribution.sh publish` | 先在本机核对验收构建、公证记录与签名清单首项，核对对应源码的下载摘要，再验签线上历史，上传编译好的更新 ZIP。公开地址可下载且摘要相符后，提交签名清单并校验线上内容 |
+| `packaging/package_distribution.sh publish` | 先在本机核对验收构建、公证记录与签名清单首项，核对 Git 标签和源码包内的文件，再验签线上历史，上传编译好的更新 ZIP。公开地址可下载且摘要相符后，提交签名清单并校验线上内容 |
 
 执行公证前导出 `LIDKEEP_NOTARY_PROFILE=LidKeep-Notary`。成品在 `dist/releases/`。首装使用通过公证的 `.pkg`。GitHub 更新发布使用同一构建的 `.zip` 和签名清单。[Apple 代码签名](https://developer.apple.com/documentation/xcode/creating-distribution-signed-code-for-the-mac/) · [Apple 公证](https://developer.apple.com/documentation/security/notarizing-macos-software-before-distribution)
 
