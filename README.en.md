@@ -1,24 +1,21 @@
-<h1 align="center">
-  <img src="https://raw.githubusercontent.com/ysun198/LidKeep/refs/tags/installer-0.33.0-194/logo.png" width="108" height="108" alt=""><br>
-  LidKeep
-</h1>
+<h1 align="center"><picture><img src="https://raw.githubusercontent.com/ysun198/LidKeep/refs/tags/installer-0.33.0-194/logo.png" width="96" height="96" alt=""></picture><br>LidKeep</h1>
 
 <p align="center">
-  <strong>Close your MacBook. Keep your work running.</strong><br>
-  Works on battery power, even without an external display.
+  <strong>Close the lid. Your Mac stays awake.</strong><br>
+  No charger or external display needed.
 </p>
 
 <p align="center">
-  <a href="https://github.com/ysun198/LidKeep/releases/download/installer-0.33.0-194/LidKeep-0.33.0-194-arm64.pkg"><strong>Download 0.33.0 (PKG)</strong></a> &nbsp;·&nbsp;
-  <a href="docs/GUIDE.en.md">User guide</a> &nbsp;·&nbsp;
+  <a href="https://github.com/ysun198/LidKeep/releases/download/installer-0.33.0-194/LidKeep-0.33.0-194-arm64.pkg"><strong>Download 0.33.0</strong></a> ·
+  <a href="docs/GUIDE.en.md">Guide</a> ·
   <a href="README.md">简体中文</a><br>
-  <sub>MacBook with Apple silicon &nbsp;·&nbsp; macOS 15+ &nbsp;·&nbsp; Notarized by Apple &nbsp;·&nbsp; Chinese UI</sub>
+  <sub>Apple silicon &nbsp;·&nbsp; macOS 15+ &nbsp;·&nbsp; Chinese UI</sub>
 </p>
 
 <p align="center">
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/ysun198/LidKeep/refs/tags/installer-0.33.0-194/menu-dark.png">
-    <img src="https://raw.githubusercontent.com/ysun198/LidKeep/refs/tags/installer-0.33.0-194/menu-light.png" width="640" alt="Turning on LidKeep in the menu bar, checking a 30-minute timer and turning it off again">
+    <img src="https://raw.githubusercontent.com/ysun198/LidKeep/refs/tags/installer-0.33.0-194/menu-light.png" width="608" alt="Turning on LidKeep in the menu bar, checking a 30-minute timer and turning it off again">
   </picture>
 </p>
 

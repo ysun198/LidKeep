@@ -6,7 +6,7 @@
 
 You’ll need a MacBook with Apple silicon running macOS 15 or later. The app is in Simplified Chinese. The labels below match the menus on your Mac.
 
-1. [Download 0.33.0 (194)](https://github.com/ysun198/LidKeep/releases/download/installer-0.33.0-194/LidKeep-0.33.0-194-arm64.pkg), open the PKG and approve the installation. It installs LidKeep in Applications along with two background services.
+1. [Download 0.33.0 (194)](https://github.com/ysun198/LidKeep/releases/download/installer-0.33.0-194/LidKeep-0.33.0-194-arm64.pkg), open the signed and notarized PKG and approve the installation. It installs LidKeep in Applications along with two background services.
 2. Click the laptop icon in the menu bar and select **开启合盖运行** (Keep awake).
 3. Select **关闭合盖运行** (Stop keeping awake) to let your Mac sleep normally again.
 
