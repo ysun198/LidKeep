@@ -7,9 +7,13 @@ from bundle_layout import ARCHITECTURE, LEGAL_FILES, PROJECT, release_stem
 SOURCE_REPOSITORY = 'ysun198/LidKeep'
 
 
-def release_asset_base(stem):
+def release_tag(stem):
     version_build = stem.removeprefix('LidKeep-').removesuffix(f'-{ARCHITECTURE}')
-    return f'https://github.com/{SOURCE_REPOSITORY}/releases/download/installer-{version_build}/{stem}'
+    return f'installer-{version_build}'
+
+
+def release_asset_base(stem):
+    return f'https://github.com/{SOURCE_REPOSITORY}/releases/download/{release_tag(stem)}/{stem}'
 
 
 def source_url(stem):

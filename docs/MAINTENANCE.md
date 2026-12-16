@@ -25,11 +25,13 @@
 python3 -B script/build_community.py --team ABCDE12345
 ```
 
-输出为 `dist/LidKeep Community.app`。构建过程不启动、不安装、不覆盖已有 App。再次构建前先正常退出并移走旧社区版。源文件只在临时副本中生成。编译时，App 和两个服务共用 `org.lidkeep.community.<小写团队 ID>` 标识前缀。恢复记录位于 `/Library/Application Support/<应用标识>`，服务授权由 macOS 的 SMAppService 管理。开发版使用系统默认图标，没有官方更新源和更新公钥。
+输出为 `dist/LidKeep Community.app`。构建过程不启动、不安装、不覆盖已有 App。再次构建前先正常退出并移走旧社区版。脚本只在临时副本里调整 [Configuration.swift](../Sources/LidKeepCore/Configuration.swift) 的四个身份常量及相应的 plist。编译时，App 和两个服务共用 `org.lidkeep.community.<小写团队 ID>` 标识前缀。恢复记录位于 `/Library/Application Support/<应用标识>`，服务授权由 macOS 的 SMAppService 管理。开发版使用系统默认图标，没有官方更新源和更新公钥。
 
 不同版本仍会控制同一个系统休眠开关。请在单独的测试环境运行，避免同时开启其他版本或类似工具。社区构建仅供本地开发，没有公证。自行分发时，另行配置品牌、签名、安装器和更新渠道，保留对应源码以及可复现构建的团队配置。无需提供私钥。详见[品牌说明](../BRANDING.md)和[分发说明](DISTRIBUTION.md)。
 
 ## 独立源码导出
+
+以下命令适合本地试验。正式分发使用[与安装包同一提交的源码包](DISTRIBUTION.md#对应源码与品牌)。
 
 在 LidKeep 仓库根目录运行 `git status --short --untracked-files=all` 检查未提交的改动。用下面的命令对照 Git 跟踪的路径和源码清单。若有差异，逐项确认哪些文件属于交付范围。导出工具读取工作目录，尚未提交的修改也会进入导出包。
 

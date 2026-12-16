@@ -267,7 +267,7 @@ class PackageTests(unittest.TestCase):
 
     def test_reused_build_number_cannot_select_a_different_release_before_github(self):
         info = {'CFBundleShortVersionString': '1.0', 'CFBundleVersion': '1'}
-        manifest = dict(version='1.0', build='1', binary_sha256={'App': 'verified'},
+        manifest = dict(version='1.0', build='1', source_commit='a' * 40, binary_sha256={'App': 'verified'},
                         source_sha256={'a.swift': 'current'}, installer_managed=False)
         quality = {'test.swift': 'current'}
         record = dict(manifest, installer_managed=True, team=candidate.SIGNING_TEAM_ID, quality_inputs=quality,
@@ -300,7 +300,8 @@ class PackageTests(unittest.TestCase):
             output.mkdir(parents=True)
             archive = output / 'LidKeep-1.0-1-arm64.zip'
             archive.write_bytes(b'reviewed')
-            record = dict(archive_update_channel='fixture', pub_date='date', update_archive_sha256=file_sha256(archive))
+            record = dict(archive_update_channel='fixture', pub_date='date', source_commit='b' * 40,
+                          update_archive_sha256=file_sha256(archive))
             reviewed = feed.release_item(info, record, archive, 'signature')
             document = ET.fromstring('<rss><channel/></rss>')
             document.find('channel').append(reviewed)
@@ -311,7 +312,8 @@ class PackageTests(unittest.TestCase):
             ), patch.object(feed, 'PROJECT', root), patch.object(feed.subprocess, 'run') as verify, patch.object(
                 publish, 'gh'
             ) as gh:
-                _, staged, item = feed.prepare_update(root, reviewed=True)
+                _, staged, item, commit = feed.prepare_update(root, reviewed=True)
+                self.assertEqual(commit, record['source_commit'])
                 self.assertTrue(feed.same_release(item, reviewed))
                 self.assertEqual(staged.read_bytes(), b'reviewed')
                 self.assertEqual(verify.call_args_list, [
@@ -428,7 +430,7 @@ class PackageTests(unittest.TestCase):
         with patch.object(publish, 'gh', return_value=json.dumps(
             {'visibility': 'public', 'default_branch': 'main'}
         )), patch.object(publish, 'remote_feed', return_value=('prior-sha', b'prior feed')), patch.object(
-            publish, 'prepare_update', return_value=('tool', Path(archive_name), 'item')
+            publish, 'prepare_update', return_value=('tool', Path(archive_name), 'item', 'a' * 40)
         ), patch.object(publish, 'write_feed', side_effect=write_feed
         ), patch.object(publish, 'require_published_source') as source, patch.object(publish, 'publish_archive') as archive, patch.object(
             publish, 'commit_feed'
@@ -447,15 +449,25 @@ class PackageTests(unittest.TestCase):
     def test_source_gate_requires_the_exact_public_file_before_writing_github(self):
         archive = Path('LidKeep-1.0-1-arm64.zip')
         source = archive.with_suffix('.source.zip')
-        with patch.object(publish, 'prepare_update', return_value=('tool', archive, 'item')), patch.object(
-            publish, 'export_distribution', return_value=(source, 'digest')
-        ) as export, patch.object(publish, 'gh') as gh, patch.object(
+        commit = 'c' * 40
+        with patch.object(publish, 'prepare_update', return_value=('tool', archive, 'item', commit)), patch.object(
+            publish, 'export_distribution', return_value=(source, 'digest', commit)
+        ) as export, patch.object(publish, 'gh', return_value=commit + '\n') as gh, patch.object(
             publish, 'wait_for_download', side_effect=ValueError('source unavailable')
         ) as download:
             with self.assertRaisesRegex(ValueError, 'source unavailable'):
                 publish.main()
+            tag = 'repos/ysun198/LidKeep/commits/refs/tags/installer-1.0-1'
+            gh.assert_called_once_with('api', tag, '--jq', '.sha')
             download.assert_called_once_with(publish.source_url(archive.stem), 'digest', seconds=30)
-            export.return_value = (Path('other.source.zip'), 'other')
+            gh.return_value = 'd' * 40
+            with self.assertRaisesRegex(ValueError, '源码标签'):
+                publish.main()
+            gh.reset_mock()
+            export.return_value = (source, 'digest', 'e' * 40)
+            with self.assertRaisesRegex(ValueError, '提交'):
+                publish.main()
+            export.return_value = (Path('other.source.zip'), 'other', commit)
             with self.assertRaisesRegex(ValueError, '源码包版本'):
                 publish.main()
             self.assertEqual(download.call_count, 1)

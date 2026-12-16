@@ -1,6 +1,3 @@
-// SPDX-FileCopyrightText: 2026 LidKeep contributors
-// SPDX-License-Identifier: GPL-3.0-only
-
 import Foundation
 
 public enum Configuration {
@@ -10,8 +7,11 @@ public enum Configuration {
         ?? "开发构建"
     public static let buildNumber = Bundle.main.object(forInfoDictionaryKey: "CFBundleVersion") as? String
     public static let protocolVersion = 6
+    public static let appID = "com.ysun.lidkeep"
+    public static let signingTeamID = "FU7NG39K5N"
     public static let engineID = appID + ".engine"
     public static let recoveryID = appID + ".recovery"
+    public static let installedAppPath = "/Applications/LidKeep.app"
     public static let heartbeatInterval: TimeInterval = 4
     public static let engineRequestTimeout: TimeInterval = 8
     public static let recoveryRequestTimeout: TimeInterval = 2
@@ -27,6 +27,7 @@ public enum Configuration {
     public static let recoveryTimeout: TimeInterval = 5
     public static let maximumTimedMinutes = 24 * 60
     public static let batteryCutoff = 20
+    public static let stateDirectory = "/Library/Application Support/LidKeep"
 }
 
 public enum KeepMode: String, Codable, CaseIterable, Sendable {

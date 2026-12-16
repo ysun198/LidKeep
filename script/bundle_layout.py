@@ -9,7 +9,7 @@ import re
 
 PROJECT = Path(__file__).resolve().parents[1]
 LEGAL_FILES = ('LICENSE', 'NOTICE', 'BRANDING.md')
-IDENTITY_FILE = 'Sources/LidKeepCore/BuildIdentity.swift'
+IDENTITY_FILE = 'Sources/LidKeepCore/Configuration.swift'
 OFFICIAL_APP_ID = 'com.ysun.lidkeep'
 IDENTITY = (PROJECT / IDENTITY_FILE).read_text()
 APP_ID, = re.findall(r'^    public static let appID = "([a-z0-9.]+)"$', IDENTITY, re.M)

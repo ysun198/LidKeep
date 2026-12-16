@@ -1,6 +1,3 @@
-// SPDX-FileCopyrightText: 2026 LidKeep contributors
-// SPDX-License-Identifier: GPL-3.0-only
-
 import AppKit
 import LidKeepCore
 import SwiftUI
@@ -27,22 +24,6 @@ struct AboutSettingsView: View {
                         .foregroundStyle(.secondary)
                 } label: {
                     SettingsRowLabel(systemImage: "number", title: "版本")
-                }
-
-                if let resources = Bundle.main.resourceURL {
-                    LabeledContent {
-                        Button("GPL-3.0-only") {
-                            let files = ["SOURCE.txt", "LICENSE", "NOTICE", "BRANDING.md", "ThirdPartyNotices.txt"]
-                            NSWorkspace.shared.activateFileViewerSelecting(
-                                files.map { resources.appendingPathComponent($0) })
-                        }
-                        .buttonStyle(.bordered)
-                        .controlSize(.small)
-                        .help("在访达中查看许可、第三方声明与对应源码地址")
-                        .accessibilityIdentifier("licenseAndSourceButton")
-                    } label: {
-                        SettingsRowLabel(systemImage: "doc.text", title: "许可与源码")
-                    }
                 }
 
                 if state.phase != .reopen && updater.isConfigured {
@@ -74,7 +55,7 @@ struct AboutSettingsView: View {
                         .scaledToFit()
                         .frame(width: 56, height: 56)
                         .accessibilityHidden(true)
-                    Text(Bundle.main.object(forInfoDictionaryKey: "CFBundleDisplayName") as? String ?? "LidKeep")
+                    Text("LidKeep")
                         .font(.title2.weight(.semibold))
                         .foregroundStyle(.primary)
                 }

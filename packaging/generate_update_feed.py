@@ -138,7 +138,7 @@ def prepare_update(stage, *, reviewed=False):
         signature = sign_file(tool, archive)
         item = release_item(info, record, archive, signature)
     subprocess.run([str(tool), '--verify', str(archive), signature], check=True)
-    return tool, archive, item
+    return tool, archive, item, record['source_commit']
 
 
 def write_feed(stage, tool, item, previous):
@@ -161,7 +161,7 @@ def export_feed():
     with tempfile.TemporaryDirectory(prefix='.update-feed-', dir=output.parent) as directory:
         stage = Path(directory) / 'update-feed'
         stage.mkdir()
-        tool, _, item = prepare_update(stage)
+        tool, _, item, _ = prepare_update(stage)
         current = previous.read_bytes() if output.exists() else None
         write_feed(stage, tool, item, current)
         # On replacement, the old directory moves into this temporary

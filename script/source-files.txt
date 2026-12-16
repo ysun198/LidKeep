@@ -47,7 +47,6 @@ Sources/LidKeepApp/Updates/LidKeepUpdater.swift
 Sources/LidKeepApp/Updates/UpdateReminderPresentation.swift
 Sources/LidKeepApp/Updates/UpdateReminderView.swift
 Sources/LidKeepCore/ApplicationLifetime.swift
-Sources/LidKeepCore/BuildIdentity.swift
 Sources/LidKeepCore/Configuration.swift
 Sources/LidKeepCore/EngineCommand.swift
 Sources/LidKeepCore/IPC.swift

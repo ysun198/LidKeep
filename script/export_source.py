@@ -9,6 +9,7 @@ import os
 from pathlib import Path
 import re
 import stat
+import subprocess
 import tempfile
 import time
 import zipfile
@@ -50,6 +51,35 @@ def source_files(root):
         if PRIVATE.search(data):
             raise ValueError('Review potentially private content: ' + name)
         yield name, data, bool(path.stat().st_mode & 0o111)
+
+
+def source_commit(root, files):
+    """Identify an exact public tree, including raw bytes and executable bits."""
+    if not (root / '.git').exists():
+        raise ValueError('正式发行需要在 Git 仓库中进行。')
+    try:
+        def git(*args):
+            return subprocess.check_output(['git', *args], cwd=root)
+
+        commit = git('rev-parse', '--verify', 'HEAD^{commit}').decode().strip()
+        entries = git('ls-tree', '-r', '-z', '--full-tree', commit).split(b'\0')[:-1]
+        staged = git('diff', '--cached', '--name-only', '-z', commit)
+    except subprocess.CalledProcessError as error:
+        raise ValueError('无法核对发行提交。') from error
+    # Compare Git blob IDs directly. A clean index alone can hide line ending
+    # conversions, ignored build inputs or files marked assume-unchanged.
+    tree = {}
+    for entry in entries:
+        metadata, name = entry.split(b'\t', 1)
+        tree[name.decode()] = metadata.decode()
+    expected = {}
+    for name, data, executable in files:
+        mode = '100755' if executable else '100644'
+        oid = hashlib.sha1(f'blob {len(data)}\0'.encode() + data).hexdigest()
+        expected[name] = f'{mode} blob {oid}'
+    if staged or tree != expected:
+        raise ValueError('发行文件与 Git 提交不一致，请先核对并提交源码。')
+    return commit
 
 
 def export(destination, root=PROJECT):

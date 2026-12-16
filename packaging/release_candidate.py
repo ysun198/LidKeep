@@ -14,6 +14,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'script'))
 import notarization
 from app_bundle import verified_build
 from bundle_layout import APP, EXECUTABLES, MANAGED_KEY, PROJECT, SIGNING_TEAM_ID, release_stem
+from export_source import source_commit, source_files
 from release_signing import verify_release_app
 from update_source import APPCAST_URL, validate_update_feed
 from validation import file_sha256, quality_inputs, read_receipt, require_distribution
@@ -23,13 +24,17 @@ INSTALLER_OUTPUTS = {'.zip': 'update_archive_sha256', '.pkg': 'pkg_input_sha256'
 DELIVERY_KEYS = {*INSTALLER_OUTPUTS.values(), 'installed_binary_sha256'}
 
 
+def release_manifest(manifest):
+    return dict(manifest, source_commit=source_commit(PROJECT, source_files(PROJECT)))
+
+
 def current_build():
     manifest, info = verified_build()
     identity = verify_release_app(APP)
     if validate_update_feed(info, manifest.get('update_feed_url')) != APPCAST_URL:
         raise ValueError('发行版未绑定 LidKeep 更新地址。')
     require_distribution(PROJECT, manifest)
-    return manifest, info, identity
+    return release_manifest(manifest), info, identity
 
 
 def release_record(package, manifest):

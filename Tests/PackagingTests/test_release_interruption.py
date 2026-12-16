@@ -25,7 +25,7 @@ import release_installer as installer
 from validation import file_sha256, read_receipt
 
 INFO = {'CFBundleShortVersionString': '1.0', 'CFBundleVersion': '23'}
-MANIFEST = {'version': '1.0', 'build': '23', 'source_sha256': {'app': 'tested'}}
+MANIFEST = {'version': '1.0', 'build': '23', 'source_commit': 'a' * 40, 'source_sha256': {'app': 'tested'}}
 ARTIFACTS = {'.app.zip': b'signed app', '.zip': b'first update', '.pkg': b'first installer'}
 EXIT = 84
 
@@ -227,7 +227,7 @@ class ReleaseInterruptionTests(unittest.TestCase):
 
         def stage(folder):
             (folder / 'new.zip').write_bytes(b'new')
-            return 'tool', None, None
+            return 'tool', None, None, MANIFEST['source_commit']
 
         def write(folder, tool, item, previous):
             self.assertEqual(previous, b'old')

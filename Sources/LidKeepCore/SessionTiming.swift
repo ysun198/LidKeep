@@ -1,6 +1,3 @@
-// SPDX-FileCopyrightText: 2026 LidKeep contributors
-// SPDX-License-Identifier: GPL-3.0-only
-
 import Foundation
 
 /// A live contract is either unlimited or contains one validated countdown.

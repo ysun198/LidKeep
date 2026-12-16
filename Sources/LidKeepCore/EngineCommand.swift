@@ -1,6 +1,3 @@
-// SPDX-FileCopyrightText: 2026 LidKeep contributors
-// SPDX-License-Identifier: GPL-3.0-only
-
 import Foundation
 
 /// These values keep the integer wire format. Invalid raw values cannot enter

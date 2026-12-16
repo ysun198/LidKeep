@@ -13,7 +13,9 @@ import tempfile
 
 from app_bundle import binary_dependencies
 from bundle_layout import PROJECT, release_stem
-from export_source import source_files, write_archive
+from export_source import source_commit, source_files, write_archive
+from source_notice import SOURCE_REPOSITORY
+from validation import read_receipt
 
 # The SwiftPM Sparkle target pins a binary. Bind it to the upstream source commit too.
 SPARKLE = ('2.10.1', 'ab7d71291238df6e0492143b120c9b696a35f603',
@@ -53,11 +55,19 @@ def upstream_files(repo, name, revision):
             yield member.name, archive.extractfile(member).read(), bool(member.mode & 0o111)
 
 
+def release_revision(root, stem, files):
+    record = read_receipt(root / 'dist/releases' / (stem + '.build.json'))
+    if not record.get('source_commit') or record['source_commit'] != source_commit(root, files):
+        raise ValueError('当前源码与安装包的发行提交不一致。')
+    return record['source_commit']
+
+
 def export(directory, root=PROJECT):
     files = list(source_files(root))
     contents = {name: data for name, data, _ in files}
     stem = release_stem(plistlib.loads(contents['Resources/Info.plist']))
-    provenance = []
+    commit = release_revision(root, stem, files)
+    provenance = [f'LidKeep\nhttps://github.com/{SOURCE_REPOSITORY}/tree/{commit}\n']
     with tempfile.TemporaryDirectory(prefix='lidkeep-upstream-') as temp:
         for name, (url, version, revision) in dependencies(root).items():
             repo = Path(temp) / name
@@ -74,14 +84,14 @@ def export(directory, root=PROJECT):
     if list(source_files(root)) != files[:len(contents)]:
         raise ValueError('Project changed while preparing corresponding source.')
     destination = directory / (stem + '.source.zip')
-    return destination, write_archive(destination, sorted(files), SOURCE_EPOCH)
+    return destination, write_archive(destination, sorted(files), SOURCE_EPOCH), commit
 
 
 if __name__ == '__main__':
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('directory', type=Path, help='an existing local directory, no files overwritten')
     try:
-        path, digest = export(parser.parse_args().directory)
-        print(digest, path)
+        path, digest, commit = export(parser.parse_args().directory)
+        print(digest, path, commit)
     except (OSError, ValueError, subprocess.CalledProcessError) as error:
         raise SystemExit(str(error)) from error

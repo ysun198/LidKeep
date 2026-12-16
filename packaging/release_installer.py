@@ -19,7 +19,8 @@ import generate_update_feed
 import notarization
 import publish_github_updates
 import release_files
-from release_candidate import APP_OUTPUTS, INSTALLER_OUTPUTS, DELIVERY_KEYS, current_build, release_record, verify_delivery
+from release_candidate import (APP_OUTPUTS, INSTALLER_OUTPUTS, DELIVERY_KEYS, current_build,
+                               release_manifest, release_record, verify_delivery)
 
 from app_bundle import require_sources, valid_signing_identities, verify_executables
 from bundle_layout import APP, APP_ID, DAEMON_EXECUTABLES, PROJECT, SIGNING_TEAM_ID, release_stem
@@ -75,7 +76,8 @@ def package():
         prepared_archive = work / archive.name
         run('/usr/bin/ditto', '-c', '-k', '--sequesterRsrc', '--keepParent', app, prepared_archive)
         require_sources(manifest)
-        if quality_inputs(PROJECT) != inputs or read_receipt(APP.parent / 'current-build.json') != manifest:
+        current = release_manifest(read_receipt(APP.parent / 'current-build.json'))
+        if quality_inputs(PROJECT) != inputs or current != manifest:
             raise ValueError('打包期间发行输入已变化。')
         checksum = file_sha256(prepared_archive)
         record = dict(manifest, quality_inputs=inputs, installer_managed=True, team=team,

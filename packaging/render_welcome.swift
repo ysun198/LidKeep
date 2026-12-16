@@ -1,6 +1,3 @@
-// SPDX-FileCopyrightText: 2026 LidKeep contributors
-// SPDX-License-Identifier: GPL-3.0-only
-
 import AppKit
 
 private func renderWelcome(template: URL, icon: URL, output: URL) throws {

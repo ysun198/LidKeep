@@ -16,7 +16,7 @@ import xml.etree.ElementTree as ET
 
 from generate_update_feed import prepare_update, signed_archives, write_feed
 from export_distribution import export as export_distribution
-from source_notice import source_url
+from source_notice import SOURCE_REPOSITORY, release_tag, source_url
 from update_source import APPCAST_URL, ASSET_TAG, ASSET_URL_PREFIX, FEED_FILE, REPOSITORY
 from validation import file_sha256
 
@@ -103,20 +103,24 @@ def commit_feed(contents, sha):
     gh('api', '--method', 'PUT', f'{API}/contents/{FEED_FILE}', '--input', '-', data=json.dumps(payload))
 
 
-def require_published_source(stage, archive):
+def require_published_source(stage, archive, expected_commit):
     # Source publication is always a separate, deliberate operation. This
     # read-only check must succeed before the first update-repository write.
-    source, digest = export_distribution(stage)
-    if source.name != archive.stem + '.source.zip':
-        raise ValueError('源码包版本与已验收的更新包不一致。')
+    source, digest, commit = export_distribution(stage)
+    if source.name != archive.stem + '.source.zip' or commit != expected_commit:
+        raise ValueError('源码包版本或提交与已验收的更新包不一致。')
+    tag = release_tag(archive.stem)
+    remote = gh('api', f'repos/{SOURCE_REPOSITORY}/commits/refs/tags/{tag}', '--jq', '.sha')
+    if remote.strip() != commit:
+        raise ValueError('GitHub 源码标签与安装包的发行提交不一致。')
     wait_for_download(source_url(archive.stem), digest, seconds=30)
 
 
 def main():
     with tempfile.TemporaryDirectory(prefix='lidkeep-update-publish-') as directory:
         stage = Path(directory)
-        tool, archive, item = prepare_update(stage, reviewed=True)
-        require_published_source(stage, archive)
+        tool, archive, item, commit = prepare_update(stage, reviewed=True)
+        require_published_source(stage, archive, commit)
         repo = json.loads(gh('api', API))
         if repo['visibility'] != 'public' or repo['default_branch'] != 'main':
             raise ValueError('LidKeep 的更新仓库需要提供公开的 main 更新清单。')

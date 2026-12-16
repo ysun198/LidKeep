@@ -39,7 +39,9 @@ App、Engine 和 Recovery 启动时由 macOS 校验当前进程的签名。发�
 
 官方图标由维护者在本机单独提供，构建路径为 `marketing/icon-dieguang/LidKeep-Dieguang.icns`，此目录不进 Git。官方签名构建会核对该文件，社区构建不依赖它。见[品牌说明](../BRANDING.md)。
 
-每次面向用户提供 GPL 版本的 App、更新 ZIP 或安装包前，准备同一构建的对应源码，并在下载页紧邻二进制列出免费源码下载链接。不要用默认分支最新快照替代历史版本。保留下载服务至少覆盖相应二进制的可获取期间。详见 [GPL 第 6 条](https://www.gnu.org/licenses/gpl-3.0.html#section6)。
+每个正式构建对应一个 Git 提交。打包时核对提交中的文件、内容和执行权限，把完整提交号写入 `dist/releases/*.build.json` 的 `source_commit`。恢复打包、公证和导出源码均使用该提交。后续文档或工具变更不改变已发布构建的来源。
+
+完成打包后，在同一提交上导出对应源码。下载页在二进制旁提供免费源码链接，至少在二进制可下载期间保持有效。详见 [GPL 第 6 条](https://www.gnu.org/licenses/gpl-3.0.html#section6)。
 
 ```sh
 mkdir -p dist
@@ -48,7 +50,7 @@ python3 -B script/export_distribution.py dist
 
 该工具只在本地生成 `LidKeep-<版本>-<构建号>-arm64.source.zip`，目标存在就停止。它复用[独立源码清单](../script/source-files.txt)，从上游读取 KeyboardShortcuts 和 Sparkle 对应版本，核对 Git 提交与许可。解压后的 `Dependencies/` 包含依赖源码和来源记录，省略 Sparkle 测试磁盘镜像等样本及 KeyboardShortcuts 示例。正常构建仍由 SwiftPM 获取锁定的依赖。更换依赖时同步更新 [Sparkle 对照](../script/export_distribution.py)和[第三方声明](../Resources/ThirdPartyNotices.txt)。
 
-源码仓库预设为 `ysun198/LidKeep`。如需更改，在构建前修改 [SOURCE_REPOSITORY](../script/source_notice.py)。在对应源码提交上创建 `installer-<版本>-<构建号>` 标签，把安装包和 `.source.zip` 放在同一份 GitHub Release 中。以该版本的 `.source.zip` 为准。更新脚本会重新生成对应源码并通过匿名 HTTPS 比较摘要。缺失或不符时停止，不代为上传源码，也不调整仓库可见性。
+源码仓库预设为 `ysun198/LidKeep`。如需更改，在构建前修改 [SOURCE_REPOSITORY](../script/source_notice.py)。给导出命令打印的提交创建 `installer-<版本>-<构建号>` 标签，把安装包和 `.source.zip` 放在同一份 GitHub Release 中。源码包中的 `Dependencies/SOURCES.txt` 记录项目和依赖的提交。自动更新发布前会核对远端标签指向的提交，重新生成对应源码并通过匿名 HTTPS 比较摘要。缺失或不符时停止，不代为上传源码，也不调整仓库可见性。
 
 ## 发行机配置
 
@@ -66,7 +68,7 @@ xcrun notarytool history --keychain-profile "$LIDKEEP_NOTARY_PROFILE"
 
 ## 本机发行顺序
 
-先在 [Info.plist](../Resources/Info.plist) 递增 `CFBundleVersion`，并按需更新 `CFBundleShortVersionString`。执行 `python3 -B script/sync_release_links.py`，中英文首页和使用指南的下载链接会从同一份元数据生成。此命令只更新本地文档。在新附件可下载后再更新公开首页。已发布的构建号不复用。
+先在 [Info.plist](../Resources/Info.plist) 递增 `CFBundleVersion`，并按需更新 `CFBundleShortVersionString`。执行 `python3 -B script/sync_release_links.py`，中英文首页和使用指南的下载链接会从同一份元数据生成。核对后把代码和文档一起提交，再开始验收。新附件可下载后再更新公开首页。已发布的构建号不复用。
 
 | 命令 | 输入与效果 |
 | --- | --- |
