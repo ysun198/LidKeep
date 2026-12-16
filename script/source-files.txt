@@ -117,6 +117,7 @@ Tests/PackagingTests/test_installer.py
 Tests/PackagingTests/test_notarization.py
 Tests/PackagingTests/test_open_source.py
 Tests/PackagingTests/test_pkg.py
+Tests/PackagingTests/test_release.py
 Tests/PackagingTests/test_release_interruption.py
 Tests/PackagingTests/test_release_signing.py
 Tests/PackagingTests/test_runtime_validation.py
@@ -153,6 +154,7 @@ script/check.sh
 script/check_isolation.py
 script/check_quality.py
 script/export_source.py
+script/release.py
 script/release_signing.py
 script/sign_sparkle_framework.py
 script/source-files.txt

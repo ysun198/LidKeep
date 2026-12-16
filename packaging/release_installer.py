@@ -3,6 +3,7 @@
 # SPDX-License-Identifier: GPL-3.0-only
 
 """Prepare the private installer PKG and the matching Sparkle archive."""
+from contextlib import contextmanager
 from datetime import datetime, timezone
 from email.utils import format_datetime
 import fcntl
@@ -142,14 +143,8 @@ def notarize(target):
     print('LIDKEEP_UPDATE_ARCHIVE_READY', update)
 
 
-def main(arguments):
-    if not arguments or arguments == ['preflight']:
-        preflight()
-        return
-    action, *operands = arguments
-    operand_counts = {'package': 0, 'notarize': 1, 'appcast': 0, 'publish': 0}
-    if len(operands) != operand_counts.get(action):
-        raise SystemExit('用法：package_distribution.sh [preflight|package|notarize <LidKeep.pkg>|appcast|publish]')
+@contextmanager
+def release_lock():
     releases = PROJECT / 'dist/releases'
     releases.mkdir(parents=True, exist_ok=True)
     descriptor = os.open(releases, os.O_RDONLY)
@@ -158,6 +153,20 @@ def main(arguments):
             fcntl.flock(descriptor, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError as error:
             raise ValueError('另一个 LidKeep 发行操作正在运行。') from error
+        yield
+    finally:
+        os.close(descriptor)
+
+
+def main(arguments):
+    if not arguments or arguments == ['preflight']:
+        preflight()
+        return
+    action, *operands = arguments
+    operand_counts = {'package': 0, 'notarize': 1, 'appcast': 0, 'publish': 0}
+    if len(operands) != operand_counts.get(action):
+        raise SystemExit('用法：package_distribution.sh [preflight|package|notarize <LidKeep.pkg>|appcast|publish]')
+    with release_lock():
         if action == 'package':
             package()
         elif action == 'notarize':
@@ -167,8 +176,6 @@ def main(arguments):
             generate_update_feed.export_feed()
         else:
             publish_github_updates.main()
-    finally:
-        os.close(descriptor)
 
 
 if __name__ == '__main__':

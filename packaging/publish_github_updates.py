@@ -84,20 +84,24 @@ def release_assets(identifier):
     return {asset['name']: asset for page in pages for asset in page if asset['state'] == 'uploaded'}
 
 
+def ensure_asset(api, identifier, path, expected, asset, content_type):
+    """An interrupted upload can be reused only when its bytes match."""
+    if asset is None:
+        upload = f'https://uploads.github.com/{api}/releases/{identifier}/assets?name={quote(path.name)}'
+        asset = json.loads(gh('api', '--hostname', 'github.com', '--method', 'POST', upload,
+                              '--header', 'Content-Type: ' + content_type, '--input', str(path)))
+    if (asset['name'] != path.name or asset['state'] != 'uploaded'
+            or asset.get('digest') != f'sha256:{expected}'):
+        raise ValueError('同名 GitHub 附件与本次构建不一致：' + path.name)
+
+
 def publish_archive(archive, referenced):
     identifier = release_id()
     assets = release_assets(identifier)
     if referenced - {archive.name} - assets.keys():
         raise ValueError('GitHub 缺少更新清单引用的历史 ZIP。')
     expected = file_sha256(archive)
-    asset = assets.get(archive.name)
-    if asset is None:
-        upload = f'https://uploads.github.com/{API}/releases/{identifier}/assets?name={quote(archive.name)}'
-        asset = json.loads(gh('api', '--hostname', 'github.com', '--method', 'POST', upload,
-                              '--header', 'Content-Type: application/zip', '--input', str(archive)))
-    if (asset['name'] != archive.name or asset['state'] != 'uploaded'
-            or asset.get('digest') != f'sha256:{expected}'):
-        raise ValueError('同名 GitHub 更新 ZIP 与本次构建不一致。')
+    ensure_asset(API, identifier, archive, expected, assets.get(archive.name), 'application/zip')
     wait_for_download(ASSET_URL_PREFIX + quote(archive.name), expected)
 
 

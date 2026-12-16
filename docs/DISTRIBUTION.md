@@ -62,9 +62,24 @@ xcrun notarytool history --keychain-profile "$LIDKEEP_NOTARY_PROFILE"
 
 [Apple 公证工作流](https://developer.apple.com/documentation/security/customizing-the-notarization-workflow) · [创建 App 专用密码](https://support.apple.com/102654)
 
-## 本机发行顺序
+## 发布新版本
 
-先在 [Info.plist](../Resources/Info.plist) 递增 `CFBundleVersion`，并按需更新 `CFBundleShortVersionString`。执行 `python3 -B script/sync_release_links.py`，中英文首页和使用指南的下载链接会从同一份元数据生成。核对后把代码和文档一起提交，再开始验收。新附件可下载后再更新公开首页。已发布的构建号不复用。
+在已配置签名、公证和 GitHub 写权限的发行机上，基于公开的 `main` 提交好代码，保持工作区干净。版本号必填，更新说明可省略。
+
+```sh
+./script/release.py 0.34.0 "本次更新说明" --dry-run
+./script/release.py 0.34.0 "本次更新说明"
+```
+
+第一条只预览标签、下载链接和发布说明。第二条会正式发布，**包括 App 自动更新**。默认使用钥匙串里的 `LidKeep-Notary`，可用 `LIDKEEP_NOTARY_PROFILE` 指定其他配置。实机验收会运行故障测试并短暂改变休眠设置。请保持开盖、暂停合盖运行。通过桌面准入后会先在 `.local/rollback/` 保存回退副本。
+
+脚本递增构建号，把版本和中英文首页、指南中的下载链接一起提交到本地。测试、签名、公证通过后，给该提交打标签，核对 GitHub 自动生成的源码包，发布首装包和校验文件。两个文件都能匿名下载且摘要一致，才推送同一提交到 `main`，最后发布自动更新。
+
+网络中断后用相同版本号和说明重跑。保留原提交和 `dist/releases/`，脚本会核对已有回执、草稿和附件，遇到不同内容就停止。公证提交未收到回执时，先按[中断说明](#中断后继续)核实。
+
+### 分步排查
+
+日常发版无需逐条执行。单独检查下载链接时可运行 `python3 -B script/sync_release_links.py`，它按 [Info.plist](../Resources/Info.plist) 更新本地文档。
 
 | 命令 | 输入与效果 |
 | --- | --- |

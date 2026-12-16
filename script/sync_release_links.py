@@ -9,8 +9,9 @@ from bundle_layout import PROJECT, release_stem
 from source_notice import release_asset_base
 
 
-def updated_documents(root=PROJECT):
-    info = plistlib.loads((root / 'Resources/Info.plist').read_bytes())
+def updated_documents(root=PROJECT, *, info=None):
+    if info is None:
+        info = plistlib.loads((root / 'Resources/Info.plist').read_bytes())
     version, build = info['CFBundleShortVersionString'], info['CFBundleVersion']
     url = release_asset_base(release_stem(info)) + '.pkg'
     links = {
