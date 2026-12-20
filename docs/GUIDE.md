@@ -5,7 +5,7 @@
 ## 第一次安装
 
 1. 确认 MacBook 使用 Apple 芯片，系统为 macOS 15 或更高版本。
-2. [下载 0.33.0（194）安装包](https://github.com/ysun198/LidKeep/releases/download/installer-0.33.0-194/LidKeep-0.33.0-194-arm64.pkg)，双击打开，按提示授权安装。安装器会把 LidKeep 放入「应用程序」，并安装两个后台服务。
+2. [下载 0.33.1（195）安装包](https://github.com/ysun198/LidKeep/releases/download/installer-0.33.1-195/LidKeep-0.33.1-195-arm64.pkg)，双击打开，按提示授权安装。安装器会把 LidKeep 放入「应用程序」，并安装两个后台服务。
 3. 点击菜单栏里的小电脑，选择 **开启合盖运行**。想恢复正常休眠时，选择 **关闭合盖运行**。
 
 无需注册或登录。安装后和登录系统时，合盖运行默认关闭。首次成功开启后，LidKeep 会请求通知权限，方便在运行意外中断时提醒你。

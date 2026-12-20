@@ -6,7 +6,7 @@
 </p>
 
 <p align="center">
-  <a href="https://github.com/ysun198/LidKeep/releases/download/installer-0.33.0-194/LidKeep-0.33.0-194-arm64.pkg"><strong>下载 0.33.0</strong></a> ·
+  <a href="https://github.com/ysun198/LidKeep/releases/download/installer-0.33.1-195/LidKeep-0.33.1-195-arm64.pkg"><strong>下载 0.33.1</strong></a> ·
   <a href="docs/GUIDE.md">使用指南</a> ·
   <a href="README.en.md">English</a><br>
   <sub>Apple 芯片 &nbsp;·&nbsp; macOS 15+ &nbsp;·&nbsp; 已通过 Apple 公证</sub>
