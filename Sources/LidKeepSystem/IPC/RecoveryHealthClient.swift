@@ -1,5 +1,6 @@
 import Foundation
 import LidKeepCore
+import OSLog
 import Synchronization
 
 /// Confined to the engine's work queue. Liveness travels over signed XPC.
@@ -7,7 +8,8 @@ import Synchronization
 @ServiceActor
 public final class RecoveryHealthClient {
     private let queue = ServiceActor.queue
-    private let requirement: String
+    private let makeConnection: @Sendable () -> NSXPCConnection
+    private let logger = Logger(subsystem: Configuration.appID, category: "recovery-health")
     private struct Transport {
         var connection: NSXPCConnection?
         var lifetime: ConnectionLifetime?
@@ -16,8 +18,20 @@ public final class RecoveryHealthClient {
         let connected = Atomic(true)
     }
     private let transport = Mutex(Transport())
-    private var requestID: UUID?
-    private lazy var probeTimeout = ServiceDeadline { [weak self] in self?.invalidate() }
+    private struct Probe: Sendable {
+        let id = UUID()
+        let issuedAt = ContinuousTime.now()
+        let sentAt = ProcessInfo.processInfo.systemUptime
+        let renewal: RecoveryRenewal?
+
+        var remaining: TimeInterval {
+            if let renewal { return renewal.expiresAt - ProcessInfo.processInfo.systemUptime }
+            return issuedAt + Configuration.recoveryRequestTimeout - ContinuousTime.now()
+        }
+    }
+    private var pending: Probe?
+    private lazy var probeTimeout = ServiceDeadline { [weak self] in self?.checkTimeout() }
+    private let encoder = JSONEncoder()
     private var lastAttempt: TimeInterval?
     private var completions: [@ServiceActor (Bool) -> Void] = []
     private struct Arm {
@@ -33,22 +47,32 @@ public final class RecoveryHealthClient {
     public private(set) var requestCount: UInt64 = 0
     public var isConnected: Bool { transport.withLock { $0.lifetime?.connected.load(ordering: .acquiring) == true } }
 
-    public init(team: String) throws {
-        requirement = try SystemIdentity.requirement(identifier: Configuration.recoveryID, team: team)
+    public convenience init(team: String) throws {
+        let requirement = try SystemIdentity.requirement(identifier: Configuration.recoveryID, team: team)
+        self.init {
+            let connection = NSXPCConnection(machServiceName: Configuration.recoveryID, options: .privileged)
+            connection.setCodeSigningRequirement(requirement)
+            return connection
+        }
+    }
+
+    // Tests use an anonymous listener. The public entry point always pins the signed worker.
+    init(makeConnection: @escaping @Sendable () -> NSXPCConnection) {
+        self.makeConnection = makeConnection
     }
 
     package func checkReadiness(_ completion: @escaping @ServiceActor (Bool) -> Void) {
         completions.append(completion)
-        poll(payload: nil)
+        poll(nil)
     }
 
     package func renew(_ lease: EngineLease) {
-        // A missing payload means readiness, never a failed renewal.
-        guard let payload = try? JSONEncoder().encode(lease) else {
+        guard pending == nil else { return }
+        guard isConnected, let renewal = RecoveryRenewal(lease: lease, proof: pulse) else {
             invalidate()
             return
         }
-        poll(payload: payload)
+        poll(renewal)
     }
 
     /// A new start needs a fresh no-lease barrier after prior revocations.
@@ -57,7 +81,7 @@ public final class RecoveryHealthClient {
         while isCurrent: @escaping @ServiceActor () -> Bool,
         _ completion: @escaping @ServiceActor (Bool) -> Void
     ) {
-        if requestID != nil {
+        if pending != nil {
             completions.append { [weak self] success in
                 guard let self, success, isCurrent() else {
                     completion(false)
@@ -71,66 +95,43 @@ public final class RecoveryHealthClient {
     }
 
     public func nextPollDelay(now: TimeInterval) -> TimeInterval? {
-        guard requestID == nil else { return nil }
+        guard pending == nil else { return nil }
         return LeaseRules.nextRecoveryProbeDelay(pulse: pulse, lastAttempt: lastAttempt, now: now)
     }
 
-    private func poll(payload: Data?) {
-        guard requestID == nil else { return }
-        let id = UUID()
-        let issuedAt = ContinuousTime.now()
-        let sentAt = ProcessInfo.processInfo.systemUptime
-        lastAttempt = sentAt
-        requestID = id
+    private func poll(_ renewal: RecoveryRenewal?) {
+        guard pending == nil else { return }
+        let payload: Data?
+        do { payload = try renewal.map(encoder.encode) } catch {
+            invalidate()
+            return
+        }
+        let probe = Probe(renewal: renewal)
+        if let renewal, !renewal.isOpen(at: probe.sentAt, instanceID: renewal.instanceID) {
+            invalidate()
+            return
+        }
+        lastAttempt = probe.sentAt
+        pending = probe
         requestCount &+= 1
-        probeTimeout.schedule(at: .now() + Configuration.recoveryRequestTimeout)
+        probeTimeout.schedule(at: .now() + max(0, min(Configuration.recoveryRequestTimeout, probe.remaining)))
         let revoked = revokedSession
-        let sent = withConnection { connection in
+        let sent = withConnection(creating: renewal == nil) { connection in
             guard
                 let proxy = connection.remoteObjectProxyWithErrorHandler({ @Sendable [weak self] _ in
-                    ServiceActor.enqueue { [weak self] in if self?.requestID == id { self?.invalidate() } }
+                    ServiceActor.enqueue { [weak self] in if self?.pending?.id == probe.id { self?.invalidate() } }
                 }) as? RecoveryHealthProtocol
             else { return false }
             proxy.probe(
                 lease: payload,
-                requestedAt: issuedAt, revokedGeneration: revoked?.generation,
+                requestedAt: probe.issuedAt, revokedGeneration: revoked?.generation,
                 revokedReason: revoked?.reason.rawValue
-            ) { [weak self] bootID, revokedGeneration, revokedReason, instanceID, desktopAllowsControl in
+            ) { [weak self] bootID, generation, reason, instanceID, allowed in
+                let received = ContinuousTime.now()
                 ServiceActor.enqueue { [weak self] in
-                    guard let self, self.requestID == id else { return }
-                    // A delayed queue can deliver a reply before an already due timeout.
-                    guard ContinuousTime.now() < issuedAt + Configuration.recoveryRequestTimeout else {
-                        self.invalidate()
-                        return
-                    }
-                    self.probeTimeout.schedule(at: nil)
-                    self.requestID = nil
-                    let revocation: SessionRevocation?
-                    do {
-                        revocation = try SessionRevocation.decode(generation: revokedGeneration, reason: revokedReason)
-                    } catch {
-                        self.invalidate()
-                        return
-                    }
-                    if !bootID.isEmpty {
-                        // A probe sent before arm may reply after it. The later arm
-                        // acknowledgement already proves more recent progress.
-                        if self.pulse?.bootID != bootID || (self.pulse?.uptime ?? -1) <= sentAt {
-                            self.pulse = RecoveryPulse(
-                                bootID: bootID, uptime: sentAt, desktopAllowsControl: desktopAllowsControl,
-                                revocation: revocation,
-                                instanceID: instanceID)
-                        }
-                    } else if let revocation, var previous = self.pulse,
-                        previous.instanceID == instanceID, previous.uptime <= sentAt
-                    {
-                        // Carry revocation without extending a failed request's health.
-                        previous.desktopAllowsControl = desktopAllowsControl
-                        previous.revocation = revocation
-                        self.pulse = previous
-                    }
-                    self.finish(!bootID.isEmpty)
-                    self.didUpdate?()
+                    self?.receive(
+                        probe, received: received, bootID: bootID, instanceID: instanceID,
+                        generation: generation, reason: reason, allowed: allowed)
                 }
             }
             return true
@@ -138,10 +139,87 @@ public final class RecoveryHealthClient {
         if !sent { invalidate() }
     }
 
+    /// The two-second timer is diagnostic only for a live renewal. Leave the
+    /// same RPC in flight. Neither waiting nor reading status extends a proof.
+    private func checkTimeout() {
+        guard let pending else { return }
+        let remaining = pending.remaining
+        if remaining > 0 {
+            probeTimeout.schedule(at: .now() + remaining)
+            if pending.renewal != nil {
+                logger.notice("Renewal pending, remaining seconds: \(remaining, privacy: .public)")
+            }
+            return
+        }
+        rejectExpired(pending)
+    }
+
+    private func rejectExpired(_ probe: Probe) {
+        let age = ContinuousTime.now() - probe.issuedAt
+        logger.error("Health deadline reached, renewal: \(probe.renewal != nil), age seconds: \(age, privacy: .public)")
+        invalidate()
+    }
+
+    private func clearProbe() {
+        probeTimeout.schedule(at: nil)
+        pending = nil
+    }
+
+    private func receive(
+        _ probe: Probe, received: TimeInterval, bootID: String, instanceID: String,
+        generation: String?, reason: String?, allowed: Bool
+    ) {
+        guard pending?.id == probe.id else { return }
+        let revocation: SessionRevocation?
+        do {
+            revocation = try SessionRevocation.decode(generation: generation, reason: reason)
+        } catch {
+            invalidate()
+            return
+        }
+        guard isConnected, !instanceID.isEmpty else {
+            invalidate()
+            return
+        }
+        if let renewal = probe.renewal {
+            guard renewal.instanceID == instanceID, pulse?.instanceID == instanceID,
+                bootID == renewal.lease.bootID || (bootID.isEmpty && generation == renewal.lease.generation)
+            else {
+                invalidate()
+                return
+            }
+        }
+        // Compare with the *old* proof before replacing it. A queued timer,
+        // a late send or the watchdog's teardown margin cannot reopen it.
+        guard probe.remaining > 0 else {
+            rejectExpired(probe)
+            return
+        }
+        if !bootID.isEmpty {
+            pulse = RecoveryPulse(
+                bootID: bootID, uptime: probe.sentAt, desktopAllowsControl: allowed,
+                revocation: revocation, instanceID: instanceID)
+        } else if let revocation, var previous = pulse, previous.instanceID == instanceID {
+            previous.revocation = revocation
+            previous.desktopAllowsControl = allowed
+            pulse = previous
+        }
+        clearProbe()
+        finish(!bootID.isEmpty)
+        didUpdate?()
+        let elapsed = received - probe.issuedAt
+        let queued = ContinuousTime.now() - received
+        if elapsed + queued >= Configuration.recoveryRequestTimeout {
+            logger.notice(
+                "Slow health check, round trip: \(elapsed, privacy: .public), local processing: \(queued, privacy: .public)"
+            )
+        }
+    }
+
     func arm(_ admission: RecoveryAdmission, reply: @escaping EngineController.AuthorizationReply) {
         let failure = ServiceError("保护服务未确认接管，未开启合盖运行。")
         let now = ContinuousTime.now()
-        guard admission.deadline.isOpen(at: now), let payload = try? JSONEncoder().encode(admission) else {
+        guard admission.deadline.isOpen(at: now), let payload = try? encoder.encode(admission) else {
             reply(.failure(failure))
             return
         }
@@ -172,18 +250,21 @@ public final class RecoveryHealthClient {
                     }
                     // A delayed reply must not replace newer evidence or
                     // create authorization on a replaced Recovery instance.
-                    if let previous = self.pulse,
-                        previous.instanceID != instanceID
-                            || previous.revocation?.generation == admission.lease.generation
-                    {
+                    guard let previous = self.pulse, previous.instanceID == instanceID, previous.desktopAllowsControl,
+                        previous.revocation?.generation != admission.lease.generation,
+                        LeaseRules.recoveryAlive(
+                            previous, bootID: admission.lease.bootID, now: ProcessInfo.processInfo.systemUptime)
+                    else {
                         self.finishArm(id, with: .failure(failure))
                         return
                     }
-                    let newer = self.pulse.flatMap { $0.uptime > sentAt ? $0 : nil }
+                    // A successful arm supersedes the prior contract's in-flight
+                    // renewal, including its timeout and transport error callback.
+                    if self.pending?.renewal != nil { self.clearProbe() }
                     self.pulse = RecoveryPulse(
-                        bootID: admission.lease.bootID, uptime: max(sentAt, self.pulse?.uptime ?? sentAt),
-                        desktopAllowsControl: newer?.desktopAllowsControl ?? true,
-                        revocation: self.pulse?.revocation,
+                        bootID: admission.lease.bootID, uptime: max(sentAt, previous.uptime),
+                        desktopAllowsControl: previous.desktopAllowsControl,
+                        revocation: previous.revocation,
                         instanceID: instanceID)
                     self.finishArm(id, with: .success(permitsWrite))
                 }
@@ -208,14 +289,14 @@ public final class RecoveryHealthClient {
 
     public func quiesce() {
         guard completions.isEmpty else { return }  // Keep an explicit readiness request.
-        probeTimeout.schedule(at: nil)
+        clearProbe()
         lastAttempt = nil
-        requestID = nil
         finish(false)
     }
 
     func revoke(_ generation: String, reason: StopReason) {
         if pendingArm?.generation == generation { cancelArm() }
+        if pending?.renewal?.lease.generation == generation { clearProbe() }
         revokedSession = SessionRevocation(generation: generation, reason: reason)
         // Recovery can only restore sleep. No acknowledgement is needed before
         // Engine restores it too; a late message cannot re-enable the setting.
@@ -239,9 +320,8 @@ public final class RecoveryHealthClient {
         transport.withLock { state in
             if state.connection == nil {
                 guard creating else { return false }
-                let connection = NSXPCConnection(machServiceName: Configuration.recoveryID, options: .privileged)
+                let connection = makeConnection()
                 connection.remoteObjectInterface = NSXPCInterface(with: RecoveryHealthProtocol.self)
-                connection.setCodeSigningRequirement(requirement)
                 let lifetime = ConnectionLifetime()
                 connection.invalidationHandler = { @Sendable [weak self] in
                     guard lifetime.connected.exchange(false, ordering: .acquiringAndReleasing) else { return }
@@ -273,8 +353,7 @@ public final class RecoveryHealthClient {
             state.connection?.invalidate()
             state = Transport()
         }
-        probeTimeout.schedule(at: nil)
-        requestID = nil
+        clearProbe()
         if let arm = pendingArm {
             finishArm(arm.id, with: .failure(ServiceError("保护服务连接已结束。")))
         }

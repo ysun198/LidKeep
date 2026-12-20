@@ -36,7 +36,7 @@ final class EngineRuntime {
             guard let self else { return }
             if self.observedRecoveryInstanceID != self.health.pulse?.instanceID {
                 self.observedRecoveryInstanceID = self.health.pulse?.instanceID
-                self.power.refresh()
+                if self.observedRecoveryInstanceID != nil { self.power.refresh() }
             }
             do {
                 if try self.controller.advanceLiveness(

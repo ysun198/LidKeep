@@ -31,9 +31,11 @@ final class RecoveryRuntime {
 
     func refreshPower() { power.refresh() }
 
-    func permitsHealthRequest(issuedAt: TimeInterval) -> Bool {
-        observesPower && applications.retirement == nil && sleepGate.admits(issuedAt: issuedAt)
-            && LeaseRules.isFresh(issuedAt, now: ContinuousTime.now(), timeout: Configuration.recoveryRequestTimeout)
+    func permitsHealthRequest(issuedAt: TimeInterval, renewal: RecoveryRenewal? = nil) -> Bool {
+        guard observesPower, applications.retirement == nil, sleepGate.admits(issuedAt: issuedAt) else { return false }
+        let timeout = renewal == nil ? Configuration.recoveryRequestTimeout : Configuration.recoveryTimeout
+        guard LeaseRules.isFresh(issuedAt, now: ContinuousTime.now(), timeout: timeout) else { return false }
+        return renewal?.isOpen(at: ProcessInfo.processInfo.systemUptime, instanceID: controller.instanceID) ?? true
     }
 
     func start() {

@@ -57,7 +57,7 @@ private final class RecordingGuardian: SessionGuarding {
     func confirmReady(_ completion: @escaping @ServiceActor @Sendable (Result<Void, Error>) -> Void) {
         completion(.success(()))
     }
-    func renew(until: TimeInterval) throws {}
+    func renew(_ deadlines: SessionProtection.Deadlines) throws {}
     func disarm() throws { isRunning = false }
 }
 

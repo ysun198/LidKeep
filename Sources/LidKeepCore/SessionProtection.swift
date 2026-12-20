@@ -7,7 +7,7 @@ public struct SessionProtection: Codable, Sendable {
     public let bootID: String
     public let engine: ProcessIdentity
     public let readyBy: TimeInterval
-    public let expiresAt: TimeInterval
+    package let deadlines: Deadlines
 
     public init(
         lease: EngineLease, activationID: UUID, awakeNow: TimeInterval, continuousNow: TimeInterval,
@@ -19,30 +19,55 @@ public struct SessionProtection: Codable, Sendable {
         engine = lease.engine
         // The bootstrap span only covers arming. Engine renews with a signed
         // Recovery deadline before the switch can be enabled.
-        expiresAt = Self.expiry(
+        deadlines = Deadlines(
             lease: lease, awakeNow: awakeNow, continuousNow: continuousNow,
             recoveryDeadline: awakeNow + Configuration.engineTimeout)
         readyBy = min(
-            continuousNow + Configuration.recoveryRequestTimeout, expiresAt,
+            continuousNow + Configuration.recoveryRequestTimeout, deadlines.renewBefore,
             activationDeadline?.expiresAt ?? .infinity)
     }
 
-    public static func renewedDeadline(_ proposed: TimeInterval, replacing current: TimeInterval, at now: TimeInterval)
-        -> TimeInterval?
-    {
-        guard now.isFinite, now >= 0, current.isFinite, now < current, proposed.isFinite,
-            proposed > now, proposed <= now + Configuration.engineTimeout + 0.5
-        else { return nil }
-        return min(proposed, now + Configuration.engineTimeout)
-    }
+    /// The watchdog can wait for an orderly handoff after expiry, but may
+    /// never accept another renewal in that interval. Engine and client
+    /// failure limits have no grace, even if another deadline is close.
+    package struct Deadlines: Codable, Equatable, Sendable {
+        package let renewBefore: TimeInterval
+        package let restoreBy: TimeInterval
 
-    public static func expiry(
-        lease: EngineLease, awakeNow: TimeInterval, continuousNow: TimeInterval, recoveryDeadline: TimeInterval
-    ) -> TimeInterval {
-        min(
-            continuousNow + Configuration.engineTimeout,
-            continuousNow + lease.clientPulse + Configuration.clientTimeout - awakeNow,
-            continuousNow + recoveryDeadline - awakeNow + Configuration.sessionStopGrace,
-            lease.timing.deadline.map { $0 + Configuration.sessionStopGrace } ?? .infinity)
+        package init(renewBefore: TimeInterval, restoreBy: TimeInterval) {
+            self.renewBefore = renewBefore
+            self.restoreBy = restoreBy
+        }
+
+        package init(
+            lease: EngineLease, awakeNow: TimeInterval, continuousNow: TimeInterval, recoveryDeadline: TimeInterval
+        ) {
+            let failure =
+                continuousNow
+                + min(
+                    Configuration.engineTimeout, lease.clientPulse + Configuration.clientTimeout - awakeNow)
+            let policy = min(
+                continuousNow + (recoveryDeadline - awakeNow), lease.timing.deadline ?? .infinity)
+            renewBefore = min(failure, policy)
+            restoreBy = min(failure, policy + Configuration.sessionStopGrace)
+        }
+
+        package func validated(at now: TimeInterval) -> Self? {
+            guard now.isFinite, now >= 0, renewBefore.isFinite, restoreBy.isFinite,
+                now < renewBefore, renewBefore <= restoreBy,
+                restoreBy <= renewBefore + Configuration.sessionStopGrace,
+                restoreBy <= now + Configuration.engineTimeout + 0.5
+            else { return nil }
+            let limit = now + Configuration.engineTimeout
+            return Self(renewBefore: min(renewBefore, limit), restoreBy: min(restoreBy, limit))
+        }
+
+        package func accepting(_ next: Self, at now: TimeInterval) -> Self? {
+            // An active renewal cannot borrow the longer bootstrap budget.
+            guard renewBefore.isFinite, now < renewBefore,
+                next.renewBefore <= now + Configuration.recoveryTimeout
+            else { return nil }
+            return next.validated(at: now)
+        }
     }
 }

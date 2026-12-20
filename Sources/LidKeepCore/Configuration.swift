@@ -15,7 +15,8 @@ public enum Configuration {
     public static let heartbeatInterval: TimeInterval = 4
     public static let engineRequestTimeout: TimeInterval = 8
     public static let recoveryRequestTimeout: TimeInterval = 2
-    // Reserve response time and scheduling slack before the health proof expires.
+    // Admission is bounded independently. An active probe becomes slow at
+    // two seconds but cannot outlive the last confirmed five-second proof.
     public static let recoverySchedulingMargin: TimeInterval = 1
     public static let powerSanityInterval: TimeInterval = 30
     public static let recoveryRetryInterval: TimeInterval = 2

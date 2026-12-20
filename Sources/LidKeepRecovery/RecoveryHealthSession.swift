@@ -10,11 +10,11 @@ final class RecoveryHealthSession: NSObject, RecoveryHealthProtocol, Sendable {
         self.enginePID = enginePID
         self.runtime = runtime
     }
-    private func decodeLease(_ data: Data) throws -> EngineLease {
+    private func decodeRenewal(_ data: Data) throws -> RecoveryRenewal {
         guard data.count <= 16_384 else { throw ServiceError("运行许可无效。") }
-        let lease = try JSONDecoder().decode(EngineLease.self, from: data)
-        try validateWriter(lease)
-        return lease
+        let renewal = try JSONDecoder().decode(RecoveryRenewal.self, from: data)
+        try validateWriter(renewal.lease)
+        return renewal
     }
 
     private func validateWriter(_ lease: EngineLease) throws {
@@ -63,7 +63,11 @@ final class RecoveryHealthSession: NSObject, RecoveryHealthProtocol, Sendable {
         ServiceActor.enqueue {
             do {
                 let now = ProcessInfo.processInfo.systemUptime
-                guard self.runtime.permitsHealthRequest(issuedAt: requestedAt) else {
+                let renewal = try data.map(self.decodeRenewal)
+                let isCurrent = { @ServiceActor in
+                    self.runtime.permitsHealthRequest(issuedAt: requestedAt, renewal: renewal)
+                }
+                guard isCurrent() else {
                     throw ServiceError("过期或不可用的健康请求。")
                 }
                 let access = self.runtime.checkControlAccess()
@@ -71,10 +75,10 @@ final class RecoveryHealthSession: NSObject, RecoveryHealthProtocol, Sendable {
                 if let revocation = try SessionRevocation.decode(generation: revokedGeneration, reason: revokedReason) {
                     self.controller.revoke(revocation.generation, reason: revocation.reason)
                 }
-                if let data {
-                    let lease = try self.decodeLease(data)
+                if let renewal {
                     if access == .available {
-                        try self.controller.receiveHeartbeat(lease, now: now, consoleUID: SystemIdentity.consoleUID())
+                        try self.controller.receiveHeartbeat(
+                            renewal.lease, now: now, consoleUID: SystemIdentity.consoleUID(), while: isCurrent)
                     }
                 } else {
                     // Engine requests this before taking the control lock for
@@ -82,7 +86,7 @@ final class RecoveryHealthSession: NSObject, RecoveryHealthProtocol, Sendable {
                     self.runtime.synchronize()
                     guard self.controller.canAuthorize else { throw ServiceError("保护服务正在恢复。") }
                 }
-                guard self.runtime.permitsHealthRequest(issuedAt: requestedAt) else {
+                guard isCurrent() else {
                     throw ServiceError("过期或不可用的健康请求。")
                 }
                 self.runtime.changed()

@@ -215,15 +215,22 @@ final class PolicyTests: XCTestCase {
 
     func testWatchdogCanOnlyRenewAnUnexpiredContractAtReceipt() {
         let now = 10.0
-        let limit = now + Configuration.engineTimeout
+        let limit = now + Configuration.recoveryTimeout
+        func window(_ until: Double) -> SessionProtection.Deadlines {
+            .init(renewBefore: until, restoreBy: until)
+        }
         for expired in [now.nextDown, now, .nan, .infinity] {
-            XCTAssertNil(SessionProtection.renewedDeadline(limit, replacing: expired, at: now))
+            XCTAssertNil(window(expired).accepting(window(limit), at: now))
         }
-        for invalid in [now, limit + 0.51, .infinity, .nan] {
-            XCTAssertNil(SessionProtection.renewedDeadline(invalid, replacing: now.nextUp, at: now))
+        let current = window(now.nextUp)
+        for invalid in [now, limit.nextUp, limit + 0.51, .infinity, .nan] {
+            XCTAssertNil(current.accepting(window(invalid), at: now))
         }
-        XCTAssertEqual(SessionProtection.renewedDeadline(limit + 0.5, replacing: now.nextUp, at: now), limit)
-        XCTAssertEqual(SessionProtection.renewedDeadline(now + 1, replacing: limit, at: now), now + 1)
+        XCTAssertEqual(current.accepting(window(limit), at: now), window(limit))
+        let bootstrap = now + Configuration.engineTimeout
+        XCTAssertEqual(window(bootstrap + 0.5).validated(at: now), window(bootstrap))
+        XCTAssertNil(window(bootstrap + 0.51).validated(at: now))
+        XCTAssertEqual(window(limit).accepting(window(now + 1), at: now), window(now + 1))
     }
 
     func testTimedShutdownDoesNotImplicitlyAllowBatteryUse() throws {
@@ -392,16 +399,19 @@ final class PolicyTests: XCTestCase {
                 now: 100, timing: try XCTUnwrap(SessionTiming(minutes: 1, startingAt: 945)),
                 battery: BatteryPolicy(allowsBattery: true))
             XCTAssertEqual(
-                SessionProtection.expiry(lease: lease, awakeNow: 100, continuousNow: 1_000, recoveryDeadline: 107),
+                SessionProtection.Deadlines(lease: lease, awakeNow: 100, continuousNow: 1_000, recoveryDeadline: 107)
+                    .restoreBy,
                 1_005.25)
             // A newer Engine tick cannot extend an older signed Recovery proof.
             XCTAssertEqual(
-                SessionProtection.expiry(lease: lease, awakeNow: 100, continuousNow: 1_000, recoveryDeadline: 103),
+                SessionProtection.Deadlines(lease: lease, awakeNow: 100, continuousNow: 1_000, recoveryDeadline: 103)
+                    .restoreBy,
                 1_003.25)
             lease.clientPulse = 85
             // Grace at the user deadline never extends the client health deadline.
             XCTAssertEqual(
-                SessionProtection.expiry(lease: lease, awakeNow: 100, continuousNow: 1_000, recoveryDeadline: 107),
+                SessionProtection.Deadlines(lease: lease, awakeNow: 100, continuousNow: 1_000, recoveryDeadline: 107)
+                    .restoreBy,
                 1_005)
         }
     }

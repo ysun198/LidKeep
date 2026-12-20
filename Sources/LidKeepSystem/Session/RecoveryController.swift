@@ -168,13 +168,15 @@ public final class RecoveryController {
         try sweep(now: clock?() ?? ProcessInfo.processInfo.systemUptime, consoleUID: SystemIdentity.consoleUID())
     }
 
-    public func receiveHeartbeat(_ incoming: EngineLease, now: TimeInterval, consoleUID: UInt32?) throws {
+    public func receiveHeartbeat(
+        _ incoming: EngineLease, now: TimeInterval, consoleUID: UInt32?, while isCurrent: () -> Bool = { true }
+    ) throws {
         resolveEdit()
         let sample = power.sample()
         let now = clock?() ?? now
         _ = try checkSession(
             incoming, now: now, continuousNow: continuousClock?() ?? now, consoleUID: consoleUID, sample: sample)
-        guard case .live(let active, let id, nil) = permission, active.authorizes(incoming) else {
+        guard case .live(let active, let id, nil) = permission, active.authorizes(incoming), isCurrent() else {
             throw ServiceError("运行许可与当前会话不符。")
         }
         permission = .live(incoming, activationID: id)

@@ -96,6 +96,31 @@ public struct RecoveryPulse: Sendable {
     }
 }
 
+/// A renewal spends the previous proof's remaining lifetime. Both peers use
+/// the same boot's uptime, including when a queue runs its timer late.
+package struct RecoveryRenewal: Codable, Sendable {
+    package let lease: EngineLease
+    package let instanceID: String
+    private let previousUptime: TimeInterval
+
+    package init?(lease: EngineLease, proof: RecoveryPulse?) {
+        guard let proof, proof.bootID == lease.bootID, let id = proof.instanceID, !id.isEmpty,
+            proof.desktopAllowsControl, proof.revocation?.generation != lease.generation
+        else { return nil }
+        self.lease = lease
+        instanceID = id
+        previousUptime = proof.uptime
+    }
+
+    package var expiresAt: TimeInterval { previousUptime + Configuration.recoveryTimeout }
+
+    package func isOpen(at now: TimeInterval, instanceID: String) -> Bool {
+        self.instanceID == instanceID && !instanceID.isEmpty
+            && previousUptime >= 0 && previousUptime <= lease.enginePulse && lease.enginePulse <= now
+            && now.isFinite && now < expiresAt
+    }
+}
+
 public enum LeaseRules {
     public static func nextRecoveryProbeDelay(
         pulse: RecoveryPulse?, lastAttempt: TimeInterval?,

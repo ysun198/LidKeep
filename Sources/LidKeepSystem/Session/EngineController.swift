@@ -495,13 +495,17 @@ public final class EngineController {
     }
 
     private func renewWatchdog(_ guardian: SessionGuarding, for active: EngineLease, now: TimeInterval) throws {
+        // Read continuous time first. Preemption between the two samples
+        // may shorten the watchdog's budget, never lengthen it.
+        let elapsed = continuousClock?() ?? now
+        let awake = clock?() ?? now
         guard guardian.isRunning, let proof = recoveryPulse(), proof.desktopAllowsControl,
-            LeaseRules.recoveryAlive(proof, bootID: bootID, now: now),
+            LeaseRules.recoveryAlive(proof, bootID: bootID, now: awake),
             proof.revocation?.generation != active.generation
         else { throw ServiceError("独立保护已结束，已恢复休眠。") }
         try guardian.renew(
-            until: SessionProtection.expiry(
-                lease: active, awakeNow: now, continuousNow: continuousClock?() ?? now,
+            .init(
+                lease: active, awakeNow: awake, continuousNow: elapsed,
                 recoveryDeadline: proof.uptime + Configuration.recoveryTimeout))
     }
 
@@ -604,9 +608,12 @@ public final class EngineController {
         let generation = revoked?.generation ?? restorationDuty.switchDuty?.generation
         if let generation { revokeRecovery(generation, reason) }
         if let generation, pendingStop?.generation != generation {
-            let sample = power.sampleWithCurrentSleepSetting()
+            // Capture the decision's telemetry. A new IOKit read for history
+            // must not get in the way of actually restoring sleep.
+            let sample = power.sample()
             pendingStop = SessionStop(generation: generation, reason: reason, origin: "engine", power: sample)
             if let revoked {
+                if reason == .recoveryLost { store.noteRecoveryLoss(generation) }
                 logger.notice(
                     "Session ended: \(reason.rawValue, privacy: .public); auto-close \(revoked.timing.minutes, privacy: .public) min, AC \(sample.onAC, privacy: .public), battery \(sample.batteryPercent ?? -1, privacy: .public), thermal \(sample.thermal.rawValue, privacy: .public)"
                 )

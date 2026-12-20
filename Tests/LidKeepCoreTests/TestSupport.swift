@@ -90,9 +90,9 @@ final class FakeSessionGuard: SessionGuarding {
     func confirmReady(_ completion: @escaping @ServiceActor @Sendable (Result<Void, Error>) -> Void) {
         if let deliverReady { deliverReady(completion) } else { completion(Result { try beforeReady?() }) }
     }
-    func renew(until: TimeInterval) throws {
+    func renew(_ deadlines: SessionProtection.Deadlines) throws {
         if failRenew { throw ServiceError("simulated guardian renewal failure") }
-        renewals.append(until)
+        renewals.append(deadlines.restoreBy)
     }
     var beforeDisarm: (@ServiceActor () throws -> Void)?
     func disarm() throws {

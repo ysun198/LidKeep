@@ -195,6 +195,7 @@ Engine 与 Recovery 都调用 [LeaseRules](../Sources/LidKeepCore/Lease.swift) �
 | 0–16 字节 | [已批准的编辑](#两个服务何时改用新设置) | 仅确认已有提案的标识。未写过时读到的全零值无效 |
 | 16–48 字节 | 交还开关 | 本次接管不再重复交还，仍要判断合盖休眠 |
 | 48–80 字节 | 电源处理完毕 | 包含交还开关，不代替事务结清 |
+| 80–96 字节 | 失联诊断 | 仅记下 Engine 因保护失联而停止的会话 UUID，不能确认任何电源操作 |
 
 日志属性与控制文件采用相同的 [SHA-256](https://developer.apple.com/documentation/cryptokit/sha256) 摘要。输入为动作前缀、固定宽度的接管标识和会话代次的 UTF-8 字节。摘要只用于精确匹配。控制文件的读写双方用 [pread](https://developer.apple.com/library/archive/documentation/System/Conceptual/ManPages_iPhoneOS/man2/pread.2.html) 和 [pwrite](https://developer.apple.com/library/archive/documentation/System/Conceptual/ManPages_iPhoneOS/man2/pwrite.2.html) 指定位置。只有完整匹配才缩小恢复义务。迟到的开关确认不会盖掉电源处理结果。新的接管标识不同，不必先清空旧值。没有接管标识的旧记录沿用原恢复规则。
 
@@ -249,9 +250,11 @@ Engine、Recovery 和看门狗共用 RootStore 的证据判定。回执按接管
 - 供电来源和电量只取自同一张电源快照里唯一在位的内置电池。读取其供电状态和容量，用整数向下取整百分比。缺失、重复、字段无效或 UPS 正在放电时，不授予合盖运行许可。Apple 的开源实现中，汇总接口会另查活动电源，读取失败时还可能返回接电。这里不再借助这个接口推断供电。[电源字段](https://github.com/apple-oss-distributions/IOKitUser/blob/323ead896d04424f87184d8f6ff0cce811aab106/ps.subproj/IOPSKeys.h) · [汇总接口实现](https://github.com/apple-oss-distributions/IOKitUser/blob/323ead896d04424f87184d8f6ff0cce811aab106/ps.subproj/IOPowerSources.c)
 - 电源和休眠偏好变化通过同一队列订阅。IOKit 的 `kIOPSNotifyTimeRemaining` 同时覆盖剩余电量估计和供电来源切换。观察者持有每个注册令牌，销毁时逐个注销。休眠确认和开合盖仍走原生电源端口。[IOKit 通知说明](https://github.com/apple-oss-distributions/IOKitUser/blob/323ead896d04424f87184d8f6ff0cce811aab106/ps.subproj/IOPowerSources.h)
 - 计时器只负责唤醒检查。服务保留最早时限，提前触发时重新等待，被取消或已处理的时限不能再次提交。健康回调与事务共用同一套会话判定。只有当前连接的证明有效，编辑期间还要核对原合同。App 端按包含睡眠的时间核对回复，即使超时任务尚未被调度也会拒绝迟到结果。[Apple 定时器语义](https://developer.apple.com/documentation/dispatch/dispatchsourcetimer/schedule%28deadline%3Arepeating%3Aleeway%3A%29-24w9r)
-- 用户时长按包含睡眠的单调连续时钟计，心跳采用本次启动内的唤醒时间。看门狗期限取 Engine、客户端、Recovery 证明和用户截止时间的最早值。正常收尾留 250 ms，续期在接收时重新比较原截止时间。
+- 用户时长按包含睡眠的单调连续时钟计，心跳采用本次启动内的唤醒时间。Engine 先读连续时钟再读唤醒时钟，换算时调度延迟只能缩短预算。看门狗用一条管道消息接收[两个绝对时限](../Sources/LidKeepCore/SessionProtection.swift)。续期截止取 Engine、客户端、Recovery 证明和用户期限的最早值。独立接管时间只给后两项预留最多 250 ms 收尾，且不得越过 Engine 或客户端期限。Engine 写入前和看门狗读出后都检查旧期限，运行中任何一次续期最多覆盖 5 秒。收尾期间只接受能独立核实的退场请求。
 - 原生回调先关闭控制入口，再将清理排进服务队列。唤醒清理完成时建立新的受理起点，两服务仅接收此后发出且仍有效的请求。延迟穿过休眠的启动、编辑、暂停与健康请求都无法进入新的受理周期。后台独立持有恢复权限，许可撤销不等待磁盘锁。[Apple 睡眠与唤醒回调](https://developer.apple.com/library/archive/qa/qa1340/_index.html) · [Apple 连续时钟](https://developer.apple.com/documentation/kernel/mach_continuous_time)
-- App 保活间隔 4 秒，客户端心跳 20 秒失效，Engine 心跳 8 秒失效。Recovery 证明有效 5 秒，健康请求和调度分别预留 2 秒和 1 秒。稳定空闲依赖通知，活动期另有 30 秒遥测补查。通知、快照缓存和图标动画都不能延长许可。
+- App 保活间隔 4 秒，客户端心跳 20 秒失效，Engine 心跳 8 秒失效。每次保活仍检查桌面冲突。同一连接确认过的相同结果省去重复提交，冲突变化或换连接时重新确认。Recovery 独立核验原生控制权。稳定空闲依赖通知，活动期另有 30 秒遥测补查。通知、快照缓存和图标动画都不能延长许可。
+- 就绪和授权请求最多等 2 秒。已运行的会话只允许一个续期请求在途，以最近一次成功请求的**发送时间**为起点，第 2 秒发下一次请求。该请求等待 2 秒时只记录延迟，仍受原证明的 5 秒硬期限约束。两端核对本次启动、服务实例和原期限，Recovery 在提交前复核，Engine 在替换证明前复核。断连、撤销、控制权丢失及安全事件立即生效。
+- 例如，上次请求在第 0 秒发出，本次在第 2 秒发出，第 4.6 秒收到有效回复，新期限为第 7 秒。如果本次拖到第 3.6 秒才发出，回复在第 5 秒或以后处理，必须拒绝。超时回调仍在排队也不例外。
 - [Engine](../Sources/LidKeepSystem/Session/EngineController.swift) 按会话阶段决定谁能请求证明。空闲查询与[活动续期](../Sources/LidKeepCore/Lease.swift)共用 2 秒的刷新时点。有当前连接和本次启动的有效确认时，前 2 秒可复用，此后按需重查。读取电源和日志后仍按 5 秒硬期限核验。超时或断连时，桌面许可未知。只有当前服务实例的有效拒绝能说明该会话遇到冲突。
 - [健康连接](../Sources/LidKeepSystem/IPC/RecoveryHealthClient.swift)分开处理就绪检查和带合同的续期。开启必须独立确认。准备变更时不能用提议中的合同续期。会话运行或等待接电时，查询只核对已有证明。否则一次空查询就可能推迟下一次心跳，而 Recovery 手中的合同并未续期。合同编码失败时终止本次连接。连接可用、服务健康与是否允许控制各有独立依据。参见 [gRPC 对连接保活与服务健康的区分](https://grpc.io/docs/guides/keepalive/)。
 - 允许电池供电时，合盖后从充电器切到健康电池沿用同一会话、倒计时和系统归属。仅接电策略在拔电时交还归属，若机器保持唤醒，接回电源可在原截止时间内重新接管。使用电池且达到阈值、未知电量、未知合盖状态、热压力 serious 或 critical、实际睡眠、用户切换、期限或关键进程失联均结束会话。[Apple 电源变化接口](https://developer.apple.com/documentation/iokit/1523868-iopsnotificationcreaterunloopsou)
@@ -325,6 +328,8 @@ App 内按 App、Models、Menu、Settings、Services、Updates 分工。顶栏�
 每次开启被拦下时，App 尝试提交一条 macOS 通知。系统横幅不可用或提交失败时，顶栏菜单直接显示同一句操作指令，关闭菜单即收起。重复尝试沿用同一个通知标识，成功开启后清除这条提示。
 
 后台保存会话停止时的时间和原因用于诊断，并通过签名快照回报运行中的会话标识。App 只为确认运行过的本用户会话生成中断记录。确认开盖后尝试发送 macOS 本地通知，系统接受请求后按会话标识去重。通知和顶栏菜单统一显示「合盖运行意外中断」。菜单保留提示至下一次成功开启。通知权限在首次成功开启后请求。
+
+Engine 判定保护失联时，尝试在已打开的控制文件中写一次会话标识。若看门狗先结束了 Engine，Recovery 可能只看到开关已关闭。保存停止记录时，只有代次完全匹配且原因为开关被改或等待恢复，才将诊断归为保护失联。该信息不参与续期、撤销或电源决策。写入失败时照常恢复，诊断可能只留下后续现象。正常续期不写此记录。
 
 App 在主线程通过 `PreferenceStore` 读写倒计时、电池策略和中断记录。生产环境沿用原有 `UserDefaults` 的键和类型，测试只使用内存。启动时读取偏好不创建会话。
 

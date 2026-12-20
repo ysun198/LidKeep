@@ -17,6 +17,25 @@ protocol ServiceRegistering: AnyObject {
     func openApproval()
 }
 
+/// Only an acknowledged report on this exact link can be elided. Clear
+/// the acknowledgement before awaiting a change, including a veto.
+struct DesktopAdmission {
+    private var acknowledged: (link: UUID, allowed: Bool)?
+    private(set) var revision: UInt64 = 0
+
+    mutating func begin(link: UUID, allowed: Bool) -> UInt64? {
+        if acknowledged?.link == link && acknowledged?.allowed == allowed { return nil }
+        acknowledged = nil
+        revision &+= 1
+        return revision
+    }
+
+    mutating func confirm(_ revision: UInt64, link: UUID, allowed: Bool) {
+        guard self.revision == revision else { return }
+        acknowledged = (link, allowed)
+    }
+}
+
 @MainActor
 final class ServiceRegistration: ServiceRegistering {
     private let channel = ServiceChannel()
@@ -26,7 +45,7 @@ final class ServiceRegistration: ServiceRegistering {
     }
     private let installerManaged = ManagedServices.usesInstaller
     private var applicationReady: Bool { channel.ready != nil }
-    private var desktopRevision: UInt64 = 0
+    private var desktop = DesktopAdmission()
     struct State {
         let installed: Bool
         let needsApproval: Bool
@@ -147,9 +166,8 @@ final class ServiceRegistration: ServiceRegistering {
 
     private func reportDesktop(on link: ServiceChannel.Link, timeout: TimeInterval) async throws {
         let connection = link.connection
-        desktopRevision &+= 1
-        let revision = desktopRevision
         let allowsControl = DesktopCompatibility.conflict() == nil
+        guard let revision = desktop.begin(link: link.id, allowed: allowsControl) else { return }
         let accepted: Bool = try await withCheckedThrowingContinuation { continuation in
             let once = XPCReply<Bool>(continuation, timeout: timeout)
             guard
@@ -163,7 +181,9 @@ final class ServiceRegistration: ServiceRegistering {
             proxy.attach(allowsControl: allowsControl, revision: revision) { once.finish(.success($0)) }
         }
         guard channel.current?.id == link.id else { throw CancellationError() }
-        guard accepted || desktopRevision != revision else { throw ServiceError("LidKeep 正在完成清理，请稍候。") }
+        guard desktop.revision == revision else { return }
+        guard accepted else { throw ServiceError("LidKeep 正在完成清理，请稍候。") }
+        desktop.confirm(revision, link: link.id, allowed: allowsControl)
     }
 
     func unregister() async throws {

@@ -107,6 +107,7 @@ Tests/LidKeepCoreTests/PolicyTests.swift
 Tests/LidKeepCoreTests/ProcessHandoffTests.swift
 Tests/LidKeepCoreTests/ProcessIdentityTests.swift
 Tests/LidKeepCoreTests/ProtocolModelTests.swift
+Tests/LidKeepCoreTests/RecoveryRenewalTests.swift
 Tests/LidKeepCoreTests/RecoveryStateTests.swift
 Tests/LidKeepCoreTests/SecureStateTests.swift
 Tests/LidKeepCoreTests/ServiceActorTests.swift

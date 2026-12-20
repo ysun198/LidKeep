@@ -6,6 +6,25 @@ import XCTest
 
 @MainActor
 final class DesktopCompatibilityTests: XCTestCase {
+    func testDesktopAdmissionSkipsOnlyAcknowledgedUnchangedReportsOnOneLink() throws {
+        var reports = DesktopAdmission()
+        let first = UUID()
+        let initial = try XCTUnwrap(reports.begin(link: first, allowed: true))
+        reports.confirm(initial, link: first, allowed: true)
+        for _ in 0..<1_000 { XCTAssertNil(reports.begin(link: first, allowed: true)) }
+        let denial = try XCTUnwrap(reports.begin(link: first, allowed: false))
+        let changed = try XCTUnwrap(reports.begin(link: first, allowed: true))
+        reports.confirm(denial, link: first, allowed: false)
+        XCTAssertGreaterThan(changed, denial)
+        let veto = try XCTUnwrap(reports.begin(link: first, allowed: false))
+        reports.confirm(veto, link: first, allowed: false)
+        reports.confirm(changed, link: first, allowed: true)
+        XCTAssertNil(reports.begin(link: first, allowed: false))
+        let second = UUID()
+        XCTAssertNotNil(reports.begin(link: second, allowed: false))
+        XCTAssertNotNil(reports.begin(link: second, allowed: false))
+    }
+
     func testEvidenceFromUnlistedAppsAndUnattributableServices() {
         let owners: [pid_t: (String?, String)] = [
             21: ("example.first", "Night Desk"), 22: ("example.first", "Night Desk"),

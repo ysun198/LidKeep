@@ -7,7 +7,7 @@ import OSLog
 protocol SessionGuarding: AnyObject {
     var isRunning: Bool { get }
     func confirmReady(_ completion: @escaping @ServiceActor @Sendable (Result<Void, Error>) -> Void)
-    func renew(until: TimeInterval) throws
+    func renew(_ deadlines: SessionProtection.Deadlines) throws
     /// The activation's restoration must be confirmed before cancelling this duty.
     func disarm() throws
 }
@@ -16,20 +16,22 @@ protocol SessionGuarding: AnyObject {
 @ServiceActor
 public final class SessionGuardian: SessionGuarding {
     private enum Phase { case starting, ready, closed }
-    private enum Message: UInt8 {
+    enum Message: UInt8 {
         case ready = 82
         case renew = 85
         case disarm = 68
     }
     private enum ChannelFailure: LocalizedError {
-        case timeout, closed
+        case timeout, closed, invalidRenewal, unsafeDisarm
         case unexpectedReply(UInt8)
         case systemCall(String, Int32)
 
         var errorDescription: String? {
             switch self {
-            case .timeout: "confirmation deadline elapsed"
+            case .timeout: "watchdog deadline elapsed"
             case .closed: "pipe closed"
+            case .invalidRenewal: "invalid watchdog renewal"
+            case .unsafeDisarm: "unconfirmed restoration"
             case .unexpectedReply(let value): "unexpected reply byte \(value)"
             case .systemCall(let operation, let code): "\(operation) failed (\(code))"
             }
@@ -43,11 +45,13 @@ public final class SessionGuardian: SessionGuarding {
     private let commands = Pipe()
     private let replies = Pipe()
     private let readyBy: TimeInterval
+    private var deadlines: SessionProtection.Deadlines
     private var phase = Phase.starting
     var isRunning: Bool { phase == .ready && task.isRunning }
 
     init(_ permit: SessionProtection) throws {
         readyBy = permit.readyBy
+        deadlines = permit.deadlines
         signal(SIGPIPE, SIG_IGN)
         task.executableURL = Bundle.main.executableURL
         task.arguments = ["--session-guardian"]
@@ -106,15 +110,38 @@ public final class SessionGuardian: SessionGuarding {
         }
     }
 
-    func renew(until deadline: TimeInterval) throws {
-        guard isRunning, deadline.isFinite else { throw ServiceError("独立保护已结束。") }
-        var bits = deadline.bitPattern.littleEndian
-        var data = Data([Message.renew.rawValue])
-        withUnsafeBytes(of: &bits) { data.append(contentsOf: $0) }
+    func renew(_ proposal: SessionProtection.Deadlines) throws {
+        guard isRunning, let next = deadlines.accepting(proposal, at: ContinuousTime.now()) else {
+            throw ServiceError("独立保护已结束。")
+        }
+        let data = Self.renewalMessage(next)
         let written = data.withUnsafeBytes {
             Darwin.write(commands.fileHandleForWriting.fileDescriptor, $0.baseAddress, $0.count)
         }
         guard written == data.count else { throw ServiceError("独立保护连接已结束。") }
+        deadlines = next
+    }
+
+    // One atomic pipe write per renewal. Disarm still needs only a byte.
+    static func renewalMessage(_ deadlines: SessionProtection.Deadlines) -> Data {
+        var data = Data([Message.renew.rawValue])
+        for deadline in [deadlines.renewBefore, deadlines.restoreBy] {
+            withUnsafeBytes(of: deadline.bitPattern.littleEndian) { data.append(contentsOf: $0) }
+        }
+        return data
+    }
+
+    private static func readRenewal(from fd: Int32) -> SessionProtection.Deadlines? {
+        var words = (UInt64(0), UInt64(0))
+        let complete = withUnsafeMutableBytes(of: &words) { bytes in
+            var count: Int
+            repeat { count = read(fd, bytes.baseAddress, bytes.count) } while count < 0 && errno == EINTR
+            return count == bytes.count
+        }
+        guard complete else { return nil }
+        return .init(
+            renewBefore: Double(bitPattern: UInt64(littleEndian: words.0)),
+            restoreBy: Double(bitPattern: UInt64(littleEndian: words.1)))
     }
 
     func disarm() throws {
@@ -165,6 +192,32 @@ public final class SessionGuardian: SessionGuarding {
 
     deinit { try? commands.fileHandleForWriting.close() }
 
+    /// Only an independently confirmed disarm can return normally. The caller
+    /// retains the restoration duty on timeout, malformed data or pipe closure.
+    static func waitForDisarm(
+        from fd: Int32, deadlines: inout SessionProtection.Deadlines, mayDisarm: () -> Bool
+    ) throws {
+        while true {
+            let byte = try readByte(from: fd, before: deadlines.restoreBy)
+            switch Message(rawValue: byte) {
+            case .disarm:
+                guard mayDisarm() else { throw ChannelFailure.unsafeDisarm }
+                return
+            case .renew:
+                guard let next = readRenewal(from: fd) else { throw ChannelFailure.invalidRenewal }
+                let received = ContinuousTime.now()
+                // Late renewals cannot extend the window. A disarm already
+                // in the pipe can still confirm cleanup during grace.
+                if received >= deadlines.renewBefore { continue }
+                guard let renewed = deadlines.accepting(next, at: received) else {
+                    throw ChannelFailure.invalidRenewal
+                }
+                deadlines = renewed
+            case .ready, nil: throw ChannelFailure.unexpectedReply(byte)
+            }
+        }
+    }
+
     /// The writer has been fenced and the activation lock is still held. This
     /// path can restore even when the other service holds the transaction lock.
     static func restoreUntilConfirmed(
@@ -214,7 +267,7 @@ public final class SessionGuardian: SessionGuarding {
             else { throw ServiceError("watchdog permit identity mismatch") }
             let now = ContinuousTime.now()
             guard permit.readyBy > now, permit.readyBy <= now + Configuration.recoveryRequestTimeout,
-                permit.readyBy <= permit.expiresAt, permit.expiresAt <= now + Configuration.engineTimeout + 0.5
+                var deadlines = permit.deadlines.validated(at: now), permit.readyBy <= deadlines.renewBefore
             else { throw ChannelFailure.timeout }
             let store = try RootStore()
             let activationLock = try store.lockActivation(timeout: max(0, permit.readyBy - ContinuousTime.now()))
@@ -229,23 +282,13 @@ public final class SessionGuardian: SessionGuarding {
                 throw ChannelFailure.systemCall("write readiness", errno)
             }
             let power: any SleepRestoring = SystemPower()
-            var deadline = permit.expiresAt
-            while let byte = try? readByte(from: STDIN_FILENO, before: deadline), let command = Message(rawValue: byte)
-            {
-                if command == .disarm,
+            do {
+                try waitForDisarm(from: STDIN_FILENO, deadlines: &deadlines) {
                     !store.evidence(for: duty).requiresRestoration || power.readSleepDisabled() == false
-                {
-                    exit(0)
                 }
-                guard command == .renew else { break }
-                var payload: UInt64 = 0
-                guard read(STDIN_FILENO, &payload, 8) == 8 else { break }
-                let incoming = Double(bitPattern: UInt64(littleEndian: payload))
-                guard
-                    let renewed = SessionProtection.renewedDeadline(
-                        incoming, replacing: deadline, at: ContinuousTime.now())
-                else { break }
-                deadline = renewed
+                exit(0)
+            } catch {
+                logger.notice("Watchdog takeover: \(error.localizedDescription, privacy: .public)")
             }
             // The receipt closes this activation even if the disarm message
             // never arrives. The lock still excludes the next activation.

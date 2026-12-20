@@ -225,6 +225,31 @@ public final class RootStore {
 
     private func diskStop() throws -> SessionStop? { try decode("last-stop.json") }
 
+    // The watchdog may fence Engine after it revokes but before last-stop.json
+    // can be saved. This slot is diagnostic only, outside the two power receipts.
+    private static let lossOffset = PowerFact.settled.offset + off_t(SHA256.Digest.byteCount)
+
+    func noteRecoveryLoss(_ generation: String) {
+        guard let id = UUID(uuidString: generation) else { return }
+        _ = withUnsafeBytes(of: id.uuid) {
+            pwrite(controlFD, $0.baseAddress, $0.count, Self.lossOffset)
+        }
+    }
+
+    private func diagnosticStop(_ stop: SessionStop) -> SessionStop {
+        guard stop.origin == "recovery", stop.reason == .externalSetting || stop.reason == .waiting,
+            let id = UUID(uuidString: stop.generation)
+        else { return stop }
+        var bytes = id.uuid
+        let count = withUnsafeMutableBytes(of: &bytes) {
+            pread(controlFD, $0.baseAddress, $0.count, Self.lossOffset)
+        }
+        guard count == MemoryLayout<uuid_t>.size, UUID(uuid: bytes) == id else { return stop }
+        var diagnostic = stop
+        diagnostic.reason = .recoveryLost
+        return diagnostic
+    }
+
     func lastStop() -> SessionStop? {
         volatileStop ?? (try? diskStop())
     }
@@ -237,7 +262,7 @@ public final class RootStore {
     // Called under the same transaction lock, after attempting restoration.
     // No background retries: a delayed flush could overwrite a newer session.
     func recordStop(_ stop: SessionStop) {
-        let first = volatileStop.flatMap { $0.generation == stop.generation ? $0 : nil } ?? stop
+        let first = volatileStop.flatMap { $0.generation == stop.generation ? $0 : nil } ?? diagnosticStop(stop)
         do {
             if try diskStop()?.generation != stop.generation {
                 try write(encoder.encode(first), name: "last-stop.json")
