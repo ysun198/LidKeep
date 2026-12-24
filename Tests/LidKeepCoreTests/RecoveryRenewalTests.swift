@@ -90,7 +90,7 @@ final class RecoveryRenewalTests: XCTestCase {
                 let first = try XCTUnwrap(client.pulse?.uptime)
                 let sent = ProcessInfo.processInfo.systemUptime
                 XCTAssertEqual(client.nextPollDelay(now: sent), 0)
-                client.didUpdate = { received.fulfill() }
+                client.didUpdate = { _ in received.fulfill() }
                 let lease = testLease(at: sent)
                 for _ in 0..<1_000 { client.renew(lease) }
                 XCTAssertNil(client.nextPollDelay(now: sent))
@@ -118,7 +118,7 @@ final class RecoveryRenewalTests: XCTestCase {
             let uptime = { ProcessInfo.processInfo.systemUptime }
             Thread.sleep(forTimeInterval: max(0, anchor + 3.6 - uptime()))
             ServiceActor.sync {
-                client.didUpdate = { rejected.fulfill() }
+                client.didUpdate = { _ in rejected.fulfill() }
                 client.renew(testLease(at: uptime()))
                 XCTAssertEqual(client.requestCount, 2)
                 // A prompt reply reaches the XPC handler while Engine is
@@ -152,12 +152,46 @@ final class RecoveryRenewalTests: XCTestCase {
         }
     }
 
+    func testPressureAdvancesOnlyTheNextSendAndKeepsOneProbe() throws {
+        let peer = HealthPeer(delay: 0.1)
+        try withClient(peer) { client in
+            let acknowledged = expectation(description: "Renewal reply")
+            try ServiceActor.sync {
+                let pulse = try XCTUnwrap(client.pulse)
+                for event in [DispatchSource.MemoryPressureEvent.warning, .critical, .normal] {
+                    client.memoryPressureChanged(event)
+                    XCTAssertEqual(client.nextPollDelay(now: pulse.uptime), event == .normal ? 2 : 1)
+                    XCTAssertEqual(client.pulse?.uptime, pulse.uptime)
+                    XCTAssertFalse(LeaseRules.recoveryAlive(client.pulse, bootID: "boot-A", now: pulse.uptime + 5))
+                }
+                client.didUpdate = { contract in
+                    XCTAssertEqual(contract?.ownerUID, getuid())
+                    acknowledged.fulfill()
+                }
+                let lease = testLease(at: ProcessInfo.processInfo.systemUptime)
+                client.renew(lease)
+                for _ in 0..<32 {
+                    client.memoryPressureChanged(.critical)
+                    XCTAssertNil(client.nextPollDelay(now: pulse.uptime + 1))
+                    client.renew(lease)
+                }
+                XCTAssertEqual(client.requestCount, 2)
+            }
+            wait(for: [acknowledged], timeout: 2)
+            ServiceActor.sync {
+                XCTAssertEqual(client.diagnostics.count, 1)
+                XCTAssertGreaterThanOrEqual(client.diagnostics.maxRoundTrip, 0.09)
+                XCTAssertGreaterThan(client.diagnostics.minHeadroom, 0)
+            }
+        }
+    }
+
     func testReplacedXPCPeerCannotRenew() {
         let peer = HealthPeer(delay: 0, instance: "replacement")
         withClient(peer) { client in
             let rejected = expectation(description: "Rejected replacement")
             ServiceActor.sync {
-                client.didUpdate = { rejected.fulfill() }
+                client.didUpdate = { _ in rejected.fulfill() }
                 client.renew(testLease(at: ProcessInfo.processInfo.systemUptime))
             }
             wait(for: [rejected], timeout: 2)

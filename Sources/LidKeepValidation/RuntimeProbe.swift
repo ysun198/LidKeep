@@ -148,6 +148,31 @@ enum RuntimeProbe {
             try verifyCycles(client, idle: initialIdle)
             return
         }
+        if mode == "observation-stall" {
+            let start = try client.send(
+                .start(SessionOptions(autoCloseMinutes: .never, battery: BatteryPolicy(allowsBattery: true))))
+            let began = ContinuousTime.now()
+            let check = try client.send(.heartbeat)
+            let elapsed = ContinuousTime.now() - began
+            let closed = try client.send(.pause)
+            guard let before = start.monitoring, let after = check.monitoring, let stats = after.renewals else {
+                throw ServiceError("Missing renewal metrics")
+            }
+            let observed = [
+                "sameEngine": before.instance == after.instance,
+                "sameActivation": start.sessionGeneration == check.sessionGeneration
+                    && check.keepAwakeApplied && before.ownershipWrites == after.ownershipWrites,
+                "readerDelayed": elapsed >= 6.8 && elapsed < Configuration.engineRequestTimeout,
+                "renewalsContinued": stats.count >= (before.renewals?.count ?? 0) + 2 && stats.maxRoundTrip >= 2,
+                "withinDeadline": stats.minHeadroom > 0 && stats.maxSendGap < Configuration.recoveryTimeout,
+            ]
+            try emit([
+                "observed": observed, "start_acknowledged": start.keepAwakeApplied,
+                "seconds_from_request": elapsed, "renewals": stats.count, "headroom": stats.minHeadroom,
+                "sleep_restored": closed.isIdle && SystemPower().readSleepDisabled() == false,
+            ])
+            return
+        }
         if mode == "edit-before-commit" {
             // Only the instrumented Recovery sees a single 21% battery sample
             // between approval and delivery. The power setting itself is real.

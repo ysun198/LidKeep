@@ -1,12 +1,20 @@
 import Foundation
 import LidKeepCore
 import LidKeepSystem
+import OSLog
 import Synchronization
 
 /// An authenticated service rejection leaves the transport and its live session intact.
 struct EngineRequestError: LocalizedError {
     let message: String
     var errorDescription: String? { message }
+}
+
+/// A missing reply is ambiguous for a mutation. A late observation has
+/// no authority and may be discarded without detaching a healthy owner.
+struct ReplyTimeout: LocalizedError {
+    var errorDescription: String? { "后台服务响应超时，请稍后重试。" }
+    func requiresDisconnect(for command: EngineCommand) -> Bool { command.changesSession }
 }
 
 final class XPCReply<Value: Sendable>: Sendable {
@@ -42,7 +50,7 @@ final class XPCReply<Value: Sendable>: Sendable {
         }
     }
 
-    private static var timedOut: ServiceError { ServiceError("后台服务响应超时，请稍后重试。") }
+    private static var timedOut: ReplyTimeout { ReplyTimeout() }
 
     func finish(_ result: Result<Value, Error>) {
         let (saved, timer) = state.withLock { state in
@@ -107,6 +115,7 @@ extension EngineSnapshot {
 @MainActor
 final class EngineClient: EngineServing {
     private let channel = ServiceChannel()
+    private let logger = Logger(subsystem: Configuration.appID, category: "app-transport")
     var onSnapshot: ((EngineSnapshot) -> Void)?
     var onDisconnect: (() -> Void)? {
         get { channel.onDisconnect }
@@ -165,7 +174,17 @@ final class EngineClient: EngineServing {
         } catch {
             // A late failure from an old request must not tear down a connection
             // that a newer user action has already established.
-            if !(error is EngineRequestError) { channel.disconnect(id) }
+            if let timeout = error as? ReplyTimeout {
+                let detach = timeout.requiresDisconnect(for: request.command)
+                let age = ContinuousTime.now() - request.issuedAt
+                logger.error(
+                    "Engine reply expired heartbeat=\(request.command == .heartbeat) detach=\(detach) age=\(age, privacy: .public)"
+                )
+                if detach { channel.disconnect(id) }
+            } else if !(error is EngineRequestError) {
+                logger.error("Engine transport failure code=\((error as NSError).code, privacy: .public)")
+                channel.disconnect(id)
+            }
             throw error
         }
     }

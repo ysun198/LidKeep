@@ -150,6 +150,7 @@ public struct MonitoringDiagnostics: Codable, Equatable, Sendable {
     public var powerReads: UInt64
     public var controlReads: UInt64?
     public var ownershipWrites: UInt64
+    public var renewals: RenewalDiagnostics?
     public var guardianRequests: UInt64
     public var revision: UInt64
     public init(
@@ -164,6 +165,20 @@ public struct MonitoringDiagnostics: Codable, Equatable, Sendable {
         self.revision = revision
         self.controlReads = controlReads
     }
+}
+
+/// Per Engine instance. Time values are seconds. Only accepted active
+/// renewals contribute to these counters. Rejections go to the unified log.
+public struct RenewalDiagnostics: Codable, Equatable, Sendable {
+    public var count: UInt64 = 0
+    public var pressure: UInt = 0
+    public var maxSendGap: TimeInterval = 0
+    public var maxRoundTrip: TimeInterval = 0
+    public var maxQueueDelay: TimeInterval = 0
+    public var maxProcessing: TimeInterval = 0
+    public var minHeadroom: TimeInterval = Configuration.recoveryTimeout
+
+    public init() {}
 }
 
 /// One current production diagnostic, overwritten at the next session end.

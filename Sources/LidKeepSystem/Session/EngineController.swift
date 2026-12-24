@@ -18,6 +18,7 @@ public final class EngineController {
     private let clock: (() -> TimeInterval)?
     private let continuousClock: (() -> TimeInterval)?
     private let clientIsCurrent: (String, UInt32) -> Bool
+    private let clientIsAttached: (String, UInt32) -> Bool
     private let recoveryPulse: () -> RecoveryPulse?
     private let recoveryConnected: () -> Bool
     private let prepareStart: (@escaping @ServiceActor () -> Bool, @escaping @ServiceActor (Bool) -> Void) -> Void
@@ -247,12 +248,13 @@ public final class EngineController {
     /// own Recovery approval or invoke the native writer through the cache.
     public convenience init(
         store: RootStore, power: PowerSnapshotCache, bootID: String, health: RecoveryHealthClient,
-        clientIsCurrent: @escaping (String, UInt32) -> Bool
+        clientIsCurrent: @escaping (String, UInt32) -> Bool,
+        clientIsAttached: @escaping (String, UInt32) -> Bool
     ) {
         self.init(
             store: store, power: power, bootID: bootID,
             clock: { ProcessInfo.processInfo.systemUptime }, continuousClock: ContinuousTime.now,
-            clientIsCurrent: clientIsCurrent,
+            clientIsCurrent: clientIsCurrent, clientIsAttached: clientIsAttached,
             recoveryPulse: { health.pulse }, recoveryConnected: { health.isConnected },
             prepareStart: { health.prepareForStart(while: $0, $1) },
             revokeRecovery: { health.revoke($0, reason: $1) },
@@ -264,6 +266,7 @@ public final class EngineController {
         store: RootStore, power: KeepAwakeApplying, bootID: String,
         clock: (() -> TimeInterval)? = nil, continuousClock: (() -> TimeInterval)?,
         clientIsCurrent: @escaping (String, UInt32) -> Bool,
+        clientIsAttached: ((String, UInt32) -> Bool)? = nil,
         recoveryPulse: @escaping () -> RecoveryPulse?,
         recoveryConnected: @escaping () -> Bool = { true },
         prepareStart:
@@ -280,6 +283,7 @@ public final class EngineController {
         self.clock = clock
         self.continuousClock = continuousClock
         self.clientIsCurrent = clientIsCurrent
+        self.clientIsAttached = clientIsAttached ?? clientIsCurrent
         self.recoveryPulse = { recoveryConnected() ? recoveryPulse() : nil }
         self.recoveryConnected = recoveryConnected
         self.prepareStart = prepareStart
@@ -453,6 +457,46 @@ public final class EngineController {
         launchPreparation()
     }
 
+    /// A read can race a pause, an edit or even a new activation in the same
+    /// session. Carry the exact contract and duty across the read, never a
+    /// mutable lease reference. An observation is not a Recovery proof.
+    package struct ActiveRead: Sendable {
+        fileprivate let duty: RootStore.SwitchDuty
+        fileprivate let contract: EngineLease
+        fileprivate let received: TimeInterval
+
+        package func matches(_ store: RootStore) -> Bool { store.observesWrite(duty) }
+    }
+
+    package func beginActiveRead(now: TimeInterval) -> ActiveRead? {
+        guard case .active(let session, let activation) = state else { return nil }
+        return ActiveRead(duty: activation.switchDuty, contract: session.lease, received: now)
+    }
+
+    /// Pure observation except for the authenticated owner's pulse. In
+    /// particular this can never start a write, renew a watchdog, or roll
+    /// back a newer heartbeat. Ambiguity requires a locked reconciliation.
+    package func finishActiveRead(
+        _ read: ActiveRead, heartbeatFrom owner: String?, consoleUID: UInt32?, sample: PowerSample,
+        lastStop: SessionStop?, now: TimeInterval
+    ) throws -> EngineSnapshot? {
+        guard case .active(let session, let activation) = state, activation.switchDuty == read.duty,
+            session.lease.authorizes(read.contract), sample.sleepDisabled == true
+        else { return nil }
+        var active = session.lease
+        let (now, elapsed) = readClocks(fallback: now)
+        guard read.received <= now,
+            decision(
+                for: active, previous: nil, sample: sample, now: now, continuousNow: elapsed,
+                consoleUID: consoleUID, verifiedIdentity: true) == .run
+        else { return nil }
+        if owner == active.sessionID, read.received > active.clientPulse {
+            active.clientPulse = read.received
+            try updateLease(active)
+        }
+        return snapshot(now: now, sample: sample, owned: true, applied: true, stop: lastStop)
+    }
+
     public func heartbeat(sessionID: String, now: TimeInterval, consoleUID: UInt32?) throws -> EngineSnapshot {
         let snapshot = try withControlLock {
             let now = self.clock?() ?? now
@@ -485,6 +529,7 @@ public final class EngineController {
             try renewWatchdog(activation.guardian, for: active, now: clock?() ?? active.enginePulse)
         } catch {
             let failure = error
+            logger.error("Protection lost stage=watchdog error=\(error.localizedDescription, privacy: .public)")
             if underLock {
                 try endSessionLocked(reason: .recoveryLost, cause: failure)
             } else {
@@ -519,7 +564,7 @@ public final class EngineController {
         let (now, elapsed) = readClocks(fallback: now)
         let plan = decision(
             for: active, previous: priorLease, sample: sample,
-            now: now, continuousNow: elapsed, consoleUID: consoleUID)
+            now: now, continuousNow: elapsed, consoleUID: consoleUID, verifiedIdentity: true)
         if plan.endsSession || (plan == .waitForAC && appliedActivation != nil)
             || preparation.map({ !preparationIsCurrent($0, at: elapsed) }) == true
         {
@@ -606,6 +651,14 @@ public final class EngineController {
         state = .restoring(duty ?? restorationDuty)
         self.reason = .end(reason)
         let generation = revoked?.generation ?? restorationDuty.switchDuty?.generation
+        if let revoked, reason == .recoveryLost || reason == .clientLost {
+            let now = clock?() ?? revoked.enginePulse
+            let proof = recoveryPulse()
+            let age = proof.map { now - $0.uptime } ?? -1
+            logger.error(
+                "Protection ended cause=\(reason.rawValue, privacy: .public) connected=\(self.recoveryConnected()) proofAge=\(age, privacy: .public) clientAge=\(now - revoked.clientPulse, privacy: .public) engineAge=\(now - revoked.enginePulse, privacy: .public)"
+            )
+        }
         if let generation { revokeRecovery(generation, reason) }
         if let generation, pendingStop?.generation != generation {
             // Capture the decision's telemetry. A new IOKit read for history
@@ -672,10 +725,11 @@ public final class EngineController {
 
     private func decision(
         for active: EngineLease, previous: EngineLease?, sample: PowerSample, now: TimeInterval,
-        continuousNow: TimeInterval, consoleUID: UInt32?
+        continuousNow: TimeInterval, consoleUID: UInt32?, verifiedIdentity: Bool = false
     ) -> KeepDecision {
         if !power.allowsControl { return .end(.systemSleep) }
-        if !clientIsCurrent(active.sessionID, active.ownerUID) { return .end(.clientLost) }
+        let attached = verifiedIdentity ? clientIsAttached : clientIsCurrent
+        if !attached(active.sessionID, active.ownerUID) { return .end(.clientLost) }
         let pulse = recoveryPulse()
         if let revocation = pulse?.revocation, revocation.generation == active.generation {
             return .end(revocation.reason)
@@ -1024,9 +1078,16 @@ public final class EngineController {
         let sample = power.sampleWithCurrentSleepSetting()
         let journal = try store.switchJournal()
         let owned = journal?.stage == .writePending
-        let control = visibleControl(applied: owned && appliedActivation?.switchDuty == journal?.duty)
+        return snapshot(
+            now: now, sample: sample, owned: owned, applied: owned && appliedActivation?.switchDuty == journal?.duty,
+            stop: pendingStop ?? store.lastStop())
+    }
+
+    private func snapshot(now: TimeInterval, sample: PowerSample, owned: Bool, applied: Bool, stop: SessionStop?)
+        -> EngineSnapshot
+    {
+        let control = visibleControl(applied: applied)
         let reportedReason = !owned && sample.sleepDisabled == true ? KeepDecision.end(.externalSetting) : reason
-        let stop = pendingStop ?? store.lastStop()
         let pulse = recoveryPulse()
         let (now, continuousNow) = readClocks(fallback: now)
         var snapshot = EngineSnapshot(

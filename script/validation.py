@@ -40,6 +40,7 @@ PROCESS_OBSERVATIONS = {
     'recovery-stop': ('recoveryStopped',),
     'both-stop': ('engineStopped', 'recoveryStopped'),
     'recovery-lock-stall': ('engineExited',),
+    'observation-stall': ('sameEngine', 'sameActivation', 'readerDelayed', 'renewalsContinued', 'withinDeadline'),
     'before-restore': ('engineExited',),
     'after-switch-return': ('engineStopped', 'returnedWhileStopped', 'engineExited', 'idleReplacement'),
     'edit-before-commit': ('sameSessionStopped', 'recoveryAppliedOldLimit', 'batterySample', 'noRelaxation', 'sameEngine'),
@@ -207,6 +208,12 @@ def complete_case(name, case):
                         for item, (label, expected) in zip(attempts, READINESS_STEPS)))
     elapsed = case.get('seconds_from_request')
     observed = case.get('observed', {})
+    if name == 'observation-stall':
+        renewals, headroom = case.get('renewals'), case.get('headroom')
+        if not (type(elapsed) in (int, float) and 6.8 <= elapsed < 8
+                and type(renewals) is int and renewals >= 2
+                and type(headroom) in (int, float) and 0 < headroom < 5):
+            return False
     return (name in PROCESS_OBSERVATIONS and saw_fault(name, observed)
             and case.get('start_acknowledged') is (name not in PRE_ENABLE_EXITS)
             and case.get('sleep_restored') is True

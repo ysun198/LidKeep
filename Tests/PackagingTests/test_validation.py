@@ -79,6 +79,7 @@ class ValidationTests(unittest.TestCase):
         for name, events in gate.PROCESS_OBSERVATIONS.items():
             cases[name].update(start_acknowledged=name not in gate.PRE_ENABLE_EXITS, sleep_restored=True,
                                seconds_from_request=1, observed={event: True for event in events})
+        cases['observation-stall'].update(seconds_from_request=6.9, renewals=2, headroom=0.75)
         cases['watchdog-pipe-close']['observed']['engineExited'] = False
         cases['watchdog-pipe-close']['engine_survived'] = True
         cases['watchdog-readiness'].update(engine_survived=True, attempts=[
@@ -180,6 +181,12 @@ class ValidationTests(unittest.TestCase):
                     self.assertFalse(gate.complete_case(name, {**case, **change}))
         with patch.dict(cases['recovery-lock-stall'], seconds_from_request=11):
             self.assertFalse(gate.complete_case('recovery-lock-stall', cases['recovery-lock-stall']))
+
+    def testStalledObservationRequiresTimelyIndependentProofs(self):
+        name = 'observation-stall'
+        case = self.runtime['faults']['cases'][name]
+        for change in ({'renewals': 1}, {'headroom': 0}, {'seconds_from_request': 6.7}, {'seconds_from_request': 8}):
+            self.assertFalse(gate.complete_case(name, {**case, **change}))
 
     def testWatchdogReadinessRequiresBothRetriesInOrder(self):
         name = 'watchdog-readiness'

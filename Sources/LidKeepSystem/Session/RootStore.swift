@@ -20,7 +20,7 @@ public final class RootStore {
     private var inTransaction = false
     private let activationLock: URL
     private let encoder = JSONEncoder()
-    private let decoder = JSONDecoder()
+
     public private(set) var ownershipWriteCount: UInt64 = 0
     private enum WriteStage: String, Codable { case reserved, writePending }
     private struct RecoveryRecord: Codable {
@@ -134,9 +134,9 @@ public final class RootStore {
         open(location.path, O_CREAT | O_RDWR | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK, 0o600)
     }
 
-    private var isCurrentDirectory: Bool { matches(directoryFD, directory) }
+    private nonisolated var isCurrentDirectory: Bool { matches(directoryFD, directory) }
 
-    private func matches(_ fd: Int32, _ location: URL) -> Bool {
+    private nonisolated func matches(_ fd: Int32, _ location: URL) -> Bool {
         var opened = stat()
         var current = stat()
         return fstat(fd, &opened) == 0 && lstat(location.path, &current) == 0
@@ -285,16 +285,35 @@ public final class RootStore {
     }
 
     func switchJournal() throws -> SwitchJournal? {
+        try readJournal(local: unsaved)
+    }
+
+    /// Optimistic observation of an already committed activation. The caller
+    /// compares the exact duty again on ServiceActor. Only the locked API may
+    /// authorize a transition or settle any evidence. Readers never use flock
+    /// on the writer's open file description or access its mutable receipts.
+    nonisolated func observesWrite(_ expected: SwitchDuty) -> Bool {
+        guard matches(controlFD, transactionLock), isCurrentDirectory,
+            let journal = try? readJournal(local: [:]),
+            journal.stage == .writePending, journal.duty == expected
+        else { return false }
+        return true
+    }
+
+    private nonisolated func readJournal(local: [PowerFact: SwitchDuty]) throws -> SwitchJournal? {
         try withFile("owned-switch") { fd in
             let bytes = try readBytes(fd)
             // A corrupt journal is a restoration duty, never a live permission.
-            let record = try? decoder.decode(RecoveryRecord.self, from: bytes)
+            let record = try? JSONDecoder().decode(RecoveryRecord.self, from: bytes)
             let duty = record?.duty ?? SwitchDuty(generation: "invalid-marker", activationID: nil)
             let stage: SwitchJournal.Stage
             if record?.writeStage == .reserved {
                 stage = .reserved
             } else {
-                stage = switchReturned(for: duty, journal: fd) ? .switchReturned : .writePending
+                let returned = PowerFact.allCases.contains {
+                    local[$0] == duty || recordedOnDisk($0, for: duty, journal: fd)
+                }
+                stage = returned ? .switchReturned : .writePending
             }
             return SwitchJournal(
                 duty: duty, stage: stage, deadline: record?.deadline,
@@ -322,9 +341,8 @@ public final class RootStore {
     private var unsaved: [PowerFact: SwitchDuty] = [:]
 
     func powerSettled(for duty: SwitchDuty) -> Bool { confirmed(.settled, for: duty) }
-    func switchReturned(for duty: SwitchDuty) -> Bool { switchReturned(for: duty, journal: nil) }
-    private func switchReturned(for duty: SwitchDuty, journal: Int32?) -> Bool {
-        confirmed(.returned, for: duty, journal: journal) || confirmed(.settled, for: duty, journal: journal)
+    func switchReturned(for duty: SwitchDuty) -> Bool {
+        confirmed(.returned, for: duty) || confirmed(.settled, for: duty)
     }
     func recordSwitchReturn(_ duty: SwitchDuty) { record(.returned, for: duty) }
 
@@ -337,10 +355,15 @@ public final class RootStore {
     }
 
     private func confirmed(
-        _ fact: PowerFact, for duty: SwitchDuty, journal: Int32? = nil, includingLocal: Bool = true
+        _ fact: PowerFact, for duty: SwitchDuty, includingLocal: Bool = true
     ) -> Bool {
-        guard let id = duty.activationID else { return false }
+        guard duty.activationID != nil else { return false }
         if includingLocal, unsaved[fact] == duty { return true }
+        return recordedOnDisk(fact, for: duty, journal: nil)
+    }
+
+    private nonisolated func recordedOnDisk(_ fact: PowerFact, for duty: SwitchDuty, journal: Int32?) -> Bool {
+        guard let id = duty.activationID else { return false }
         let proof = fact.proof(for: duty, id: id)
         var bytes = Data(count: proof.count)
         func recorded(_ fd: Int32) -> Bool {
@@ -374,7 +397,7 @@ public final class RootStore {
             // Never reopen by path between validating the activation and
             // marking it. The two independent facts travel with its inode.
             let saved = try withFile("owned-switch") { fd in
-                let record = try decoder.decode(RecoveryRecord.self, from: readBytes(fd))
+                let record = try JSONDecoder().decode(RecoveryRecord.self, from: readBytes(fd))
                 guard record.duty == duty, record.writeStage != .reserved else { return false }
                 let updated = proof.withUnsafeBytes {
                     fsetxattr(fd, fact.attribute, $0.baseAddress, $0.count, 0, 0)
@@ -502,17 +525,17 @@ public final class RootStore {
         }
     }
 
-    private func decode<T: Decodable>(_ name: String) throws -> T? {
+    private nonisolated func decode<T: Decodable>(_ name: String) throws -> T? {
         guard let data = try read(name) else { return nil }
         // Invalid metadata is never permission to run.
-        return try? decoder.decode(T.self, from: data)
+        return try? JSONDecoder().decode(T.self, from: data)
     }
 
-    private func read(_ name: String) throws -> Data? {
+    private nonisolated func read(_ name: String) throws -> Data? {
         try withFile(name, readBytes)
     }
 
-    private func withFile<T>(_ name: String, _ body: (Int32) throws -> T) throws -> T? {
+    private nonisolated func withFile<T>(_ name: String, _ body: (Int32) throws -> T) throws -> T? {
         let fd = openat(directoryFD, name, O_RDONLY | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK)
         if fd < 0 {
             if errno == ENOENT { return nil }
@@ -523,7 +546,7 @@ public final class RootStore {
         return try body(fd)
     }
 
-    private func readBytes(_ fd: Int32) throws -> Data {
+    private nonisolated func readBytes(_ fd: Int32) throws -> Data {
         var info = stat()
         guard fstat(fd, &info) == 0, info.st_size >= 0, info.st_size <= 65536 else {
             throw ServiceError("状态文件大小异常。")
@@ -591,7 +614,7 @@ public final class RootStore {
         guard fsync(directoryFD) == 0 else { throw failure("同步状态目录") }
     }
 
-    private func validate(_ fd: Int32) throws {
+    private nonisolated func validate(_ fd: Int32) throws {
         var info = stat()
         guard fstat(fd, &info) == 0, (info.st_mode & S_IFMT) == S_IFREG,
             info.st_uid == owner, info.st_mode & 0o077 == 0, info.st_nlink == 1
@@ -599,7 +622,7 @@ public final class RootStore {
             throw ServiceError("状态文件的所有者、类型或权限不安全。")
         }
     }
-    private func failure(_ action: String) -> ServiceError {
+    private nonisolated func failure(_ action: String) -> ServiceError {
         ServiceError("\(action)失败（\(errno)）。")
     }
 }

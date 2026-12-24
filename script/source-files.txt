@@ -78,6 +78,7 @@ Sources/LidKeepSystem/Services/ActivityScheduler.swift
 Sources/LidKeepSystem/Services/InstallationObserver.swift
 Sources/LidKeepSystem/Services/JobRemoval.swift
 Sources/LidKeepSystem/Services/ManagedServices.swift
+Sources/LidKeepSystem/Services/ServiceReadLane.swift
 Sources/LidKeepSystem/Services/ServiceRemovalConfirmation.swift
 Sources/LidKeepSystem/Session/EngineController.swift
 Sources/LidKeepSystem/Session/RecoveryController.swift
@@ -96,6 +97,7 @@ Tests/LidKeepAppTests/UpdateReminderPresentationTests.swift
 Tests/LidKeepAppTests/UpdaterPresentationTests.swift
 Tests/LidKeepAppTests/XPCReplyTests.swift
 Tests/LidKeepCoreTests/ActivationInterleavingTests.swift
+Tests/LidKeepCoreTests/ActiveObservationTests.swift
 Tests/LidKeepCoreTests/BatteryReadingTests.swift
 Tests/LidKeepCoreTests/ControllerSafetyTests.swift
 Tests/LidKeepCoreTests/EventSequenceTests.swift

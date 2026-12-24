@@ -18,10 +18,24 @@ public final class PowerSnapshotCache: KeepAwakeApplying {
         self.source = source
         current = source.sample()
     }
+    private var lastSampleAt: TimeInterval = 0
+
     public func refresh() {
-        current = source.sample()
+        let value = source.sample()
+        accept(value, sampledAt: ContinuousTime.now())
+    }
+
+    /// A notification or a newer observation may have overtaken the read.
+    /// In that case keep the newer sample, without repeating I/O on the actor.
+    package func accept(_ value: PowerSample, sampledAt: TimeInterval) {
+        guard sampledAt >= lastSampleAt else { return }
+        lastSampleAt = sampledAt
+        current = value
         readCount &+= 1
     }
+
+    package func observedControl() { controlReadCount &+= 1 }
+    package var cached: PowerSample { current }
     func sample() -> PowerSample { current }
     func allowsControl(since interval: AwakeInterval?) -> Bool {
         sleepGate.allowsControl && source.allowsControl(since: interval)

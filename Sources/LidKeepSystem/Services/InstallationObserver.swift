@@ -73,6 +73,9 @@ public final class InstallationObserver: Sendable {
         }
     }
 
+    /// A queued read may outlive the first removal notification.
+    package var isValid: Bool { state.withLock { $0.isValid } }
+
     /// Also usable before a deferred command commits, without invoking the
     /// retirement callback recursively while the control lock is held.
     public var matchesInstallation: Bool {

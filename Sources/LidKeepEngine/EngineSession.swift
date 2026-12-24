@@ -26,7 +26,11 @@ final class EngineSession: NSObject, EngineProtocol, Sendable {
         _ request: EngineRequest, reply: @escaping @Sendable (Data?, String?) -> Void
     ) {
         let command = request.command
+        let received = ProcessInfo.processInfo.systemUptime
         ServiceActor.enqueue {
+            if self.runtime.observe(request, session: self.id, uid: self.uid, received: received, reply: reply) {
+                return
+            }
             guard self.clientIsCurrent else {
                 reply(nil, "当前用户会话已改变。")
                 return

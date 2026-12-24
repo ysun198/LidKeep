@@ -124,12 +124,15 @@ package struct RecoveryRenewal: Codable, Sendable {
 public enum LeaseRules {
     public static func nextRecoveryProbeDelay(
         pulse: RecoveryPulse?, lastAttempt: TimeInterval?,
-        now: TimeInterval
+        now: TimeInterval, memoryConstrained: Bool = false
     ) -> TimeInterval {
+        // Spend less time idle under pressure. The retry floor and the
+        // authority of the previous proof do not depend on this hint.
+        let reserve = Configuration.recoverySchedulingMargin * (memoryConstrained ? 2 : 1)
         let renewal =
             pulse.map {
                 $0.uptime + Configuration.recoveryTimeout
-                    - Configuration.recoveryRequestTimeout - Configuration.recoverySchedulingMargin
+                    - Configuration.recoveryRequestTimeout - reserve
             } ?? now
         // Failed connections must not cause an immediate retry loop.
         let retry = lastAttempt.map { $0 + Configuration.recoverySchedulingMargin } ?? now

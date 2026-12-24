@@ -56,6 +56,7 @@ class RuntimeValidationTests(unittest.TestCase):
                  'Sources/LidKeepSystem/Session/RecoveryController.swift',
                  'Sources/LidKeepSystem/Session/RootStore.swift',
                  'Sources/LidKeepSystem/Session/SessionGuardian.swift',
+                 'Sources/LidKeepSystem/Services/ServiceReadLane.swift',
                  'Sources/LidKeepSystem/Power/GlobalSleepSetting.swift')
         originals = {name: (runtime.ROOT / name).read_bytes() for name in paths}
         with tempfile.TemporaryDirectory(prefix='LidKeep-fault-anchor-') as directory:
@@ -81,6 +82,7 @@ class RuntimeValidationTests(unittest.TestCase):
                  'Sources/LidKeepSystem/Session/RecoveryController.swift',
                  'Sources/LidKeepSystem/Session/RootStore.swift',
                  'Sources/LidKeepSystem/Session/SessionGuardian.swift',
+                 'Sources/LidKeepSystem/Services/ServiceReadLane.swift',
                  'Sources/LidKeepSystem/Power/GlobalSleepSetting.swift')
         with tempfile.TemporaryDirectory(prefix='LidKeep-fault-conflict-') as directory:
             root = Path(directory)

@@ -111,14 +111,28 @@ public final class SessionGuardian: SessionGuarding {
     }
 
     func renew(_ proposal: SessionProtection.Deadlines) throws {
-        guard isRunning, let next = deadlines.accepting(proposal, at: ContinuousTime.now()) else {
+        let now = ContinuousTime.now()
+        let running = isRunning
+        guard running, let next = deadlines.accepting(proposal, at: now) else {
+            Self.logger.error(
+                "Watchdog renewal rejected running=\(running) oldRemaining=\(self.deadlines.renewBefore - now, privacy: .public) proposed=\(proposal.renewBefore - now, privacy: .public)"
+            )
             throw ServiceError("独立保护已结束。")
         }
         let data = Self.renewalMessage(next)
         let written = data.withUnsafeBytes {
             Darwin.write(commands.fileHandleForWriting.fileDescriptor, $0.baseAddress, $0.count)
         }
-        guard written == data.count else { throw ServiceError("独立保护连接已结束。") }
+        guard written == data.count else {
+            let code = errno
+            Self.logger.error(
+                "Watchdog write failed bytes=\(written, privacy: .public) errno=\(code, privacy: .public)")
+            throw ServiceError("独立保护连接已结束。")
+        }
+        let elapsed = ContinuousTime.now() - now
+        if elapsed >= 0.25 {
+            Self.logger.notice("Slow watchdog write seconds=\(elapsed, privacy: .public)")
+        }
         deadlines = next
     }
 
@@ -208,7 +222,11 @@ public final class SessionGuardian: SessionGuarding {
                 let received = ContinuousTime.now()
                 // Late renewals cannot extend the window. A disarm already
                 // in the pipe can still confirm cleanup during grace.
-                if received >= deadlines.renewBefore { continue }
+                if received >= deadlines.renewBefore {
+                    let overdue = received - deadlines.renewBefore
+                    logger.error("Late watchdog delivery overdue=\(overdue, privacy: .public)")
+                    continue
+                }
                 guard let renewed = deadlines.accepting(next, at: received) else {
                     throw ChannelFailure.invalidRenewal
                 }
@@ -288,7 +306,10 @@ public final class SessionGuardian: SessionGuarding {
                 }
                 exit(0)
             } catch {
-                logger.notice("Watchdog takeover: \(error.localizedDescription, privacy: .public)")
+                let now = ContinuousTime.now()
+                logger.notice(
+                    "Watchdog takeover: \(error.localizedDescription, privacy: .public) renewOverdue=\(now - deadlines.renewBefore, privacy: .public) restoreOverdue=\(now - deadlines.restoreBy, privacy: .public)"
+                )
             }
             // The receipt closes this activation even if the disarm message
             // never arrives. The lock still excludes the next activation.

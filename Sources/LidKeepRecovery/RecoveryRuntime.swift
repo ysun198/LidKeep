@@ -6,6 +6,7 @@ import OSLog
 @ServiceActor
 final class RecoveryRuntime {
     let queue = ServiceActor.queue
+    private let renewalReads = ServiceReadLane("recovery-identity")
     private let power: PowerSnapshotCache
     let controller: RecoveryController
     let bootID: String
@@ -68,8 +69,38 @@ final class RecoveryRuntime {
     /// Check native ownership at admission and renewal, including a claim from an already-running process.
     /// Revoking work still leaves health queries and ordinary shutdown available.
     func checkControlAccess() -> ApplicationLifetime.Access {
+        checkControlAccess(desktopAccess, assertions: LidSleepAssertions.current)
+    }
+
+    /// Native queries may page in the assertion table, configd or the
+    /// installation. Keep the revocation and expiry paths executable while
+    /// they do so. No result is cached for a subsequent request.
+    struct Identity: Sendable {
+        let console: UInt32?
+        let assertions: LidSleepAssertions
+    }
+
+    func verifyRenewal(_ complete: @escaping @ServiceActor @Sendable (Identity) -> Void) -> Bool {
+        guard let installation else { return false }
+        return renewalReads.submit(
+            {
+                let assertions = LidSleepAssertions.current()
+                let uid = installation.matchesInstallation ? SystemIdentity.consoleUID() : nil
+                return Identity(console: uid, assertions: assertions)
+            }, complete: complete)
+    }
+
+    func checkControlAccess(_ identity: Identity) -> ApplicationLifetime.Access {
+        let uid = installation?.isValid == true ? identity.console : nil
+        let desktop = applications.access(for: uid) { applicationListener?.isConnected($0) == true }
+        return checkControlAccess(desktop) { identity.assertions }
+    }
+
+    private func checkControlAccess(
+        _ desktop: ApplicationLifetime.Access, assertions: () -> LidSleepAssertions
+    ) -> ApplicationLifetime.Access {
         let hadLease = controller.activeLease != nil
-        let access = controller.checkControlAccess(desktopAccess)
+        let access = controller.checkControlAccess(desktop, readAssertions: assertions)
         if hadLease, controller.activeLease == nil { scheduleSynchronization(after: 0) }
         return access
     }

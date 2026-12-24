@@ -126,6 +126,19 @@ final class XPCReplyTests: XCTestCase {
         }
     }
 
+    func testOnlyLostMutationRepliesRequireDetachingTheOwner() {
+        let timeout = ReplyTimeout()
+        XCTAssertFalse(timeout.requiresDisconnect(for: .status))
+        XCTAssertFalse(timeout.requiresDisconnect(for: .heartbeat))
+        XCTAssertTrue(timeout.requiresDisconnect(for: .pause))
+        XCTAssertTrue(timeout.requiresDisconnect(for: .setDuration(minutes: .never)))
+        XCTAssertTrue(timeout.requiresDisconnect(for: .updatePolicy(BatteryPolicy(allowsBattery: true))))
+        XCTAssertTrue(
+            timeout.requiresDisconnect(
+                for: .start(
+                    SessionOptions(autoCloseMinutes: .never, battery: BatteryPolicy(allowsBattery: false)))))
+    }
+
     func testTimeoutIgnoresLateReplyAndFailure() async {
         let saved = Mutex<XPCReply<Int>?>(nil)
         do {

@@ -192,7 +192,8 @@ def fault_variant(case, source):
     cache = source/'Sources/LidKeepSystem/Power/PowerSnapshotCache.swift'
     store = source/'Sources/LidKeepSystem/Session/RootStore.swift'
     guardian = source/'Sources/LidKeepSystem/Session/SessionGuardian.swift'
-    originals = {p: p.read_bytes() for p in (engine, health, recovery, setting, store, guardian, cache)}
+    reader = source/'Sources/LidKeepSystem/Services/ServiceReadLane.swift'
+    originals = {p: p.read_bytes() for p in (engine, health, recovery, setting, store, guardian, cache, reader)}
     changed = dict(originals)
 
     def insert(path, needle, code, before=False, end_scope=False):
@@ -250,6 +251,12 @@ def fault_variant(case, source):
         insert(engine, '                    try store.beginWrite(duty)', 'Thread.sleep(forTimeInterval: 1.1)')
     if case == 'deadline-after-write':
         insert(setting, '        try confirm(true, timeout: 0.2)', 'Thread.sleep(forTimeInterval: 1.1)')
+    if case == 'observation-stall':
+        # Block the owner's filesystem observation beyond one entire proof.
+        # Each independent Recovery check also crosses its warning threshold.
+        insert(reader, '            let value = read()',
+               '            if self.name == "owner-read" { Thread.sleep(forTimeInterval: 6.8) }\n'
+               '            if self.name == "recovery-identity" { Thread.sleep(forTimeInterval: 2.1) }', before=True)
     if case == 'recovery-lock-stall':
         insert(recovery, '        try withControlLock(timeout: timeout) {',
                '            if permission.live != nil && power.readSleepDisabled() == true {\n'
@@ -359,11 +366,11 @@ def fault_case(case, client, work, identity, source):
         if case == 'watchdog-readiness':
             result = watchdog_readiness(client, base, apps, pids['engine'], executable)
             return report_fault(case, result, manifest, injected)
-        if case == 'edit-before-commit':
+        if case in {'edit-before-commit', 'observation-stall'}:
             result = json_probe(client, case)
             if (bundle.owned_pids() != apps or any(job_pid(role) != pid for role, pid in pids.items())
                     or json_probe(client, 'power')['sleepDisabled'] is not False):
-                raise RuntimeError('Unexpected process or power change after edit')
+                raise RuntimeError('Unexpected process or power change after ' + case)
             return report_fault(case, {**result, 'app_survived': True}, manifest, injected)
         if case in ACTIVATION_CASES:
             attempts = {}

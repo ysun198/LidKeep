@@ -1,6 +1,7 @@
 import Foundation
 import LidKeepCore
 import LidKeepSystem
+import OSLog
 
 final class RecoveryHealthSession: NSObject, RecoveryHealthProtocol, Sendable {
     private let runtime: RecoveryRuntime
@@ -55,51 +56,68 @@ final class RecoveryHealthSession: NSObject, RecoveryHealthProtocol, Sendable {
         }
     }
 
+    private let logger = Logger(subsystem: Configuration.appID, category: "recovery-probe")
+
     func probe(
         lease data: Data?, requestedAt: TimeInterval,
         revokedGeneration: String?, revokedReason: String?,
         withReply reply: @escaping @Sendable (String, String?, String?, String, Bool) -> Void
     ) {
-        ServiceActor.enqueue {
-            do {
-                let now = ProcessInfo.processInfo.systemUptime
-                let renewal = try data.map(self.decodeRenewal)
-                let isCurrent = { @ServiceActor in
-                    self.runtime.permitsHealthRequest(issuedAt: requestedAt, renewal: renewal)
-                }
-                guard isCurrent() else {
-                    throw ServiceError("过期或不可用的健康请求。")
-                }
-                let access = self.runtime.checkControlAccess()
-                guard access != .absent else { throw ServiceError("过期或不可用的健康请求。") }
-                if let revocation = try SessionRevocation.decode(generation: revokedGeneration, reason: revokedReason) {
-                    self.controller.revoke(revocation.generation, reason: revocation.reason)
-                }
-                if let renewal {
-                    if access == .available {
-                        try self.controller.receiveHeartbeat(
-                            renewal.lease, now: now, consoleUID: SystemIdentity.consoleUID(), while: isCurrent)
-                    }
-                } else {
-                    // Engine requests this before taking the control lock for
-                    // a new start. Finish any prior generation before replying.
-                    self.runtime.synchronize()
-                    guard self.controller.canAuthorize else { throw ServiceError("保护服务正在恢复。") }
-                }
-                guard isCurrent() else {
-                    throw ServiceError("过期或不可用的健康请求。")
-                }
-                self.runtime.changed()
+        let received = ContinuousTime.now()
+        ServiceActor.enqueue { [self] in
+            let dequeued = ContinuousTime.now()
+            let finish: @ServiceActor @Sendable (String, Bool, Bool) -> Void = { [self] stage, accepted, allowed in
+                runtime.changed()
+                let revoked = controller.revocation
                 reply(
-                    self.runtime.bootID, self.controller.revocation?.generation,
-                    self.controller.revocation?.reason.rawValue,
-                    self.controller.instanceID, access == .available)
-            } catch {
-                self.runtime.changed()
-                reply(
-                    "", self.controller.revocation?.generation, self.controller.revocation?.reason.rawValue,
-                    self.controller.instanceID, false)
+                    accepted ? runtime.bootID : "", revoked?.generation, revoked?.reason.rawValue,
+                    controller.instanceID, allowed)
+                let completed = ContinuousTime.now()
+                if !accepted || !allowed || completed - requestedAt >= 0.25 {
+                    logger.notice(
+                        "Probe stage=\(stage, privacy: .public) sent=\(requestedAt, privacy: .public) inbound=\(received - requestedAt, privacy: .public) queue=\(dequeued - received, privacy: .public) verify=\(completed - dequeued, privacy: .public) allowed=\(allowed)"
+                    )
+                }
             }
+            do {
+                let renewal = try data.map(decodeRenewal)
+                let isCurrent: @ServiceActor @Sendable () -> Bool = { [self] in
+                    runtime.permitsHealthRequest(issuedAt: requestedAt, renewal: renewal)
+                }
+                guard isCurrent() else { return finish("admission-expired", false, false) }
+                if let revocation = try SessionRevocation.decode(generation: revokedGeneration, reason: revokedReason) {
+                    controller.revoke(revocation.generation, reason: revocation.reason)
+                }
+                guard let renewal else {
+                    let access = runtime.checkControlAccess()
+                    guard access != .absent else { return finish("no-desktop", false, false) }
+                    runtime.synchronize()
+                    guard controller.canAuthorize, isCurrent() else { return finish("not-ready", false, false) }
+                    return finish("readiness", true, access == .available)
+                }
+                let submitted = runtime.verifyRenewal { [self] identity in
+                    guard isCurrent() else { return finish("identity-expired", false, false) }
+                    // A paused or edited contract can overtake the read. Do
+                    // not apply its old assertion sample to the replacement.
+                    guard controller.activeLease?.authorizes(renewal.lease) == true else {
+                        return finish("superseded", false, false)
+                    }
+                    let access = runtime.checkControlAccess(identity)
+                    guard access != .absent else { return finish("desktop-lost", false, false) }
+                    if access == .available {
+                        do {
+                            try controller.receiveHeartbeat(
+                                renewal.lease, now: ProcessInfo.processInfo.systemUptime,
+                                consoleUID: identity.console, while: isCurrent)
+                        } catch {
+                            return finish("contract-rejected", false, false)
+                        }
+                    }
+                    guard isCurrent() else { return finish("commit-expired", false, false) }
+                    finish("renewal", true, access == .available)
+                }
+                if !submitted { finish("identity-busy", false, false) }
+            } catch { finish("malformed", false, false) }
         }
     }
 
