@@ -87,6 +87,9 @@ class ValidationTests(unittest.TestCase):
             {'name': name, 'paused': True, 'journal_writes': 2 if opens else 1, 'reply_seconds': 2.4,
              'flag_at_reply': opens, 'start_acknowledged': opens, 'error': None if opens else '保护服务尚未准备好，请稍后重试。'}
             for name, opens in gate.READINESS_STEPS])
+        for step in cases['watchdog-readiness']['attempts']:
+            if step['name'] == 'retry-after-deadline':
+                step['handoff_seconds'] = 3.1
         for case, modes in gate.ACTIVATION_CASES.items():
             self.runtime['faults']['cases'][case]['attempts'] = {
                 mode: {
@@ -200,6 +203,15 @@ class ValidationTests(unittest.TestCase):
         for item in attempts:
             with patch.dict(item, flag_at_reply=not item['flag_at_reply']):
                 self.assertFalse(gate.complete_case(name, case))
+
+    def testWatchdogRequiresBindingTimeoutAndRetryBeforeFixtureCanExpire(self):
+        case = self.runtime['faults']['cases']['watchdog-readiness']
+        steps = {step['name']: step for step in case['attempts']}
+        with patch.dict(steps['deadline'], reply_seconds=1.9):
+            self.assertFalse(gate.complete_case('watchdog-readiness', case))
+        for elapsed in (None, 1.9, 10.0, float('nan')):
+            with patch.dict(steps['retry-after-deadline'], handoff_seconds=elapsed):
+                self.assertFalse(gate.complete_case('watchdog-readiness', case))
 
     def testLateIdentityNeedsMeasuredEarlyRenewalAndPositiveHeadroom(self):
         name = 'renewal-latency'

@@ -185,9 +185,14 @@ def valid_activation(case, mode, result):
 
 
 def valid_readiness(result, expected_start):
-    if result.get('name') == 'cold-launch':
+    minimum = {'cold-launch': 2.3, 'deadline': 2}.get(result.get('name'))
+    if minimum is not None:
         seconds = result.get('reply_seconds')
-        if type(seconds) not in (int, float) or not 2.3 <= seconds < 8:
+        if type(seconds) not in (int, float) or not minimum <= seconds < 8:
+            return False
+    if result.get('name') == 'retry-after-deadline':
+        seconds = result.get('handoff_seconds')
+        if type(seconds) not in (int, float) or not 2 <= seconds < 10:
             return False
     return (result.get('start_acknowledged') is expected_start and result.get('flag_at_reply') is expected_start
             and result.get('paused') is True and result.get('journal_writes') == (2 if expected_start else 1)

@@ -298,11 +298,19 @@ def fault_variant(case, source):
                '            if ProcessInfo.processInfo.environment["LIDKEEP_DEBUG_READINESS_PROBE"] == "6" {\n'
                '                Thread.sleep(forTimeInterval: 2.3)\n'
                '            }')
+        # Hold the real activation lock until the retry has its own reservation.
+        # A fixed sleep leaves only a scheduler-dependent window to observe the
+        # old child. Bound the fixture in case the test driver disappears.
         insert(guardian, '            guard ContinuousTime.now() < bindBy else { throw ChannelFailure.timeout }',
                '            switch ProcessInfo.processInfo.environment["LIDKEEP_DEBUG_READINESS_PROBE"] {\n'
                '            case "1": Thread.sleep(forTimeInterval: 0.75)\n'
                '            case "2": exit(1)\n'
-               '            case "4": Thread.sleep(forTimeInterval: 3)\n'
+               '            case "4":\n'
+               '                let stop = bindBy + Configuration.engineRequestTimeout\n'
+               '                while getppid() == parent && ContinuousTime.now() < stop {\n'
+               '                    if case .reserved(let retry) = store.evidence(), retry.duty != duty { break }\n'
+               '                    Thread.sleep(forTimeInterval: 0.01)\n'
+               '                }\n'
                '            default: break\n'
                '            }', before=True)
     try:
@@ -326,16 +334,22 @@ def watchdog_readiness(client, base, apps, engine, executable):
     writes = base['monitoring']['ownershipWrites']
     delayed_watchdog = None
     for name, expected_start in READINESS_STEPS:
+        if name == 'deadline':
+            stalled_at = time.monotonic()
         result = json_probe(client, 'readiness')
         attempt = {'name': name, **result, 'journal_writes': result['journal_writes'] - writes}
+        if name == 'retry-after-deadline':
+            # Completing before the fixture's escape timeout proves the retry
+            # made progress while the old watchdog was waiting for it.
+            attempt['handoff_seconds'] = time.monotonic() - stalled_at
         if not valid_readiness(attempt, expected_start):
-            raise RuntimeError(f'Unexpected watchdog readiness outcome ({name}): {result}')
+            raise RuntimeError(f'Unexpected watchdog readiness outcome ({name}): {attempt}')
         if job_pid('engine') != engine or bundle.owned_pids() != apps:
             raise RuntimeError('Watchdog startup replaced the writer or GUI')
         if name == 'deadline':
             remaining = set(bundle.owned_pids(executable)) - {engine}
             if len(remaining) != 1:
-                raise RuntimeError('The timed-out watchdog was not present when retry began')
+                raise RuntimeError(f'Expected one timed-out watchdog before retry, found {len(remaining)}')
             delayed_watchdog, = remaining
         writes = result['journal_writes']
         attempts.append(attempt)
