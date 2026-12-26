@@ -6,6 +6,8 @@
 
 安装器用 `domains` 限定本地系统安装，`volume-check` 校验启动盘与最低系统版本。两段安装脚本进入时也会核对目标宗卷，避免操作其他系统。摘要显示「LidKeep 已显示在你的菜单栏。」欢迎页与 Finder 中的 PKG 文件使用同一款叠光图标。发行流程在公证装订后写入 Finder 图标并核对 PKG 摘要。[Apple 安装目标定义](https://developer.apple.com/library/archive/documentation/DeveloperTools/Reference/DistributionDefinitionRef/Chapters/Distribution_XML_Ref.html)
 
+安装器会以 root 身份写入文件，普通用户需要能打开 App。制作 PKG 和更新 ZIP 时，暂存目录和可执行文件使用 0755，普通文件使用 0644，保留符号链接。发布前解包检查权限，即使构建进程使用 `umask 077` 也适用。
+
 ## 本地安装包
 
 ```sh

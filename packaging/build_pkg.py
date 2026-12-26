@@ -8,6 +8,7 @@ import hashlib
 import plistlib
 import re
 import shutil
+import stat
 import subprocess
 import sys
 import tempfile
@@ -92,8 +93,26 @@ def packed_files(root):
             for p in root.rglob('*') if p.is_symlink() or p.is_file()}
 
 
+def payload_permissions(root, *, prepare=False):
+    """A root-owned installation must be usable by the console user, independent of the builder's umask."""
+    if root.is_symlink() or not root.is_dir():
+        raise ValueError(f'Invalid payload directory: {root}')
+    for path in (root, *root.rglob('*')):
+        mode = path.lstat().st_mode
+        if stat.S_ISLNK(mode):
+            continue  # Sparkle links are checked by target, never followed for chmod.
+        if not (stat.S_ISDIR(mode) or stat.S_ISREG(mode)):
+            raise ValueError(f'Unexpected payload entry: {path}')
+        expected = 0o755 if stat.S_ISDIR(mode) or mode & 0o111 else 0o644
+        if stat.S_IMODE(mode) != expected:
+            if not prepare:
+                raise ValueError(f'Unexpected payload permissions: {path} ({stat.S_IMODE(mode):04o})')
+            path.chmod(expected)
+
+
 def verify_payload(package, app):
     """Compare both unsigned and final signed packages to the canonical App and service definitions."""
+    payload_permissions(app)
     payload = {'Applications/LidKeep.app/' + name: value for name, value in packed_files(app).items()}
     for role, data in daemon_files().items():
         payload[f'Library/LaunchDaemons/{APP_ID}.{role}.plist'] = ('file', hashlib.sha256(data).hexdigest(), 0)
@@ -103,6 +122,7 @@ def verify_payload(package, app):
         component = expanded / 'LidKeepApp.pkg'
         if list(expanded.glob('*.pkg')) != [component] or component.is_symlink() or not component.is_dir():
             raise ValueError('安装包必须仅包含 LidKeepApp.pkg。')
+        payload_permissions(component / 'Payload')
         scripts = Path(directory) / 'scripts'
         scripts.mkdir()
         write_installer_scripts(scripts, app)
@@ -133,7 +153,7 @@ def build(output, source=APP, timestamp=False):
         for role, data in daemon_files().items():
             path = daemons / f'{APP_ID}.{role}.plist'
             path.write_bytes(data)
-            path.chmod(0o644)
+        payload_permissions(root, prepare=True)
         components = work / 'Components.plist'
         run('/usr/bin/pkgbuild', '--analyze', '--root', root, components)
         settings = plistlib.loads(components.read_bytes())

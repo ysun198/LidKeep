@@ -73,6 +73,7 @@ def package():
             run('/usr/bin/codesign', '--force', '--timestamp', '--options', 'runtime', '--sign', identity,
                 '--identifier', APP_ID + '.' + role, app / 'Contents/MacOS' / name)
         run('/usr/bin/codesign', '--force', '--timestamp', '--options', 'runtime', '--sign', identity, app)
+        build_pkg.payload_permissions(app, prepare=True)
         verify_release_app(app)
         prepared_archive = work / archive.name
         run('/usr/bin/ditto', '-c', '-k', '--sequesterRsrc', '--keepParent', app, prepared_archive)
@@ -122,6 +123,7 @@ def notarize(target):
             run('/usr/bin/ditto', '-x', '-k', archive, work)
             app = work / 'LidKeep.app'
             run('/usr/bin/xcrun', 'stapler', 'staple', app)
+            build_pkg.payload_permissions(app, prepare=True)
             run('/usr/bin/xcrun', 'stapler', 'validate', app)
             run('/usr/bin/syspolicy_check', 'distribution', app)
             staged_update = work / update.name

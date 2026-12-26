@@ -31,6 +31,30 @@ from update_source import APPCAST_URL, ASSET_URL_PREFIX, validate_update_feed
 
 
 class PackageTests(unittest.TestCase):
+    def test_staged_payload_is_user_accessible_without_touching_link_targets(self):
+        with tempfile.TemporaryDirectory() as directory:
+            parent = Path(directory)
+            root = parent / 'root'
+            macos = root / 'Applications/LidKeep.app/Contents/MacOS'
+            macos.mkdir(parents=True)
+            tool = macos / 'LidKeep'
+            tool.write_bytes(b'executable')
+            info = macos.parent / 'Info.plist'
+            info.write_bytes(b'metadata')
+            outside = parent / 'private'
+            outside.touch()
+            outside.chmod(0o600)
+            (macos / 'link').symlink_to(outside)
+            for path in (root, macos.parent, macos, tool):
+                path.chmod(0o700)
+            info.chmod(0o600)
+            with self.assertRaisesRegex(ValueError, 'permissions'):
+                pkg.payload_permissions(root)
+            pkg.payload_permissions(root, prepare=True)
+            pkg.payload_permissions(root)
+            self.assertEqual([p.stat().st_mode & 0o777 for p in (root, macos.parent, macos, tool, info, outside)],
+                             [0o755, 0o755, 0o755, 0o755, 0o644, 0o600])
+
     def test_postinstall_requires_one_unambiguous_arm64_cdhash(self):
         digest = 'a' * 40
         with patch.object(pkg.subprocess, 'run') as run:
@@ -51,6 +75,7 @@ class PackageTests(unittest.TestCase):
             app.mkdir()
             (app / 'icon').write_bytes(b'original')
             (app / 'link').symlink_to('icon')
+            pkg.payload_permissions(app, prepare=True)
             source = work / 'fixture/LidKeepApp.pkg'
             payload = source / 'Payload'
             packed = payload / 'Applications/LidKeep.app'
@@ -59,6 +84,7 @@ class PackageTests(unittest.TestCase):
             jobs.mkdir(parents=True)
             for role, data in pkg.daemon_files().items():
                 (jobs / f'{pkg.APP_ID}.{role}.plist').write_bytes(data)
+            pkg.payload_permissions(payload, prepare=True)
             scripts = source / 'Scripts'
             scripts.mkdir()
             pkg.write_installer_scripts(scripts, app)
@@ -73,6 +99,12 @@ class PackageTests(unittest.TestCase):
                 check()
                 verify.assert_called_once()
                 identity.assert_called_with(app)
+                for path, mode in [(jobs, 0o700), (packed, 0o700), (packed / 'icon', 0o600), (app, 0o777)]:
+                    with self.subTest(path=path):
+                        before = path.stat().st_mode & 0o777
+                        path.chmod(mode)
+                        with self.assertRaisesRegex(ValueError, 'permissions'): check()
+                        path.chmod(before)
                 identity.return_value = 'b' * 40
                 with self.assertRaisesRegex(ValueError, 'postinstall'): check()
                 identity.return_value = 'a' * 40
