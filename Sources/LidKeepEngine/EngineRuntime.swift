@@ -274,13 +274,14 @@ final class EngineRuntime {
     }
 
     func reschedule() {
+        let anchor = DispatchTime.now()
         let now = ProcessInfo.processInfo.systemUptime
         let active = controller.activeLease != nil
         let delays = [
             controller.nextCheckDelay(now: now, continuousNow: ContinuousTime.now()),
             controller.renewableLease != nil && !identity.busy ? health.nextPollDelay(now: now) : nil,
         ].compactMap { $0 }
-        scheduler.update(active: active, checkAfter: delays.min())
+        scheduler.update(active: active, checkAfter: delays.min(), measuredFrom: anchor)
         if !controller.hasWork { health.quiesce() }
     }
 

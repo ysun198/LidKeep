@@ -42,6 +42,17 @@ private final class TestDisplay {
 
 @MainActor
 final class ConflictNotificationsTests: XCTestCase {
+    func testLockWarningNeverPromptsOrChangesSessionInterruptionHistory() async {
+        for status in [UNAuthorizationStatus.authorized, .denied, .notDetermined] {
+            let center = TestNotificationCenter(status)
+            let notifications = ConflictNotifications(center: center)
+            await notifications.presentLidLockWarning("未能确认锁屏")
+            XCTAssertEqual(center.prompts, 0)
+            XCTAssertEqual(center.requests.count, status == .authorized ? 1 : 0)
+            XCTAssertTrue(center.removed.isEmpty)
+        }
+    }
+
     private func record(_ reason: StopReason = .externalSetting) throws -> InterruptionRecord {
         try XCTUnwrap(
             InterruptionRecord(

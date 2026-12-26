@@ -12,6 +12,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private var installation: InstallationObserver?
     private var legacyInstallationRemoved = false
     private var lidObserver: PowerChangeObserver?
+    private let lockDesktop = NativeLidLock()
 
     func applicationWillFinishLaunching(_ notification: Notification) {
         ConflictNotifications.installDelegate()
@@ -45,12 +46,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         for name in [NSWorkspace.didWakeNotification, NSWorkspace.screensDidWakeNotification] {
             workspace.addObserver(self, selector: #selector(screenReturned), name: name, object: nil)
         }
-        for name in [
-            NSWorkspace.screensDidSleepNotification, NSWorkspace.sessionDidBecomeActiveNotification,
-            NSWorkspace.sessionDidResignActiveNotification,
-        ] {
+        workspace.addObserver(
+            self, selector: #selector(screensSlept), name: NSWorkspace.screensDidSleepNotification, object: nil)
+        for name in [NSWorkspace.sessionDidBecomeActiveNotification, NSWorkspace.sessionDidResignActiveNotification] {
             workspace.addObserver(self, selector: #selector(refreshUpdateReminder), name: name, object: nil)
         }
+        let lidLock = LidLockController(desktop: lockDesktop)
         lidObserver = try? PowerChangeObserver(
             queue: .main,
             action: {
@@ -58,7 +59,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                     StatusMenuController.shared.refreshUpdateReminder()
                     StatusMenuController.shared.presentInterruption()
                 }
-            })
+            },
+            lidChanged: { lidLock.lidChanged(closed: $0) })
+        AppState.shared.attachLidLock(lidObserver == nil ? nil : lidLock)
         AppState.shared.start()
         GlobalShortcutController.shared.start()
         for value in [SIGTERM, SIGINT] {
@@ -75,7 +78,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         return false
     }
     func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool { false }
+    @objc private func screensSlept() {
+        lockDesktop.displaySleepChanged(true)
+        refreshUpdateReminder()
+    }
     @objc private func screenReturned() {
+        lockDesktop.displaySleepChanged(false)
         refreshUpdateReminder()
         Task {
             await AppState.shared.refresh()

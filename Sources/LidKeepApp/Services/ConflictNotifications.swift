@@ -73,6 +73,15 @@ final class ConflictNotifications: NSObject, UNUserNotificationCenterDelegate {
         }
     }
 
+    func presentLidLockWarning(_ message: String) async {
+        guard await canNotify() else { return }
+        do {
+            try await deliver(title: message, identifier: "lidkeep.lid-lock")
+        } catch {
+            logger.error("Could not deliver lid lock warning: \(error.localizedDescription)")
+        }
+    }
+
     @discardableResult
     func present(
         _ record: InterruptionRecord, when visible: @escaping @MainActor () -> Bool,

@@ -17,6 +17,17 @@ struct GeneralSettingsView: View {
             }
             .toggleStyle(.switch)
             .disabled(state.isBusy)
+
+            Toggle(isOn: Binding(get: { state.lockOnClose }, set: state.setLockOnClose)) {
+                SettingsRowLabel(systemImage: "lock", title: "合盖时锁屏")
+            }
+            .toggleStyle(.switch)
+            .accessibilityIdentifier("lockOnClose")
+            if let warning = state.lidLockWarning {
+                SettingsRowLabel(systemImage: "exclamationmark.triangle", title: warning)
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
         }
 
         Section {

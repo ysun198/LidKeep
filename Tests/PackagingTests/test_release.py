@@ -50,7 +50,6 @@ class ReleaseTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, 'origin'):
             flow.check_origin()
         use(patch.object(flow, 'check_origin'))
-        use(patch.object(flow, 'preserve_installation'))
         self.commands = use(patch.object(flow.installer, 'run'))
         use(patch.object(flow.installer, 'package'))
         use(patch.object(flow.installer, 'notarize', side_effect=self.package))
@@ -135,6 +134,7 @@ class ReleaseTests(unittest.TestCase):
         self.interrupt = False
         flow.release(self.version, '改进下载')
         self.assertEqual(self.commands.call_count, 2)  # Quality and runtime checks ran once each.
+        self.assertFalse((flow.PROJECT / '.local/rollback').exists())
         self.assertEqual(flow.updated_documents(flow.PROJECT), {})
         self.assertEqual(self.remote_commit('main'), commit)
         self.assertEqual(flow.git('rev-parse', 'HEAD'), commit)

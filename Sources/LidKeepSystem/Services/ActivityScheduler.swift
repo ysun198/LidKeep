@@ -5,7 +5,7 @@ import LidKeepCore
 /// changes. The stored deadline is authoritative, and is consumed exactly once.
 @ServiceActor
 final class ServiceDeadline {
-    private let source = DispatchSource.makeTimerSource(queue: ServiceActor.queue)
+    private let source = DispatchSource.makeTimerSource(flags: .strict, queue: ServiceActor.queue)
     private let action: @ServiceActor () -> Void
     private(set) var due: DispatchTime?
 
@@ -51,7 +51,7 @@ public final class ActivityScheduler {
         deadline = ServiceDeadline(action: check)
     }
 
-    public func update(active: Bool, checkAfter: TimeInterval?) {
+    public func update(active: Bool, checkAfter: TimeInterval?, measuredFrom anchor: DispatchTime = .now()) {
         if self.active != active {
             self.active = active
             sampling?.cancel()
@@ -64,7 +64,9 @@ public final class ActivityScheduler {
             deadline.schedule(at: nil)
             return
         }
-        let next = DispatchTime.now() + max(0.01, delay)
+        // Descheduling between sampling the clocks and arming the timer
+        // consumes the budget instead of shifting the deadline.
+        let next = anchor + max(0.01, delay)
         // Repeated events must not postpone an already due check by the
         // minimum 10 ms on every turn. A check recomputes the next deadline.
         if let due = deadline.due, due <= next { return }

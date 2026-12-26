@@ -148,27 +148,31 @@ enum RuntimeProbe {
             try verifyCycles(client, idle: initialIdle)
             return
         }
-        if mode == "observation-stall" {
+        if mode == "observation-stall" || mode == "renewal-latency" {
             let start = try client.send(
                 .start(SessionOptions(autoCloseMinutes: .never, battery: BatteryPolicy(allowsBattery: true))))
             let began = ContinuousTime.now()
+            if mode == "renewal-latency" { Thread.sleep(forTimeInterval: 7.5) }
             let check = try client.send(.heartbeat)
             let elapsed = ContinuousTime.now() - began
             let closed = try client.send(.pause)
             guard let before = start.monitoring, let after = check.monitoring, let stats = after.renewals else {
                 throw ServiceError("Missing renewal metrics")
             }
+            let expedited = Int(stats.expeditedCount ?? 0) - Int(before.renewals?.expeditedCount ?? 0)
             let observed = [
                 "sameEngine": before.instance == after.instance,
                 "sameActivation": start.sessionGeneration == check.sessionGeneration
                     && check.keepAwakeApplied && before.ownershipWrites == after.ownershipWrites,
                 "readerDelayed": elapsed >= 6.8 && elapsed < Configuration.engineRequestTimeout,
+                "expedited": expedited > 0,
                 "renewalsContinued": stats.count >= (before.renewals?.count ?? 0) + 2 && stats.maxRoundTrip >= 2,
                 "withinDeadline": stats.minHeadroom > 0 && stats.maxSendGap < Configuration.recoveryTimeout,
             ]
             try emit([
                 "observed": observed, "start_acknowledged": start.keepAwakeApplied,
                 "seconds_from_request": elapsed, "renewals": stats.count, "headroom": stats.minHeadroom,
+                "expedited": expedited, "lateness": stats.maxSendLateness ?? 0,
                 "sleep_restored": closed.isIdle && SystemPower().readSleepDisabled() == false,
             ])
             return

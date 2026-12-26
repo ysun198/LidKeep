@@ -31,6 +31,8 @@ Sources/LidKeepApp/Services/ConflictNotifications.swift
 Sources/LidKeepApp/Services/DesktopCompatibility.swift
 Sources/LidKeepApp/Services/EngineClient.swift
 Sources/LidKeepApp/Services/GlobalShortcutController.swift
+Sources/LidKeepApp/Services/LidLockController.swift
+Sources/LidKeepApp/Services/NativeLidLock.swift
 Sources/LidKeepApp/Services/ServiceChannel.swift
 Sources/LidKeepApp/Services/ServiceMaintenance.swift
 Sources/LidKeepApp/Services/ServiceRegistration.swift
@@ -93,6 +95,7 @@ Tests/LidKeepAppTests/AppStateTests.swift
 Tests/LidKeepAppTests/ConflictNotificationsTests.swift
 Tests/LidKeepAppTests/DesktopCompatibilityTests.swift
 Tests/LidKeepAppTests/GlobalShortcutTests.swift
+Tests/LidKeepAppTests/LidLockTests.swift
 Tests/LidKeepAppTests/UpdateReminderPresentationTests.swift
 Tests/LidKeepAppTests/UpdaterPresentationTests.swift
 Tests/LidKeepAppTests/XPCReplyTests.swift

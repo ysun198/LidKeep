@@ -44,13 +44,13 @@ public final class SessionGuardian: SessionGuarding {
     private let task = Process()
     private let commands = Pipe()
     private let replies = Pipe()
-    private let readyBy: TimeInterval
+    private let startupDeadline: TimeInterval
     private var deadlines: SessionProtection.Deadlines
     private var phase = Phase.starting
     var isRunning: Bool { phase == .ready && task.isRunning }
 
     init(_ permit: SessionProtection) throws {
-        readyBy = permit.readyBy
+        startupDeadline = permit.startupDeadline
         deadlines = permit.deadlines
         signal(SIGPIPE, SIG_IGN)
         task.executableURL = Bundle.main.executableURL
@@ -75,8 +75,7 @@ public final class SessionGuardian: SessionGuarding {
             // Queue the complete permit before the child can read. Once spawned,
             // its channel belongs to the caller even while readiness is pending.
             try commands.fileHandleForWriting.write(contentsOf: data)
-            guard ContinuousTime.now() < readyBy else { throw ChannelFailure.timeout }
-            try task.run()
+            guard ContinuousTime.now() < startupDeadline else { throw ChannelFailure.timeout }
         } catch {
             Self.logger.error("Watchdog launch failed: \(error.localizedDescription, privacy: .public)")
             throw ServiceError(Self.startUnavailable)
@@ -90,24 +89,60 @@ public final class SessionGuardian: SessionGuarding {
             completion(.failure(ServiceError(Self.startUnavailable)))
             return
         }
-        DispatchQueue.global(qos: .userInitiated).async { [self, readyBy] in
+        // Process.run itself can block during executable validation. The actor
+        // must still accept cancellation, power events and the original expiry.
+        let started = ContinuousTime.now()
+        DispatchQueue.global(qos: .userInitiated).async { [self, task, startupDeadline] in
+            var stage = "launch"
+            var authenticated: TimeInterval?
             let result = Result {
                 defer { close(fd) }
-                let byte = try Self.readByte(from: fd, before: readyBy)
+                guard ContinuousTime.now() < startupDeadline else { throw ChannelFailure.timeout }
+                try task.run()
+                stage = "authentication"
+                let bindBy = try Self.readBindingDeadline(from: fd, before: startupDeadline)
+                authenticated = ContinuousTime.now()
+                stage = "binding"
+                let byte = try Self.readByte(from: fd, before: bindBy)
                 guard byte == Message.ready.rawValue else { throw ChannelFailure.unexpectedReply(byte) }
+                return bindBy
             }
-            ServiceActor.enqueue { [self] in
+            let received = ContinuousTime.now()
+            ServiceActor.enqueue { [self, stage, authenticated] in
                 guard phase == .starting else { return }
-                switch result {
-                case .success:
-                    phase = .ready
-                    completion(.success(()))
-                case .failure(let error):
-                    Self.logger.error("Watchdog readiness failed: \(error.localizedDescription, privacy: .public)")
+                let now = ContinuousTime.now()
+                let cold = (authenticated ?? received) - started
+                let binding = received - (authenticated ?? received)
+                do {
+                    let bindBy = try result.get()
+                    guard now < bindBy, task.isRunning else { throw ChannelFailure.timeout }
+                } catch {
+                    Self.logger.error(
+                        "Watchdog readiness failed stage=\(stage, privacy: .public) cold=\(cold, privacy: .public) binding=\(binding, privacy: .public) queue=\(now - received, privacy: .public) remaining=\(startupDeadline - now, privacy: .public) error=\(error.localizedDescription, privacy: .public)"
+                    )
                     completion(.failure(ServiceError(Self.startUnavailable)))
+                    return
                 }
+                phase = .ready
+                completion(.success(()))
+                Self.logger.notice(
+                    "Watchdog ready cold=\(cold, privacy: .public) binding=\(binding, privacy: .public) queue=\(now - received, privacy: .public) remaining=\(startupDeadline - now, privacy: .public)"
+                )
             }
         }
+    }
+
+    /// The first frame is the child's absolute binding deadline, in the same
+    /// little-endian format as renewals. A delayed reader cannot reset it.
+    nonisolated static func readBindingDeadline(from fd: Int32, before limit: TimeInterval) throws -> TimeInterval {
+        var bits: UInt64 = 0
+        try withUnsafeMutableBytes(of: &bits) { try readFrame($0, from: fd, before: limit) }
+        let deadline = Double(bitPattern: UInt64(littleEndian: bits))
+        let now = ContinuousTime.now()
+        guard deadline > now, deadline <= limit, deadline <= now + Configuration.watchdogBindingTimeout else {
+            throw ChannelFailure.timeout
+        }
+        return deadline
     }
 
     func renew(_ proposal: SessionProtection.Deadlines) throws {
@@ -181,8 +216,17 @@ public final class SessionGuardian: SessionGuarding {
     }
 
     private nonisolated static func readByte(from fd: Int32, before deadline: TimeInterval) throws -> UInt8 {
+        var byte: UInt8 = 0
+        try withUnsafeMutableBytes(of: &byte) { try readFrame($0, from: fd, before: deadline) }
+        return byte
+    }
+
+    private nonisolated static func readFrame(
+        _ bytes: UnsafeMutableRawBufferPointer, from fd: Int32, before deadline: TimeInterval
+    ) throws {
         var descriptor = pollfd(fd: fd, events: Int16(POLLIN), revents: 0)
-        while true {
+        var offset = 0
+        while offset < bytes.count {
             let remaining = deadline - ContinuousTime.now()
             guard remaining > 0 else { throw ChannelFailure.timeout }
             let milliseconds = Int32(min(Double(Int32.max), ceil(remaining * 1000)))
@@ -194,13 +238,12 @@ public final class SessionGuardian: SessionGuarding {
             guard descriptor.revents & Int16(POLLIN | POLLHUP) != 0 else {
                 throw ChannelFailure.systemCall("pipe events", Int32(descriptor.revents))
             }
-            var byte: UInt8 = 0
-            let count = read(fd, &byte, 1)
+            let count = read(fd, bytes.baseAddress?.advanced(by: offset), bytes.count - offset)
             if count < 0 && errno == EINTR { continue }
             guard count >= 0 else { throw ChannelFailure.systemCall("read", errno) }
-            guard count == 1 else { throw ChannelFailure.closed }
+            guard count > 0 else { throw ChannelFailure.closed }
             guard ContinuousTime.now() < deadline else { throw ChannelFailure.timeout }
-            return byte
+            offset += count
         }
     }
 
@@ -284,17 +327,21 @@ public final class SessionGuardian: SessionGuarding {
                 permit.bootID == (try SystemIdentity.bootID())
             else { throw ServiceError("watchdog permit identity mismatch") }
             let now = ContinuousTime.now()
-            guard permit.readyBy > now, permit.readyBy <= now + Configuration.recoveryRequestTimeout,
-                var deadlines = permit.deadlines.validated(at: now), permit.readyBy <= deadlines.renewBefore
+            guard let bindBy = permit.bindingDeadline(at: now),
+                var deadlines = permit.deadlines.validated(at: now)
             else { throw ChannelFailure.timeout }
+            let sent = withUnsafeBytes(of: bindBy.bitPattern.littleEndian) {
+                write(STDOUT_FILENO, $0.baseAddress, $0.count)
+            }
+            guard sent == MemoryLayout<UInt64>.size else { throw ChannelFailure.closed }
             let store = try RootStore()
-            let activationLock = try store.lockActivation(timeout: max(0, permit.readyBy - ContinuousTime.now()))
+            let activationLock = try store.lockActivation(timeout: max(0, bindBy - ContinuousTime.now()))
             defer { close(activationLock) }
             let duty = RootStore.SwitchDuty(generation: permit.generation, activationID: permit.activationID)
             guard getppid() == parent, case .reserved = store.evidence(for: duty) else {
                 throw ServiceError("watchdog reservation no longer current")
             }
-            guard ContinuousTime.now() < permit.readyBy else { throw ChannelFailure.timeout }
+            guard ContinuousTime.now() < bindBy else { throw ChannelFailure.timeout }
             var ready = Message.ready.rawValue
             guard write(STDOUT_FILENO, &ready, 1) == 1 else {
                 throw ChannelFailure.systemCall("write readiness", errno)

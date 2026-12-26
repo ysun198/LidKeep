@@ -257,6 +257,16 @@ def fault_variant(case, source):
         insert(reader, '            let value = read()',
                '            if self.name == "owner-read" { Thread.sleep(forTimeInterval: 6.8) }\n'
                '            if self.name == "recovery-identity" { Thread.sleep(forTimeInterval: 2.1) }', before=True)
+    if case == 'renewal-latency':
+        # First late send must buy enough time on the next cycle for both
+        # real identity lanes. At a fixed two-second interval it would expire.
+        insert(reader, '    private var pending = 0', '    private var faultReads = 0')
+        insert(reader, '        pending += 1', '        faultReads += 1\n        let cycle = faultReads')
+        insert(reader, '            let value = read()',
+               '            if self.name == "engine-identity" && cycle == 1 { Thread.sleep(forTimeInterval: 0.45) }\n'
+               '            if self.name == "engine-identity" && cycle == 2 { Thread.sleep(forTimeInterval: 1.1) }\n'
+               '            if self.name == "recovery-identity" && cycle == 2 { Thread.sleep(forTimeInterval: 2.1) }',
+               before=True)
     if case == 'recovery-lock-stall':
         insert(recovery, '        try withControlLock(timeout: timeout) {',
                '            if permission.live != nil && power.readSleepDisabled() == true {\n'
@@ -279,12 +289,16 @@ def fault_variant(case, source):
                before=True, end_scope=True)
     if case == 'watchdog-readiness':
         insert(guardian, '    private let task = Process()', '    private static var readinessProbeAttempt = 0', before=True)
-        insert(guardian, '            try task.run()',
+        insert(guardian, '        task.arguments = ["--session-guardian"]',
                '            Self.readinessProbeAttempt += 1\n'
                '            var environment = ProcessInfo.processInfo.environment\n'
                '            environment["LIDKEEP_DEBUG_READINESS_PROBE"] = String(Self.readinessProbeAttempt)\n'
                '            task.environment = environment', before=True)
-        insert(guardian, '            guard ContinuousTime.now() < permit.readyBy else { throw ChannelFailure.timeout }',
+        insert(guardian, '            let permit = try JSONDecoder().decode(SessionProtection.self, from: Data(data.prefix(length)))',
+               '            if ProcessInfo.processInfo.environment["LIDKEEP_DEBUG_READINESS_PROBE"] == "6" {\n'
+               '                Thread.sleep(forTimeInterval: 2.3)\n'
+               '            }')
+        insert(guardian, '            guard ContinuousTime.now() < bindBy else { throw ChannelFailure.timeout }',
                '            switch ProcessInfo.processInfo.environment["LIDKEEP_DEBUG_READINESS_PROBE"] {\n'
                '            case "1": Thread.sleep(forTimeInterval: 0.75)\n'
                '            case "2": exit(1)\n'
@@ -366,7 +380,7 @@ def fault_case(case, client, work, identity, source):
         if case == 'watchdog-readiness':
             result = watchdog_readiness(client, base, apps, pids['engine'], executable)
             return report_fault(case, result, manifest, injected)
-        if case in {'edit-before-commit', 'observation-stall'}:
+        if case in {'edit-before-commit', 'observation-stall', 'renewal-latency'}:
             result = json_probe(client, case)
             if (bundle.owned_pids() != apps or any(job_pid(role) != pid for role, pid in pids.items())
                     or json_probe(client, 'power')['sleepDisabled'] is not False):

@@ -37,7 +37,7 @@ public actor ServiceActor {
 }
 
 private final class ServiceExecutor: SerialExecutor {
-    let queue = DispatchQueue(label: Configuration.appID + ".service.control")
+    let queue = DispatchQueue(label: Configuration.appID + ".service.control", qos: .userInitiated)
 
     func enqueue(_ job: consuming ExecutorJob) {
         let job = UnownedJob(job)

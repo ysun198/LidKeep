@@ -65,6 +65,17 @@ final class ServiceActorTests: XCTestCase {
         return Int(count)
     }
 
+    func testSchedulerChargesPreemptionToTheOriginalDeadline() {
+        let fired = DispatchSemaphore(value: 0)
+        let scheduler = ServiceActor.sync {
+            let scheduler = ActivityScheduler(sample: {}, check: { fired.signal() })
+            scheduler.update(active: true, checkAfter: 4, measuredFrom: .now() - 6)
+            return scheduler
+        }
+        XCTAssertEqual(fired.wait(timeout: .now() + 2), .success)
+        ServiceActor.sync { scheduler.update(active: false, checkAfter: nil) }
+    }
+
     func testSchedulerCannotStarveAnOverdueCheckUnderTraffic() {
         let fired = DispatchSemaphore(value: 0)
         let scheduler = ServiceActor.sync {

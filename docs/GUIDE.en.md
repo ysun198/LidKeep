@@ -14,6 +14,19 @@ No account is required. LidKeep starts with the feature turned off after install
 
 > Keep your MacBook well ventilated, especially during demanding tasks. Before putting it in a bag, turn off the keep-awake feature and make sure your Mac is asleep.
 
+## Lock on lid close
+
+If there is no lock switch under **通用** (General), as in 0.33.2, press Control-Command-Q before closing the lid.
+
+**设置 → 通用 → 合盖时锁屏** (Lock on lid close) is on by default. While LidKeep is keeping the Mac awake, closing the lid asks macOS to lock your session and put the displays to sleep. Use your usual Mac unlock method. External displays lock too. You can unlock once on an external display and continue working until the next lid close. Apps that need a visible desktop may pause while locked.
+
+If the system lock interface is unavailable, LidKeep blocks protected sessions. You can explicitly disable automatic locking in General.
+
+- **Lock unconfirmed.** LidKeep requests a stop for this session so macOS can resume its usual sleep policy. Background tasks may pause. Restoring that policy cannot guarantee that the Mac has locked or gone to sleep. Press Control-Command-Q and verify the lock screen before leaving.
+- **Lock confirmed, display sleep uncertain.** LidKeep keeps the session running and shows a warning. External or virtual displays can report a different state from the system.
+
+Check the menu or the diagnostics under **关于** (About). Verify the lock screen on first use and after macOS upgrades.
+
 ## Set a timer
 
 By default there’s no time limit. Under **倒计时** (Timer), choose 15, 30 or 60 minutes, or use **自定义时长…** (Custom duration) to set any duration from 1 to 1,440 minutes.

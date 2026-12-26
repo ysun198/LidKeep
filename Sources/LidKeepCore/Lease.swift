@@ -101,7 +101,7 @@ public struct RecoveryPulse: Sendable {
 package struct RecoveryRenewal: Codable, Sendable {
     package let lease: EngineLease
     package let instanceID: String
-    private let previousUptime: TimeInterval
+    package let previousUptime: TimeInterval
 
     package init?(lease: EngineLease, proof: RecoveryPulse?) {
         guard let proof, proof.bootID == lease.bootID, let id = proof.instanceID, !id.isEmpty,
@@ -121,19 +121,40 @@ package struct RecoveryRenewal: Codable, Sendable {
     }
 }
 
+/// Only chooses when to start work. It has no access to the proof or its expiry.
+/// Keep a full proof window of faster checks after a slow cycle, even when
+/// the OS did not deliver a memory pressure notification to this daemon.
+package struct RenewalCadence {
+    package static let slow: TimeInterval = 0.25
+    package var memoryConstrained = false
+    private var earlyUntil: TimeInterval = 0
+
+    package init() {}
+
+    package func expedited(at anchor: TimeInterval) -> Bool {
+        memoryConstrained || anchor < earlyUntil
+    }
+
+    package mutating func observe(at now: TimeInterval, lateness: TimeInterval, roundTrip: TimeInterval) {
+        if max(lateness, roundTrip) >= Self.slow {
+            earlyUntil = now + Configuration.recoveryTimeout
+        }
+    }
+}
+
 public enum LeaseRules {
+    package static func probeInterval(expedited: Bool) -> TimeInterval {
+        let reserve = Configuration.recoverySchedulingMargin * (expedited ? 2 : 1)
+        return Configuration.recoveryTimeout - Configuration.recoveryRequestTimeout - reserve
+    }
+
     public static func nextRecoveryProbeDelay(
         pulse: RecoveryPulse?, lastAttempt: TimeInterval?,
-        now: TimeInterval, memoryConstrained: Bool = false
+        now: TimeInterval, expedited: Bool = false
     ) -> TimeInterval {
         // Spend less time idle under pressure. The retry floor and the
         // authority of the previous proof do not depend on this hint.
-        let reserve = Configuration.recoverySchedulingMargin * (memoryConstrained ? 2 : 1)
-        let renewal =
-            pulse.map {
-                $0.uptime + Configuration.recoveryTimeout
-                    - Configuration.recoveryRequestTimeout - reserve
-            } ?? now
+        let renewal = pulse.map { $0.uptime + probeInterval(expedited: expedited) } ?? now
         // Failed connections must not cause an immediate retry loop.
         let retry = lastAttempt.map { $0 + Configuration.recoverySchedulingMargin } ?? now
         return max(0, max(renewal, retry) - now)

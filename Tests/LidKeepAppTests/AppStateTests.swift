@@ -150,6 +150,202 @@ final class AppStateTests: XCTestCase {
         return fixture
     }
 
+    func testLockPreferenceDefaultsOnAndDoesNotChangePowerPolicy() async {
+        for firstLaunch in [true, false] {
+            let f = makeFixture(firstLaunch: firstLaunch)
+            let state = await f.ready(snapshot(.automatic, reason: .run, owned: true))
+            let options = state.options
+            let interaction = state.interaction
+            XCTAssertTrue(state.lockOnClose)
+            state.setLockOnClose(false)
+            XCTAssertEqual(f.defaults.object(forKey: "lockOnClose") as? Bool, false)
+            XCTAssertEqual(state.interaction, interaction)
+            XCTAssertEqual(state.options, options)
+            XCTAssertTrue(state.keepingAwake)
+            XCTAssertTrue(f.engine.commands.isEmpty)
+        }
+        let f = makeFixture()
+        f.defaults.set(false, forKey: "lockOnClose")
+        XCTAssertFalse(f.state.lockOnClose)
+    }
+
+    func testNativeLockUnavailableRequiresExplicitOptOutBeforeStarting() async {
+        let f = makeFixture()
+        let state = await f.ready()
+        state.attachLidLock(LidLockController(desktop: TestLidDesktop(available: false)))
+        var warned = false
+        state.onLidLockWarning = { _ in warned = true }
+        XCTAssertFalse(state.setEnabled(true))
+        XCTAssertTrue(warned)
+        XCTAssertNotNil(state.lidLockWarning)
+        XCTAssertTrue(f.engine.commands.isEmpty)
+        state.setLockOnClose(false)
+        XCTAssertNil(state.lidLockWarning)
+        XCTAssertTrue(state.setEnabled(true))
+        await state.actionTask?.value
+        XCTAssertFalse(f.engine.commands.isEmpty)
+    }
+
+    func testUnconfirmedLockRelinquishesOnlyTheAffectedSessionWithoutNotificationPermission() async {
+        let f = makeFixture()
+        let id = UUID().uuidString
+        let state = await f.ready(snapshot(.automatic, reason: .run, owned: true, generation: id))
+        let desktop = TestLidDesktop()
+        desktop.data.withLock {
+            $0.closed = true
+            $0.confirmLock = false
+        }
+        f.engine.result = snapshot()
+        let lock = LidLockController(desktop: desktop, wait: { _ in })
+        state.attachLidLock(lock)
+        await lock.pending?.value
+        await state.actionTask?.value
+        XCTAssertEqual(f.engine.requests.filter { $0.command == .pause }.map(\.target), [.session(id)])
+        XCTAssertFalse(state.keepingAwake)
+        XCTAssertNotNil(state.lidLockWarning)
+    }
+
+    func testUnsafeSessionFallsBackToRecoveryWhenPauseIsRejectedOrIneffective() async {
+        for rejected in [false, true] {
+            let f = makeFixture()
+            let active = snapshot(.automatic, reason: .run, owned: true, generation: UUID().uuidString)
+            let state = await f.ready(active)
+            f.engine.respond = { command in
+                XCTAssertEqual(command, .pause)
+                if rejected { throw EngineRequestError(message: "拒绝") }
+                return active
+            }
+            let desktop = TestLidDesktop()
+            desktop.data.withLock {
+                $0.closed = true
+                $0.confirmLock = false
+            }
+            let lock = LidLockController(desktop: desktop, wait: { _ in })
+            state.attachLidLock(lock)
+            await lock.pending?.value
+            await state.actionTask?.value
+            XCTAssertEqual(f.engine.commands, [.pause])
+            XCTAssertEqual(f.engine.invalidations, 1)
+            XCTAssertFalse(f.registration.current.applicationAttached)
+            XCTAssertEqual(state.phase, .connecting)
+            XCTAssertNotNil(state.lidLockWarning)
+        }
+    }
+
+    func testFailedOldPauseCannotDetachANewerSession() async {
+        let f = makeFixture()
+        let id = UUID().uuidString
+        let state = await f.ready(snapshot(.automatic, reason: .run, owned: true, generation: id))
+        let desktop = TestLidDesktop()
+        desktop.data.withLock {
+            $0.closed = true
+            $0.confirmLock = false
+        }
+        let replacement = snapshot(.automatic, reason: .run, owned: true, generation: UUID().uuidString)
+        f.engine.respond = { [weak engine = f.engine] command in
+            XCTAssertEqual(command, .pause)
+            desktop.data.withLock { $0.closed = false }
+            engine?.onSnapshot?(replacement)
+            throw ReplyTimeout()
+        }
+        let lock = LidLockController(desktop: desktop, wait: { _ in })
+        state.attachLidLock(lock)
+        await lock.pending?.value
+        await state.actionTask?.value
+        XCTAssertEqual(state.snapshot?.sessionGeneration, replacement.sessionGeneration)
+        XCTAssertNil(state.lidLockWarning)
+        XCTAssertEqual(f.engine.requests.last?.target, .session(id))
+        XCTAssertEqual(f.engine.invalidations, 0)
+        XCTAssertTrue(f.registration.current.applicationAttached)
+        XCTAssertTrue(state.keepingAwake)
+    }
+
+    func testLockFailureWithAnOutstandingEditPrioritizesRevocation() async {
+        let f = makeFixture()
+        let active = snapshot(.automatic, reason: .run, owned: true)
+        let state = await f.ready(active)
+        let entered = LockTestSignal()
+        let release = LockTestSignal()
+        let paused = LockTestSignal()
+        f.engine.respond = { command in
+            if case .setDuration = command {
+                entered.signal()
+                await release.wait()
+                return active
+            }
+            if command == .pause { paused.signal() }
+            return snapshot()
+        }
+        state.selectAutoClose(AutoClose(rawValue: 30)!)
+        let edit = state.actionTask
+        await entered.wait()
+        let desktop = TestLidDesktop()
+        desktop.data.withLock {
+            $0.closed = true
+            $0.confirmLock = false
+        }
+        let lock = LidLockController(desktop: desktop, wait: { _ in })
+        state.attachLidLock(lock)
+        await lock.pending?.value
+        await paused.wait()
+        release.signal()
+        await edit?.value
+        await state.actionTask?.value
+        XCTAssertTrue(f.engine.requests.contains { $0.command == .pause && $0.target == .session("fixture") })
+        XCTAssertFalse(state.keepingAwake)
+    }
+
+    func testConfirmedLockWithUncertainOrFailedDisplayNeverPausesWork() async {
+        for display in [DisplayPower.unknown, .awake] {
+            let f = makeFixture()
+            let state = await f.ready(snapshot(.automatic, reason: .run, owned: true))
+            let desktop = TestLidDesktop()
+            desktop.data.withLock {
+                $0.closed = true
+                $0.display = display
+                $0.confirmSleep = false
+            }
+            let lock = LidLockController(desktop: desktop, wait: { _ in })
+            state.attachLidLock(lock)
+            await lock.pending?.value
+            XCTAssertNotNil(state.lidLockWarning)
+            XCTAssertTrue(state.keepingAwake)
+            XCTAssertTrue(f.engine.commands.isEmpty)
+            XCTAssertTrue(f.registration.current.applicationAttached)
+        }
+    }
+
+    func testAttachingWithoutALockProviderRevokesAnExistingProtectedRun() async {
+        let f = makeFixture()
+        let state = await f.ready(snapshot(.automatic, reason: .run, owned: true))
+        f.engine.result = snapshot()
+        state.attachLidLock(nil)
+        await state.actionTask?.value
+        XCTAssertNotNil(state.lidLockWarning)
+        XCTAssertEqual(f.engine.commands, [.pause])
+        XCTAssertFalse(state.keepingAwake)
+    }
+
+    func testOnlyAppliedRunCanArmAndRevocationCancelsWithoutRewritingPower() async {
+        let f = makeFixture()
+        let state = await f.ready()
+        let desktop = TestLidDesktop()
+        let lock = LidLockController(desktop: desktop, wait: { _ in })
+        state.attachLidLock(lock)
+        desktop.data.withLock { $0.closed = true }
+        lock.lidChanged(closed: true)
+        f.engine.onSnapshot?(snapshot(.automatic, reason: .waitForAC))
+        XCTAssertNil(lock.pending)
+        f.engine.onSnapshot?(snapshot(.automatic, reason: .run, owned: true))
+        let job = lock.pending
+        XCTAssertNotNil(job)
+        f.engine.onSnapshot?(snapshot(reason: .end(.thermal)))
+        await job?.value
+        XCTAssertNil(lock.pending)
+        XCTAssertEqual(desktop.state.locks, 0)
+        XCTAssertTrue(f.engine.commands.isEmpty)
+    }
+
     func testAnExpiredObservationCannotOfferAnotherEditOrAnnounceAStop() async throws {
         for reason in [KeepDecision.run, .waitForAC] {
             let active = snapshot(.timed, reason: reason, owned: reason == .run, minutes: 1)

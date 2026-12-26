@@ -41,6 +41,7 @@ PROCESS_OBSERVATIONS = {
     'both-stop': ('engineStopped', 'recoveryStopped'),
     'recovery-lock-stall': ('engineExited',),
     'observation-stall': ('sameEngine', 'sameActivation', 'readerDelayed', 'renewalsContinued', 'withinDeadline'),
+    'renewal-latency': ('sameEngine', 'sameActivation', 'expedited', 'renewalsContinued', 'withinDeadline'),
     'before-restore': ('engineExited',),
     'after-switch-return': ('engineStopped', 'returnedWhileStopped', 'engineExited', 'idleReplacement'),
     'edit-before-commit': ('sameSessionStopped', 'recoveryAppliedOldLimit', 'batterySample', 'noRelaxation', 'sameEngine'),
@@ -48,7 +49,7 @@ PROCESS_OBSERVATIONS = {
     'watchdog-pipe-close': ('watchdogRetired',),
 }
 READINESS_STEPS = (('slow', True), ('early-exit', False), ('retry-after-exit', True),
-                   ('deadline', False), ('retry-after-deadline', True))
+                   ('deadline', False), ('retry-after-deadline', True), ('cold-launch', True))
 FAULT_CASES = (*PROCESS_OBSERVATIONS, 'watchdog-readiness', *ACTIVATION_CASES)
 FLOW_STEPS = {'duration', 'battery', 'duration-off', 'restore-policy', 'heartbeat'}
 
@@ -184,6 +185,10 @@ def valid_activation(case, mode, result):
 
 
 def valid_readiness(result, expected_start):
+    if result.get('name') == 'cold-launch':
+        seconds = result.get('reply_seconds')
+        if type(seconds) not in (int, float) or not 2.3 <= seconds < 8:
+            return False
     return (result.get('start_acknowledged') is expected_start and result.get('flag_at_reply') is expected_start
             and result.get('paused') is True and result.get('journal_writes') == (2 if expected_start else 1)
             and (expected_start or result.get('error') == '保护服务尚未准备好，请稍后重试。'))
@@ -208,12 +213,17 @@ def complete_case(name, case):
                         for item, (label, expected) in zip(attempts, READINESS_STEPS)))
     elapsed = case.get('seconds_from_request')
     observed = case.get('observed', {})
-    if name == 'observation-stall':
+    if name in {'observation-stall', 'renewal-latency'}:
         renewals, headroom = case.get('renewals'), case.get('headroom')
-        if not (type(elapsed) in (int, float) and 6.8 <= elapsed < 8
+        lower, upper = (6.8, 8) if name == 'observation-stall' else (6, 12)
+        if not (type(elapsed) in (int, float) and lower <= elapsed < upper
                 and type(renewals) is int and renewals >= 2
                 and type(headroom) in (int, float) and 0 < headroom < 5):
             return False
+        if name == 'renewal-latency':
+            late, count = case.get('lateness'), case.get('expedited')
+            if not (type(late) in (int, float) and 1.1 <= late < 4 and type(count) is int and count >= 1):
+                return False
     return (name in PROCESS_OBSERVATIONS and saw_fault(name, observed)
             and case.get('start_acknowledged') is (name not in PRE_ENABLE_EXITS)
             and case.get('sleep_restored') is True

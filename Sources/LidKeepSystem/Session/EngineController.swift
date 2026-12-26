@@ -830,10 +830,18 @@ public final class EngineController {
             try endSessionLocked(reason: sample.sleepDisabled == nil ? .systemStateUnknown : .externalSetting)
             return
         }
+        guard let proof = recoveryPulse() else {
+            try endSessionLocked(reason: .recoveryLost)
+            return
+        }
         let activationID = try store.claim(active, deadline: context.deadline)
+        // The reservation may have blocked. Translate the existing proof from
+        // fresh, conservatively ordered clocks. Never mint time at launch.
+        let elapsed = controlTime(fallback: now)
+        let awake = clock?() ?? now
         let protection = SessionProtection(
-            lease: active, activationID: activationID, awakeNow: now, continuousNow: continuousNow,
-            activationDeadline: context.deadline)
+            lease: active, activationID: activationID, awakeNow: awake, continuousNow: elapsed,
+            activationDeadline: context.deadline, recoveryDeadline: proof.uptime + Configuration.recoveryTimeout)
         try prepareLocked(context, actuation: .acquiring(protection), now: now, continuousNow: continuousNow)
     }
 

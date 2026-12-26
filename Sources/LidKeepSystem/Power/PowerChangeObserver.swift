@@ -59,15 +59,18 @@ public final class PowerChangeObserver: Sendable {
     private let sleepGate: SleepGate
     private let action: @Sendable () -> Void
     private let reset: @Sendable () -> Void
+    private let lidChanged: (@MainActor @Sendable (Bool) -> Void)?
 
     public init(
         queue: DispatchQueue, sleepGate: SleepGate = SleepGate(), action: @escaping @Sendable () -> Void,
-        reset: @escaping @Sendable () -> Void = {}
+        reset: @escaping @Sendable () -> Void = {},
+        lidChanged: (@MainActor @Sendable (Bool) -> Void)? = nil
     ) throws {
         self.queue = queue
         self.sleepGate = sleepGate
         self.action = action
         self.reset = reset
+        self.lidChanged = lidChanged
         try registrations.withLock { state in
             // Foundation requires accessing this property before registering.
             _ = ProcessInfo.processInfo.thermalState
@@ -131,9 +134,16 @@ public final class PowerChangeObserver: Sendable {
             var clamshellNotifier: io_object_t = 0
             let interestResult = IOServiceAddInterestNotification(
                 powerPort, root, kIOGeneralInterest,
-                { context, _, message, _ in
+                { context, _, message, argument in
                     guard message == 0xe003_4100, let context else { return }
-                    Unmanaged<PowerChangeObserver>.fromOpaque(context).takeUnretainedValue().changed()
+                    let observer = Unmanaged<PowerChangeObserver>.fromOpaque(context).takeUnretainedValue()
+                    // This port is serviced on the main run loop. Preserve each physical edge before
+                    // coalescing general refreshes. Bit 1 can change without the lid moving.
+                    if let deliver = observer.lidChanged {
+                        let closed = PowerChangeObserver.clamshellClosed(bits: UInt(bitPattern: argument))
+                        MainActor.assumeIsolated { deliver(closed) }
+                    }
+                    observer.changed()
                 }, Unmanaged.passUnretained(self).toOpaque(), &clamshellNotifier)
             state.clamshellNotifier = clamshellNotifier
             guard interestResult == kIOReturnSuccess else {
@@ -141,6 +151,8 @@ public final class PowerChangeObserver: Sendable {
             }
         }
     }
+
+    static func clamshellClosed(bits: UInt) -> Bool { bits & 1 != 0 }
 
     private func changed() {
         let shouldQueue = registrations.withLock { state in

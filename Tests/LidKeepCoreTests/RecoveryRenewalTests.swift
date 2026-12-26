@@ -186,6 +186,51 @@ final class RecoveryRenewalTests: XCTestCase {
         }
     }
 
+    func testSlowCycleAdvancesOnlySchedulingUntilAFullyHealthyWindow() {
+        let pulse = RecoveryPulse(bootID: "boot-A", uptime: 100, desktopAllowsControl: true, instanceID: "A")
+        for (late, cost) in [(0.25, 0.01), (0.01, 0.25), (0.96, 0.28)] {
+            var cadence = RenewalCadence()
+            cadence.observe(at: 99, lateness: 0.249, roundTrip: 0.249)
+            XCTAssertFalse(cadence.expedited(at: 100))
+            cadence.observe(at: 100, lateness: late, roundTrip: cost)
+            cadence.memoryConstrained = true
+            cadence.memoryConstrained = false
+            XCTAssertTrue(cadence.expedited(at: 104.999))
+            XCTAssertFalse(cadence.expedited(at: 105))
+            let early = cadence.expedited(at: pulse.uptime)
+            XCTAssertEqual(
+                LeaseRules.nextRecoveryProbeDelay(pulse: pulse, lastAttempt: 100, now: 100, expedited: early), 1)
+            XCTAssertEqual(
+                LeaseRules.nextRecoveryProbeDelay(pulse: pulse, lastAttempt: 101, now: 101, expedited: early), 1)
+            XCTAssertFalse(LeaseRules.recoveryAlive(pulse, bootID: "boot-A", now: 105))
+        }
+    }
+
+    func testSlowPeerChangesNextScheduleBeforeTheCallbackWithoutPressureSignals() throws {
+        let peer = HealthPeer(delay: 0.35)
+        try withClient(peer) { client in
+            let replied = expectation(description: "Slow reply, then accelerated renewal")
+            replied.expectedFulfillmentCount = 2
+            try ServiceActor.sync {
+                let first = try XCTUnwrap(client.pulse)
+                XCTAssertEqual(client.nextPollDelay(now: first.uptime), 2)
+                client.didUpdate = { _ in
+                    guard let current = client.pulse else { return XCTFail("Lost proof") }
+                    XCTAssertEqual(client.nextPollDelay(now: current.uptime), 1)
+                    XCTAssertEqual(client.diagnostics.pressure, 0)
+                    if client.requestCount == 2 { client.renew(testLease(at: ProcessInfo.processInfo.systemUptime)) }
+                    replied.fulfill()
+                }
+                client.renew(testLease(at: ProcessInfo.processInfo.systemUptime))
+            }
+            wait(for: [replied], timeout: 3)
+            ServiceActor.sync {
+                XCTAssertEqual(client.diagnostics.count, 2)
+                XCTAssertEqual(client.diagnostics.expeditedCount, 1)
+            }
+        }
+    }
+
     func testReplacedXPCPeerCannotRenew() {
         let peer = HealthPeer(delay: 0, instance: "replacement")
         withClient(peer) { client in
@@ -387,6 +432,44 @@ final class RecoveryRenewalTests: XCTestCase {
             let window = SessionProtection.Deadlines(renewBefore: 1_001, restoreBy: invalid)
             XCTAssertNil(window.validated(at: 1_000))
         }
+    }
+
+    func testColdLaunchCannotSpendBindingTimeOrGrantMoreProofTime() {
+        var lease = testLease(at: 100)
+        func permit(request: Double = 8, proof: Double = 105) -> SessionProtection {
+            SessionProtection(
+                lease: lease, activationID: UUID(), awakeNow: 100, continuousNow: 1_000,
+                activationDeadline: .init(startingAt: 1_000, within: request), recoveryDeadline: proof)
+        }
+        let start = permit()
+        XCTAssertEqual(start.bindingDeadline(at: 1_002.5), 1_004.5)
+        XCTAssertEqual(start.bindingDeadline(at: 1_004), 1_005)
+        XCTAssertNil(start.bindingDeadline(at: 1_005))
+        XCTAssertNil(start.bindingDeadline(at: .nan))
+        XCTAssertEqual(permit(proof: 120).deadlines.renewBefore, 1_005)
+        XCTAssertEqual(permit(proof: 102).bindingDeadline(at: 1_001), 1_002)
+        XCTAssertNil(permit(proof: 102).bindingDeadline(at: 1_002))
+        XCTAssertEqual(permit(request: 1.5).bindingDeadline(at: 1_001), 1_001.5)
+        XCTAssertNil(permit(request: 1.5).bindingDeadline(at: 1_001.5))
+        lease.clientPulse = 81
+        XCTAssertEqual(permit().bindingDeadline(at: 1_000), 1_001)
+        XCTAssertNil(permit().bindingDeadline(at: 1_001))
+    }
+
+    func testGuardianBindingFrameRejectsTruncationCorruptionAndLateDelivery() throws {
+        let now = ContinuousTime.now()
+        func read(_ deadline: Double, bytes: Int = 8, limit: Double = 4) throws -> Double {
+            let pipe = Pipe()
+            let data = withUnsafeBytes(of: deadline.bitPattern.littleEndian) { Data($0.prefix(bytes)) }
+            try pipe.fileHandleForWriting.write(contentsOf: data)
+            try pipe.fileHandleForWriting.close()
+            return try SessionGuardian.readBindingDeadline(
+                from: pipe.fileHandleForReading.fileDescriptor, before: now + limit)
+        }
+        XCTAssertEqual(try read(now + 1), now + 1)
+        for length in 0..<8 { XCTAssertThrowsError(try read(now + 1, bytes: length)) }
+        for invalid in [now, now - 1, now + 3.9, .infinity, .nan] { XCTAssertThrowsError(try read(invalid)) }
+        XCTAssertThrowsError(try read(now + 1, limit: 0.5))
     }
 
     func testGuardianPipeCarriesTwoDeadlinesAndRejectsTruncation() throws {

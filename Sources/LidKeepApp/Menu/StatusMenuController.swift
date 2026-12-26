@@ -46,6 +46,9 @@ final class StatusMenuController: NSObject {
     func start() {
         guard observation == nil else { return }
         state.onConflict = { [weak self] conflict in self?.presentStartConflict(conflict) }
+        state.onLidLockWarning = { warning in
+            Task { await ConflictNotifications.shared?.presentLidLockWarning(warning) }
+        }
         state.onSessionStarted = { [weak self] in
             self?.startConflictPresentation?.cancel()
             self?.controls.setStartConflictAction(nil)

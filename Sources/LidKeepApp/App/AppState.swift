@@ -19,11 +19,19 @@ final class AppState: ObservableObject {
         case exiting
     }
 
-    @Published private var observations = EngineObservations()
+    @Published private var observations = EngineObservations() {
+        didSet { synchronizeLidLock() }
+    }
     @Published private var localPower: PowerSample
     @Published private var admission: Admission = .available
     @Published private(set) var message: String?
     @Published private(set) var loginEnabled = false
+    @Published private(set) var lockOnClose: Bool
+    @Published private(set) var lidLockResult: LidLockResult?
+    @Published private(set) var lidLockUnavailable: String?
+    private var lidLock: LidLockController?
+    private var safetyStop: Task<Void, Never>?
+    private static let lockPreference = "lockOnClose"
     @Published private(set) var options: RunOptions
     @Published private(set) var interruptions: InterruptionHistory
     private let registration: any ServiceRegistering
@@ -42,6 +50,7 @@ final class AppState: ObservableObject {
     var phase: EngineObservations.Phase { observations.phase }
     var snapshot: EngineSnapshot? { observations.snapshot }
     var actionTask: Task<Void, Never>? {
+        if let safetyStop { return safetyStop }
         if case .working(_, let task) = admission { return task }
         return nil
     }
@@ -65,6 +74,7 @@ final class AppState: ObservableObject {
         self.wait = wait
         // Login starts the menu-bar app, never a previous power-control session.
         localPower = powerSource.sample()
+        lockOnClose = defaults.object(forKey: Self.lockPreference) as? Bool ?? true
         options = RunOptions(defaults: defaults)
         interruptions =
             defaults.data(forKey: InterruptionHistory.preferenceKey)
@@ -96,6 +106,99 @@ final class AppState: ObservableObject {
     var lidIsOpen: Bool { powerSource.sample().lidClosed == false }
     var onConflict: ((SleepConflict) -> Void)?
     var onSessionStarted: (() -> Void)?
+    var onLidLockWarning: ((String) -> Void)?
+
+    var lidLockWarning: String? {
+        guard lockOnClose else { return nil }
+        return lidLockUnavailable ?? lidLockResult?.warning
+    }
+
+    func attachLidLock(_ controller: LidLockController?) {
+        lidLock?.onResult = nil
+        lidLock?.synchronize(session: nil, reportedClosed: nil)
+        lidLock = controller
+        if controller == nil {
+            lidLockUnavailable = "无法监听合盖，请重新打开 LidKeep"
+        } else if controller?.available == false {
+            lidLockUnavailable = "系统不支持自动锁屏，可在「通用」中关闭此功能"
+        } else {
+            lidLockUnavailable = nil
+        }
+        controller?.onResult = { [weak self] generation, result in
+            guard let self, lockOnClose, !stopping,
+                snapshot?.sessionGeneration == generation || phase == .connecting
+            else { return }
+            lidLockResult = result
+            if result.requiresPause { stopUnprotectedSession(generation) }
+            if let warning = result.warning { onLidLockWarning?(warning) }
+        }
+        synchronizeLidLock()
+    }
+
+    func setLockOnClose(_ enabled: Bool) {
+        guard enabled != lockOnClose else { return }
+        lockOnClose = enabled
+        defaults.set(enabled, forKey: Self.lockPreference)
+        lidLockResult = nil
+        synchronizeLidLock()
+    }
+
+    private func synchronizeLidLock() {
+        let enabled = lockOnClose && !stopping && safetyStop == nil
+        if enabled && phase == .connecting {
+            lidLock?.disconnect()
+            return
+        }
+        let active = enabled && keepingAwake
+        lidLock?.synchronize(
+            session: active ? snapshot?.sessionGeneration : nil, reportedClosed: snapshot?.power.lidClosed)
+        if active, lidLockUnavailable != nil, let generation = snapshot?.sessionGeneration {
+            stopUnprotectedSession(generation)
+        }
+    }
+
+    /// Security revocation must not queue behind a settings edit or depend on notification access.
+    /// A targeted pause cannot touch a replacement session. If the live owner cannot confirm
+    /// restoration, withdraw its GUI attachment so independent Recovery can revoke the lease.
+    private func stopUnprotectedSession(_ generation: String) {
+        guard safetyStop == nil else { return }
+        actionRevision &+= 1
+        let revision = actionRevision
+        let request = try? EngineRequest(
+            .pause, target: .session(generation), issuedAt: ContinuousTime.now(),
+            within: Configuration.recoveryRequestTimeout)
+        safetyStop = Task { [weak self] in
+            guard let self else { return }
+            defer {
+                safetyStop = nil
+                synchronizeLidLock()
+                scheduleHeartbeat()
+                resumeReconnect()
+            }
+            @MainActor func stillResponsible() -> Bool {
+                guard !stopping else { return false }
+                if let current = snapshot?.sessionGeneration { return current == generation }
+                return phase == .connecting || snapshot?.ownsSleepSetting == true
+            }
+            guard stillResponsible() else { return }
+            if let request, phase == .ready {
+                do {
+                    let restored = try await client.send(request)
+                    guard stillResponsible() else { return }
+                    if revision == actionRevision, accept(restored), snapshot?.isIdle == true {
+                        return
+                    }
+                } catch {
+                    diagnosticError = error.localizedDescription
+                }
+            }
+            guard stillResponsible() else { return }
+            diagnosticError = "锁屏未确认，暂停未获确认，已撤销后台许可并请求独立恢复。"
+            client.invalidate()
+            registration.detachApplication()
+            connectionLost()
+        }
+    }
 
     private func conflictBeforeStart() -> SleepConflict? {
         SleepConflict.assess(desktop: desktopConflict(), sleepDisabled: powerSource.readSleepDisabled())
@@ -144,7 +247,7 @@ final class AppState: ObservableObject {
     }
 
     private var available: Bool {
-        guard case .available = admission else { return false }
+        guard case .available = admission, safetyStop == nil else { return false }
         return phase != .reopen
     }
 
@@ -210,6 +313,7 @@ final class AppState: ObservableObject {
     @discardableResult
     private func accept(_ incoming: EngineSnapshot, via source: EngineObservations.Source = .reply) -> Bool {
         let wasPaused = snapshot?.mode == .paused
+        let previousGeneration = snapshot?.sessionGeneration
         let value: EngineSnapshot
         let (outcome, preference) = observations.receive(incoming, via: source, keeping: options)
         if let preference { save(preference) }
@@ -225,6 +329,11 @@ final class AppState: ObservableObject {
         let startsSession = wasPaused && value.mode != .paused
         updateInterruptions { $0.observe(value) }
         if localPower != value.power { localPower = value.power }
+        if let generation = value.sessionGeneration,
+            wasPaused || (previousGeneration != nil && previousGeneration != generation)
+        {
+            lidLockResult = nil
+        }
         if startsSession { onSessionStarted?() }
         return true
     }
@@ -314,6 +423,10 @@ final class AppState: ObservableObject {
     func setEnabled(_ enabled: Bool) -> Bool {
         guard canAcceptCommands else { return false }
         guard enabled != self.enabled else { return true }
+        if enabled, lockOnClose, let warning = lidLockUnavailable {
+            onLidLockWarning?(warning)
+            return false
+        }
         return apply(enabled ? .start : .pause)
     }
 
@@ -507,6 +620,7 @@ final class AppState: ObservableObject {
         default: break
         }
         admission = .exiting
+        synchronizeLidLock()
         maintenance.retire()
         actionRevision &+= 1
         scheduleHeartbeat()
@@ -642,6 +756,9 @@ final class AppState: ObservableObject {
             lines.append("合盖控制：\(conflict.names.isEmpty ? conflict.action : conflict.names.joined(separator: "、"))")
         }
         lines.append(GlobalShortcutController.shared.diagnosticText)
+        lines.append("合盖时锁屏：\(lockOnClose ? "开" : "关")")
+        if let lidLockUnavailable { lines.append(lidLockUnavailable) }
+        if let lidLockResult { lines.append("最近合盖锁屏与熄屏：\(lidLockResult.rawValue)") }
         if let diagnosticError { lines.append("本次运行最近错误：\(diagnosticError)") }
         if let message { lines.append("说明：\(message)") }
         NSPasteboard.general.clearContents()

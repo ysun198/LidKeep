@@ -18,7 +18,7 @@ sys.dont_write_bytecode = True
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'packaging'))
 import publish_github_updates as updates
 import release_installer as installer
-from bundle_layout import APP_ID, APP, INSTALLED_APP, PROJECT, daemon_files, release_stem
+from bundle_layout import PROJECT, release_stem
 from export_source import source_commit, source_files
 from source_notice import SOURCE_REPOSITORY, release_asset_base, release_tag, source_url
 from sync_release_links import updated_documents
@@ -96,41 +96,10 @@ def commit_version(info, changes):
     return source_commit(PROJECT, source_files(PROJECT))
 
 
-def preserve_installation(tag):
-    from validate_runtime import check_desktop
-    check_desktop()
-    folder = PROJECT / '.local/rollback'
-    folder.mkdir(mode=0o700, parents=True, exist_ok=True)
-    backup = folder / ('before-' + tag + '.zip')
-    if not backup.exists():
-        with tempfile.TemporaryDirectory(dir=folder) as temp:
-            root = Path(temp) / 'previous'
-            root.mkdir()
-            for path, name in ((APP, 'development'), (INSTALLED_APP, 'installed')):
-                if path.exists():
-                    subprocess.run(['ditto', path, root / name / path.name], check=True)
-            for name in ('current-build.json', 'runtime-check.json'):
-                receipt = PROJECT / 'dist' / name
-                if receipt.is_file():
-                    (root / name).write_bytes(receipt.read_bytes())
-            for role in daemon_files():
-                job = Path('/Library/LaunchDaemons') / f'{APP_ID}.{role}.plist'
-                if job.exists():
-                    (root / job.name).write_bytes(job.read_bytes())
-            (root / 'preferences.plist').write_bytes(subprocess.check_output(['defaults', 'export', APP_ID, '-']))
-            archive = Path(temp) / 'backup.zip'
-            subprocess.run(['ditto', '-c', '-k', '--sequesterRsrc', root, archive], check=True)
-            os.link(archive, backup)
-    with zipfile.ZipFile(backup) as archive:
-        if archive.testzip() or 'preferences.plist' not in archive.namelist():
-            raise ValueError('请检查回退副本 ' + str(backup))
-
-
 def build(package):
     # Reuse the normal packaging transaction and notary receipts on retries.
     if not package.with_suffix('.build.json').exists() and not installer.release_files.pending(package).exists():
         installer.run(PROJECT / 'script/check.sh')
-        preserve_installation(release_tag(package.stem))
         installer.run(sys.executable, '-B', PROJECT / 'script/validate_runtime.py', '--faults')
         installer.package()
     installer.notarize(package)

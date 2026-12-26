@@ -214,12 +214,13 @@ final class RecoveryRuntime {
     }
 
     func changed() {
+        let anchor = DispatchTime.now()
         let now = ProcessInfo.processInfo.systemUptime
         let safetyDelay = controller.nextCheckDelay(now: now, continuousNow: ContinuousTime.now())
         // Lock contention may request a later retry, but cannot postpone the
         // independent safety deadline that must first stop a stalled writer.
         let delay = [safetyDelay, reconcileAt.map { $0 - now }].compactMap { $0 }.min()
-        scheduler.update(active: controller.activeLease != nil, checkAfter: delay)
+        scheduler.update(active: controller.activeLease != nil, checkAfter: delay, measuredFrom: anchor)
     }
 
     private func handle(_ error: Error) {

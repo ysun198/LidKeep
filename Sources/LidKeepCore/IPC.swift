@@ -171,6 +171,8 @@ public struct MonitoringDiagnostics: Codable, Equatable, Sendable {
 /// renewals contribute to these counters. Rejections go to the unified log.
 public struct RenewalDiagnostics: Codable, Equatable, Sendable {
     public var count: UInt64 = 0
+    public var expeditedCount: UInt64?
+    public var maxSendLateness: TimeInterval?
     public var pressure: UInt = 0
     public var maxSendGap: TimeInterval = 0
     public var maxRoundTrip: TimeInterval = 0

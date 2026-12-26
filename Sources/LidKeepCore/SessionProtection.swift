@@ -6,25 +6,31 @@ public struct SessionProtection: Codable, Sendable {
     public let activationID: UUID
     public let bootID: String
     public let engine: ProcessIdentity
-    public let readyBy: TimeInterval
+    package let startupDeadline: TimeInterval
     package let deadlines: Deadlines
 
-    public init(
+    package init(
         lease: EngineLease, activationID: UUID, awakeNow: TimeInterval, continuousNow: TimeInterval,
-        activationDeadline: ControlDeadline? = nil
+        activationDeadline: ControlDeadline, recoveryDeadline: TimeInterval
     ) {
         generation = lease.generation
         self.activationID = activationID
         bootID = lease.bootID
         engine = lease.engine
-        // The bootstrap span only covers arming. Engine renews with a signed
-        // Recovery deadline before the switch can be enabled.
+        // Even before arming, the child cannot outlive the existing proof.
         deadlines = Deadlines(
             lease: lease, awakeNow: awakeNow, continuousNow: continuousNow,
-            recoveryDeadline: awakeNow + Configuration.engineTimeout)
-        readyBy = min(
-            continuousNow + Configuration.recoveryRequestTimeout, deadlines.renewBefore,
-            activationDeadline?.expiresAt ?? .infinity)
+            recoveryDeadline: min(recoveryDeadline, awakeNow + Configuration.recoveryTimeout))
+        startupDeadline = min(deadlines.renewBefore, activationDeadline.expiresAt)
+    }
+
+    /// No activation lock or authority during cold launch and code validation.
+    /// Both endpoints cap the subsequent reservation check at this absolute time.
+    package func bindingDeadline(at now: TimeInterval) -> TimeInterval? {
+        guard now.isFinite, now >= 0, startupDeadline > now,
+            startupDeadline <= deadlines.renewBefore, deadlines.renewBefore <= now + Configuration.recoveryTimeout
+        else { return nil }
+        return min(startupDeadline, now + Configuration.watchdogBindingTimeout)
     }
 
     /// The watchdog can wait for an orderly handoff after expiry, but may
@@ -63,7 +69,7 @@ public struct SessionProtection: Codable, Sendable {
         }
 
         package func accepting(_ next: Self, at now: TimeInterval) -> Self? {
-            // An active renewal cannot borrow the longer bootstrap budget.
+            // Neither the binding handshake nor the restoration margin extends a proof.
             guard renewBefore.isFinite, now < renewBefore,
                 next.renewBefore <= now + Configuration.recoveryTimeout
             else { return nil }

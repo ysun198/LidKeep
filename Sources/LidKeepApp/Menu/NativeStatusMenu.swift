@@ -145,7 +145,7 @@ final class NativeStatusMenu: NSObject, NSMenuDelegate {
         let actionTitle = state.menuActionTitle
         if main.title != actionTitle { main.title = actionTitle }
         main.isEnabled = canEdit
-        let detail = state.phase == .ready ? state.message : nil
+        let detail = state.phase == .ready ? (state.lidLockWarning ?? state.message) : nil
         if startConflictAction == nil, notice.view != nil { notice.view = nil }
         let menuDetail = startConflictAction ?? detail ?? state.menuStatusDetail
         notice.title = startConflictAction == nil ? (menuDetail ?? "") : ""

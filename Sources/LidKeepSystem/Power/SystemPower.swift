@@ -186,11 +186,14 @@ public final class SystemPower: ApplicationPowerSource {
         let pressure = ThermalPressure(rawValue: ProcessInfo.processInfo.thermalState.rawValue) ?? .critical
         return PowerSample(
             onAC: battery?.onAC ?? false, batteryPercent: battery?.percent,
-            lidClosed: Self.flag("AppleClamshellState"),
+            lidClosed: Self.lidClosed(),
             sleepDisabled: Self.flag("SleepDisabled"), thermal: pressure)
     }
 
     public func readSleepDisabled() -> Bool? { Self.flag("SleepDisabled") }
+
+    /// A display-only action must check the lid again without sampling the battery or thermal system.
+    package static func lidClosed() -> Bool? { flag("AppleClamshellState") }
 
     private static func withRoot<T>(_ read: (io_service_t) -> T?) -> T? {
         let root = IOServiceGetMatchingService(kIOMainPortDefault, IOServiceMatching("IOPMrootDomain"))

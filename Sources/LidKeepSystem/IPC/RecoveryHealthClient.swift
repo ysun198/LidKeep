@@ -23,6 +23,13 @@ public final class RecoveryHealthClient {
         let issuedAt = ContinuousTime.now()
         let sentAt = ProcessInfo.processInfo.systemUptime
         let renewal: RecoveryRenewal?
+        let expedited: Bool
+
+        var gap: TimeInterval {
+            renewal.map { sentAt - $0.previousUptime } ?? 0
+        }
+
+        var lateness: TimeInterval { max(0, gap - LeaseRules.probeInterval(expedited: expedited)) }
 
         var remaining: TimeInterval {
             if let renewal { return renewal.expiresAt - ProcessInfo.processInfo.systemUptime }
@@ -46,12 +53,13 @@ public final class RecoveryHealthClient {
     public private(set) var pulse: RecoveryPulse?
     public private(set) var requestCount: UInt64 = 0
     package private(set) var diagnostics = RenewalDiagnostics()
-    private var memoryConstrained = false
+    private var cadence = RenewalCadence()
+    private var expedited: Bool { pulse.map { cadence.expedited(at: $0.uptime) } ?? false }
 
     package func memoryPressureChanged(_ event: DispatchSource.MemoryPressureEvent) {
         guard diagnostics.pressure != event.rawValue else { return }
         diagnostics.pressure = event.rawValue
-        memoryConstrained = !event.intersection([.warning, .critical]).isEmpty
+        cadence.memoryConstrained = !event.intersection([.warning, .critical]).isEmpty
         logger.notice(
             "Memory pressure mask=\(event.rawValue, privacy: .public) pending=\(self.pending != nil) renewals=\(self.diagnostics.count, privacy: .public)"
         )
@@ -108,7 +116,7 @@ public final class RecoveryHealthClient {
     public func nextPollDelay(now: TimeInterval) -> TimeInterval? {
         guard pending == nil else { return nil }
         return LeaseRules.nextRecoveryProbeDelay(
-            pulse: pulse, lastAttempt: lastAttempt, now: now, memoryConstrained: memoryConstrained)
+            pulse: pulse, lastAttempt: lastAttempt, now: now, expedited: expedited)
     }
 
     private func poll(_ renewal: RecoveryRenewal?) {
@@ -118,7 +126,7 @@ public final class RecoveryHealthClient {
             invalidate("encoding")
             return
         }
-        let probe = Probe(renewal: renewal)
+        let probe = Probe(renewal: renewal, expedited: renewal != nil && expedited)
         if let renewal, !renewal.isOpen(at: probe.sentAt, instanceID: renewal.instanceID) {
             invalidate("expired-before-send")
             return
@@ -218,24 +226,32 @@ public final class RecoveryHealthClient {
             pulse = previous
         }
         clearProbe()
-        finish(!bootID.isEmpty)
-        didUpdate?(probe.renewal?.lease)
+        // Feed latency back before either callback can schedule the next check.
+        // Include the Engine identity lane and the wait on the control queue.
         let elapsed = received - probe.issuedAt
         let queued = dequeued - received
+        let valid = !bootID.isEmpty && allowed && (generation == nil || generation != probe.renewal?.lease.generation)
+        if valid {
+            cadence.observe(
+                at: ProcessInfo.processInfo.systemUptime, lateness: probe.lateness, roundTrip: elapsed + queued)
+        }
+        finish(!bootID.isEmpty)
+        didUpdate?(probe.renewal?.lease)
         let processing = ContinuousTime.now() - dequeued
         let remaining = probe.remaining
-        let gap = probe.renewal.map { probe.sentAt - ($0.expiresAt - Configuration.recoveryTimeout) } ?? 0
-        if let renewal = probe.renewal, !bootID.isEmpty, allowed, generation != renewal.lease.generation {
+        if probe.renewal != nil, valid {
             diagnostics.count &+= 1
-            diagnostics.maxSendGap = max(diagnostics.maxSendGap, gap)
+            diagnostics.expeditedCount = (diagnostics.expeditedCount ?? 0) &+ (probe.expedited ? 1 : 0)
+            diagnostics.maxSendLateness = max(diagnostics.maxSendLateness ?? 0, probe.lateness)
+            diagnostics.maxSendGap = max(diagnostics.maxSendGap, probe.gap)
             diagnostics.maxRoundTrip = max(diagnostics.maxRoundTrip, elapsed)
             diagnostics.maxQueueDelay = max(diagnostics.maxQueueDelay, queued)
             diagnostics.maxProcessing = max(diagnostics.maxProcessing, processing)
             diagnostics.minHeadroom = min(diagnostics.minHeadroom, remaining)
         }
-        if elapsed + queued + processing >= 0.25 || gap >= 2.25 || !allowed || bootID.isEmpty {
+        if max(elapsed + queued + processing, probe.lateness) >= RenewalCadence.slow || !valid {
             logger.notice(
-                "Health result sent=\(probe.issuedAt, privacy: .public) gap=\(gap, privacy: .public) roundTrip=\(elapsed, privacy: .public) queue=\(queued, privacy: .public) apply=\(processing, privacy: .public) headroom=\(remaining, privacy: .public) allowed=\(allowed) pressure=\(self.diagnostics.pressure, privacy: .public)"
+                "Health result sent=\(probe.issuedAt, privacy: .public) gap=\(probe.gap, privacy: .public) late=\(probe.lateness, privacy: .public) expedited=\(probe.expedited) roundTrip=\(elapsed, privacy: .public) queue=\(queued, privacy: .public) apply=\(processing, privacy: .public) headroom=\(remaining, privacy: .public) allowed=\(allowed) pressure=\(self.diagnostics.pressure, privacy: .public)"
             )
         }
     }
@@ -286,6 +302,12 @@ public final class RecoveryHealthClient {
                         self.finishArm(id, with: .failure(failure))
                         return
                     }
+                    // A slow cold start or admission is already a latency
+                    // sample for the first active cycle.
+                    self.cadence.observe(
+                        at: ProcessInfo.processInfo.systemUptime,
+                        lateness: sentAt - previous.uptime - LeaseRules.probeInterval(expedited: false),
+                        roundTrip: ContinuousTime.now() - now)
                     self.pulse = RecoveryPulse(
                         bootID: admission.lease.bootID, uptime: max(sentAt, previous.uptime),
                         desktopAllowsControl: previous.desktopAllowsControl,
@@ -376,8 +398,9 @@ public final class RecoveryHealthClient {
         let age = pulse.map { now - $0.uptime } ?? -1
         let issued = pending?.issuedAt ?? -1
         let remaining = pending?.remaining ?? -1
+        let late = pending?.lateness ?? -1
         logger.error(
-            "Health invalidated cause=\(cause, privacy: .public) sent=\(issued, privacy: .public) proofAge=\(age, privacy: .public) headroom=\(remaining, privacy: .public) pressure=\(self.diagnostics.pressure, privacy: .public)"
+            "Health invalidated cause=\(cause, privacy: .public) sent=\(issued, privacy: .public) late=\(late, privacy: .public) proofAge=\(age, privacy: .public) headroom=\(remaining, privacy: .public) pressure=\(self.diagnostics.pressure, privacy: .public)"
         )
         // A proof belongs to exactly one authenticated transport.
         pulse = nil

@@ -80,10 +80,11 @@ class ValidationTests(unittest.TestCase):
             cases[name].update(start_acknowledged=name not in gate.PRE_ENABLE_EXITS, sleep_restored=True,
                                seconds_from_request=1, observed={event: True for event in events})
         cases['observation-stall'].update(seconds_from_request=6.9, renewals=2, headroom=0.75)
+        cases['renewal-latency'].update(seconds_from_request=7.6, renewals=2, headroom=0.7, expedited=1, lateness=1.2)
         cases['watchdog-pipe-close']['observed']['engineExited'] = False
         cases['watchdog-pipe-close']['engine_survived'] = True
         cases['watchdog-readiness'].update(engine_survived=True, attempts=[
-            {'name': name, 'paused': True, 'journal_writes': 2 if opens else 1,
+            {'name': name, 'paused': True, 'journal_writes': 2 if opens else 1, 'reply_seconds': 2.4,
              'flag_at_reply': opens, 'start_acknowledged': opens, 'error': None if opens else '保护服务尚未准备好，请稍后重试。'}
             for name, opens in gate.READINESS_STEPS])
         for case, modes in gate.ACTIVATION_CASES.items():
@@ -192,11 +193,19 @@ class ValidationTests(unittest.TestCase):
         name = 'watchdog-readiness'
         case = self.runtime['faults']['cases'][name]
         attempts = case['attempts']
+        with patch.dict(attempts[-1], reply_seconds=1.9):
+            self.assertFalse(gate.complete_case(name, case))
         for missing in ([], attempts[:-1], attempts[::-1]):
             self.assertFalse(gate.complete_case(name, {**case, 'attempts': missing}))
         for item in attempts:
             with patch.dict(item, flag_at_reply=not item['flag_at_reply']):
                 self.assertFalse(gate.complete_case(name, case))
+
+    def testLateIdentityNeedsMeasuredEarlyRenewalAndPositiveHeadroom(self):
+        name = 'renewal-latency'
+        case = self.runtime['faults']['cases'][name]
+        for change in ({'lateness': 0.1}, {'expedited': 0}, {'renewals': 1}, {'headroom': 0}):
+            self.assertFalse(gate.complete_case(name, {**case, **change}))
 
     def testOneHundredRepeatedHeartbeatsCannotSubstituteForTheEditSequence(self):
         self.runtime['normal']['flow']['latency'] = {'heartbeat': {'samples': 100}}
