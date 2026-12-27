@@ -7,8 +7,9 @@
 You’ll need a MacBook with Apple silicon running macOS 15 or later. The app is in Simplified Chinese. The labels below match the menus on your Mac.
 
 1. [Download 0.34.2 (199)](https://github.com/ysun198/LidKeep/releases/download/installer-0.34.2-199/LidKeep-0.34.2-199-arm64.pkg), open the signed and notarized PKG and approve the installation. It installs LidKeep in Applications along with two background services.
-2. Click the laptop icon in the menu bar and select **开启合盖运行** (Keep awake).
-3. Select **关闭合盖运行** (Stop keeping awake) to let your Mac sleep normally again.
+2. Settings opens when installation finishes. Under **通用** (General), turn on **合盖运行** (Keep awake). Turn it off to let your Mac sleep normally again.
+
+You can also use the laptop icon in the menu bar. If you can’t see it, open LidKeep from Finder or Spotlight to go straight to Settings. Login and background updates keep Settings closed.
 
 No account is required. LidKeep starts with the feature turned off after installation and at login. The first time you turn it on, LidKeep asks for permission to notify you if a session ends unexpectedly.
 
@@ -44,9 +45,9 @@ A session ends when your Mac sleeps, the timer expires, thermal pressure gets to
 
 ## Shortcuts and updates
 
-Choose **设置…** (Settings) or open LidKeep again in Finder. Record a global shortcut under **开启／关闭快捷键** (Toggle shortcut). Under **关于** (About), you can see the version, check for updates and copy diagnostics.
+Choose **设置…** (Settings) or open LidKeep again in Finder. Record a global shortcut under **通用 → 合盖运行快捷键** (Toggle shortcut). Under **关于** (About), you can see the version, check for updates and copy diagnostics.
 
-Official builds download and verify updates in the background. Once your session has ended and your Mac is idle, click **重启** (Restart) in the **更新已就绪** (Update ready) prompt to restart LidKeep.
+Official builds download and verify updates in the background. Once your session has ended and your Mac is idle, click **重启** (Restart) in the **更新已就绪** (Update ready) prompt to restart LidKeep. If an update fails, **关于** (About) shows the failed step and offers **重试** (Retry).
 
 ## If a session won’t start or ends unexpectedly
 

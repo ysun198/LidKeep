@@ -4,7 +4,7 @@
 
 首次安装直接交付已签名、公证的 PKG。安装器首页展示 [LidKeep 使用与安全须知](../packaging/resources/Welcome.html)，图标取自包内 App。点击「继续」进入启动盘的标准安装确认，再由系统请求管理员授权。日常更新由 LidKeep 自行下载和验签。后台服务定义有变更时，需要能识别旧定义的新版 PKG 和独立的迁移验证。
 
-安装器用 `domains` 限定本地系统安装，`volume-check` 校验启动盘与最低系统版本。两段安装脚本进入时也会核对目标宗卷，避免操作其他系统。摘要显示「LidKeep 已显示在你的菜单栏。」欢迎页与 Finder 中的 PKG 文件使用同一款叠光图标。发行流程在公证装订后写入 Finder 图标并核对 PKG 摘要。[Apple 安装目标定义](https://developer.apple.com/library/archive/documentation/DeveloperTools/Reference/DistributionDefinitionRef/Chapters/Distribution_XML_Ref.html)
+安装器用 `domains` 限定本地系统安装，`volume-check` 校验启动盘与最低系统版本。两段安装脚本进入时也会核对目标宗卷，避免操作其他系统。摘要显示「LidKeep 已安装。」欢迎页与 Finder 中的 PKG 文件使用同一款叠光图标。发行流程在公证装订后写入 Finder 图标并核对 PKG 摘要。[Apple 安装目标定义](https://developer.apple.com/library/archive/documentation/DeveloperTools/Reference/DistributionDefinitionRef/Chapters/Distribution_XML_Ref.html)
 
 安装器会以 root 身份写入文件，普通用户需要能打开 App。制作 PKG 和更新 ZIP 时，暂存目录和可执行文件使用 0755，普通文件使用 0644，保留符号链接。发布前解包检查权限，即使构建进程使用 `umask 077` 也适用。
 
@@ -19,12 +19,12 @@ python3 -B packaging/build_pkg.py
 
 每项 root 服务定义用固定签名团队、角色标识及绝对程序路径约束启动目标。脚本与构建工具共用签名规则。[构建器](../packaging/build_pkg.py)将同一对原件写入安装内容和 [pkgbuild 的脚本目录](https://keith.github.io/xcode-man-pages/pkgbuild.1.html)。展开成品时两处都要和源码一致。[共用检查](../packaging/scripts/verify-jobs)逐个核对普通文件、root 属主、组与其他用户均不可写、无符号链接以及全部字节。两份都检查完才操作任一服务。
 
-- `preinstall` 校验原有 App 的签名、产品标识和团队，并核对已有的服务文件。允许缺失，以便首次安装或补齐中断的安装。发现任何未识别的文件会在停止旧服务前退出。随后请旧版本确认休眠恢复。同团队的开发版也能参与收尾。Finder 移除 App 后，通过 root、父进程和完整启动路径判断有无工作进程。两项注册均能确认状态且没有恢复义务时，先移除 Engine，再移除 Recovery。每一项只提交一次 `bootout`，随后等待注册消失，最多间隔 0.2 秒重查 100 次。查询异常或等待用尽即停止。移除 Recovery 前重新核对文件、Engine 未重新注册且没有新的恢复义务，结束前再检查两项注册、文件和义务。命令返回值不能证明进程已完成收尾。[卸载时的确认责任](ARCHITECTURE.md#谁确认卸载完成)
+- `preinstall` 校验原有 App 的签名、产品标识和团队，并核对已有的服务文件。允许缺失，以便首次安装或补齐中断的安装。发现任何未识别的文件会在停止旧服务前退出。随后请旧版本确认休眠恢复。同团队的开发版也能参与收尾。Finder 移除 App 后，通过 root、父进程和完整启动路径判断有无工作进程。两项注册均能确认状态且没有恢复义务时，先移除 Engine，再移除 Recovery。每一项只提交一次 `bootout`，随后等待注册消失，以 0.2 秒为间隔重查。查询异常或等待用尽即停止。移除 Recovery 前重新核对文件、Engine 未重新注册且没有新的恢复义务，结束前再检查两项注册、文件和义务。命令返回值不能证明进程已完成收尾。[卸载时的确认责任](ARCHITECTURE.md#谁确认卸载完成)
 - 旧安装的恢复记录仍在、服务却没有运行时，先让原 Recovery 处理。要求旧 App 签名有效、安装器管理标志为真、Recovery 定义与原件相符、程序满足本团队 Recovery 的 Developer ID 要求。已登记的作业用 [launchctl kickstart](https://manp.gs/mac/1/launchctl) 启动，不传 `-k`。明确未登记时才加载已核验的原定义。安装器不为修复残缺安装重建 Engine，也不自行更改休眠开关或删除记录。两项都登记且有工作进程时，走正常的旧 App 停止流程。没有原安装或可信 Recovery 时，未结记录继续阻止替换。
-- 两段脚本都按 0.2 秒间隔最多等待 100 次。等待结束后复核文件、注册及记录。恢复超时、身份改变或无法查询时停止交接，已经加载的 Recovery 仍可继续恢复。实际总耗时包含命令执行和系统调度。重跑 PKG 从当前状态重新判断，不能跳过安装前步骤直接重放安装后脚本。
-- 中断重试时，[当前 App 的停止入口](ARCHITECTURE.md#中断后重试需要联系谁)不会要求已经注销的 Engine 回答。若磁盘上仍是旧版，第一次停止可能连接失败。仅在 Engine 已注销、Recovery 仍登记且没有未结记录时，才观察旧进程是否从运行变成全部退出。每隔 0.2 秒检查，最多 10 次。观察到退出后重新核对签名、定义、记录和 Engine 状态，最多再请求一次。旧 App 必须明确确认，失败时保留原安装。此分支只服务于可从旧停止入口直接升级的版本，停止支持这些来源后可移除。
+- 服务退出和恢复记录消失各有 20 秒等待时间。首次观察到仍在等待时才启动相对计时器。查询和调度延迟都消耗这段时间，已经发出的查询仍需返回。等待结束后复核文件、注册及记录。恢复超时、身份改变或无法查询时停止交接，已经加载的 Recovery 仍可继续恢复。实际总耗时包含命令执行和系统调度。重跑 PKG 从当前状态重新判断，不能跳过安装前步骤直接重放安装后脚本。
+- 中断重试时，[当前 App 的停止入口](ARCHITECTURE.md#中断后重试需要联系谁)不会要求已经注销的 Engine 回答。若磁盘上仍是旧版，第一次停止可能连接失败。仅在 Engine 已注销、Recovery 仍登记且没有未结记录时，才观察旧进程是否从运行变成全部退出。在 2 秒内每隔 0.2 秒检查一次。观察到退出后重新核对签名、定义、记录和 Engine 状态，最多再请求一次。旧 App 必须明确确认，失败时保留原安装。此分支只服务于可从旧停止入口直接升级的版本，停止支持这些来源后可移除。
 - `postinstall` 和 `preinstall` 回答不同的问题。旧 App 参与正常收尾时核对产品和团队。主动唤起旧保护服务还须满足上面的安装身份要求。新版本必须是这份 PKG 打包时的签名 App。[打包工具](../packaging/build_pkg.py)从最终签名的 arm64 App 提取唯一的 [CDHash](https://developer.apple.com/documentation/technotes/tn3126-inside-code-signing-hashes)，加到安装后的 [Developer ID 签名要求](https://developer.apple.com/documentation/technotes/tn3127-inside-code-signing-requirements)中。相同版本和构建号不足以通过。这个要求只在本次安装时使用，不影响之后由 Sparkle 安装下一版。
-- [安装后脚本](../packaging/scripts/postinstall)在交接 App 所有权之前核对 App、两份服务文件和旧注册是否已移除。加载 Recovery 后，等未结记录消失，再核对签名、文件、保护服务已登记、Engine 尚未登记和没有新义务，才能加载 Engine。随后核对整个安装内容、两项注册和恢复记录。命令行安装和无人登录时到此结束。交互安装还要以控制台用户身份打开 App，确认 GUI、后台版本、保护状态和休眠设置。任一步失败都不报告成功。脚本没有自动回滚文件，也不会为消除错误而直接删除 Recovery。重试从安装前检查开始，仍须原服务正常收尾。[中断与重试验收](ACCEPTANCE.md#安装完成的判断)
+- [安装后脚本](../packaging/scripts/postinstall)在交接 App 所有权之前核对 App、两份服务文件和旧注册是否已移除。加载 Recovery 后，等未结记录消失，再核对签名、文件、保护服务已登记、Engine 尚未登记和没有新义务，才能加载 Engine。随后核对整个安装内容、两项注册和恢复记录。命令行安装和无人登录时到此结束。交互安装先以控制台用户身份在后台启动 App。确认同路径的 GUI 已完成启动、后台版本匹配、保护服务健康、会话空闲且休眠已恢复后，再用普通打开请求让同一进程显示设置。这样用户操作开关不会抢在空闲检查前面。就绪检查共用 30 秒期限，单次状态请求最多 8 秒，不能越过总期限。任一步失败都不报告成功。脚本没有自动回滚文件，也不会为消除错误而直接删除 Recovery。重试从安装前检查开始，仍须原服务正常收尾。[中断与重试验收](ACCEPTANCE.md#安装完成的判断)
 - 发行检查从 arm64 Mach-O 载入命令读取三项产品程序及五项 Sparkle 程序的目标平台与最低版本。任一程序要求的系统高于 App 声明时停止打包。最低版本上的实际启动仍需另测。
 
 ## 发行保护
@@ -109,6 +109,8 @@ xcrun notarytool history --keychain-profile "$LIDKEEP_NOTARY_PROFILE"
 两项 LaunchDaemon 的原始字节决定更新频道。按 Engine、Recovery 顺序拼接各自的 SHA-256 二进制摘要，再对结果求 SHA-256，以小写十六进制加 `managed-` 前缀。App 只在固定安装位置且两项文件均匹配时启用这个频道。软件检查要求 Debug 和 Release 编译出的频道都与打包程序一致。
 
 构建时和 App 启动时都要求 32 字节 Ed25519 公钥、签名清单和解包前验签。[Sparkle 配置](https://sparkle-project.org/documentation/)。Sparkle 周期检查并在后台下载、验签。合盖运行停止且桌面空闲后，LidKeep 提示重启更新。Sparkle 也可在用户主动退出 App 时安装已经准备好的更新。服务定义变化或安装位置需要管理员权限时，通过 PKG 升级。[Sparkle 发布格式](https://sparkle-project.org/documentation/publishing/) · [Sparkle 安装回调](https://sparkle-project.org/documentation/api-reference/Protocols/SPUUpdaterDelegate.html)
+
+手动更新按检查、下载、验证、准备、安装显示进度和失败阶段。Sparkle 的安装错误可能封装了验签错误，优先使用原始错误码。诊断信息仅记录阶段、错误域和代码。重试由用户发起，仍走完整验签流程。
 
 频道必须来自通过验签的清单。Sparkle 2.10.1 默认允许在长时间验签失败后通过兼容模式恢复更新。LidKeep 将 `SUSignedFeedFailureExpirationInterval` 固定为整数 0，禁止过期后继续使用这份清单。代价是遗失签名密钥时，需要另行提供经验证的 PKG 升级。验签内容包含更新频道，错误的频道可能让 App 和安装器保留的服务定义不兼容。[Sparkle 配置](https://sparkle-project.org/documentation/customization/) · [2.10.1 验签实现](https://github.com/sparkle-project/Sparkle/blob/2.10.1/Sparkle/SUAppcastDriver.m#L121-L157)
 

@@ -75,7 +75,14 @@ extension ManagedServices {
         }
 
         private func registered(_ job: Job) throws -> Bool {
-            switch try query(job) {
+            // A stalled read can be repeated once. Never replay a command that changes launchd.
+            let status: Int32
+            do {
+                status = try query(job)
+            } catch is LaunchctlTimeout {
+                status = try query(job)
+            }
+            switch status {
             case 0: return true
             case 113: return false
             default: throw ServiceError("无法确认后台服务状态。")

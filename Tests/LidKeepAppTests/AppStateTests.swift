@@ -91,7 +91,7 @@ private func snapshot(
 }
 
 @MainActor
-private final class MemoryPreferences: PreferenceStore {
+final class MemoryPreferences: PreferenceStore {
     private var values: [String: Any] = [:]
     func object(forKey key: String) -> Any? { values[key] }
     func integer(forKey key: String) -> Int { values[key] as? Int ?? 0 }
@@ -148,6 +148,98 @@ final class AppStateTests: XCTestCase {
             XCTAssertNil(fixture, "A fixture is retained after its test")
         }
         return fixture
+    }
+
+    func testInstallerIncludesSlowLaunchAndStatusRepliesInOneDeadline() async throws {
+        let f = makeFixture()
+        var clock: TimeInterval = 100
+        f.engine.respond = { _ in
+            clock += 8
+            throw ServiceError("slow status")
+        }
+        do {
+            try await LidKeepApplication.verifyInstallation(
+                client: f.engine, power: f.power, now: { clock }, sleep: { clock += $0 },
+                guiRunning: { clock >= 120 })
+            XCTFail("A stalled service cannot confirm readiness")
+        } catch is ServiceError {}
+        XCTAssertEqual(f.engine.commands, [.status, .status])
+        XCTAssertEqual(f.engine.requests.map { $0.deadline.expiresAt }, [128, 130])
+    }
+
+    func testInstallerNeedsAnIdleRestoredSnapshotBeforeTheDeadline() async throws {
+        for late in [false, true] {
+            let f = makeFixture()
+            var clock: TimeInterval = 0
+            f.engine.respond = { _ in
+                if clock == 0 { return snapshot(.automatic, reason: .run, owned: true) }
+                clock += late ? 30 : 1
+                return snapshot()
+            }
+            do {
+                try await LidKeepApplication.verifyInstallation(
+                    client: f.engine, power: f.power, now: { clock }, sleep: { clock += $0 }, guiRunning: { true })
+                XCTAssertFalse(late)
+            } catch is ServiceError { XCTAssertTrue(late) }
+            XCTAssertEqual(f.engine.commands, [.status, .status])
+        }
+    }
+
+    func testGeneralSwitchSharesTheConfirmedSessionWithMenuAndShortcut() async {
+        let f = makeFixture()
+        let state = f.state
+        let settings = GeneralSettingsView(state: state, shortcuts: .shared)
+        let connecting = settings.runBinding
+        _ = await f.ready()
+        connecting.wrappedValue = true
+        XCTAssertTrue(f.engine.commands.isEmpty)
+        let start = settings.runBinding
+        let options = state.options
+        f.engine.result = snapshot(.timed, reason: .run, owned: true)
+        start.wrappedValue = true
+        start.wrappedValue = true
+        XCTAssertFalse(state.canAcceptCommands)
+        XCTAssertFalse(start.wrappedValue)
+        await state.actionTask?.value
+        XCTAssertTrue(start.wrappedValue)
+        XCTAssertEqual(state.menuActionTitle, "关闭合盖运行")
+        XCTAssertEqual(f.engine.commands.filter(\.changesSession), [.start(options.sessionOptions)])
+        let stop = settings.runBinding
+        f.engine.result = snapshot(reason: .end(.timerExpired))
+        f.engine.onSnapshot?(f.engine.result)
+        stop.wrappedValue = false
+        start.wrappedValue = true
+        XCTAssertFalse(settings.runBinding.wrappedValue)
+        XCTAssertEqual(f.engine.commands.filter(\.changesSession).count, 1)
+        f.engine.result = snapshot(.automatic, reason: .waitForAC)
+        XCTAssertEqual(state.prepareToggle()?(), true)
+        await state.actionTask?.value
+        XCTAssertTrue(settings.runBinding.wrappedValue)
+        XCTAssertEqual(state.menuStatusDetail, "连接充电器后生效")
+        XCTAssertFalse(state.keepingAwake)
+        f.engine.result = snapshot()
+        settings.runBinding.wrappedValue = false
+        await state.actionTask?.value
+        XCTAssertEqual(f.engine.commands.filter(\.changesSession).last, .pause)
+        XCTAssertFalse(settings.runBinding.wrappedValue)
+        XCTAssertTrue(state.lockOnClose)
+    }
+
+    func testSettingsReportsConflictInlineAndRejectsDisconnectedGesture() async {
+        let f = makeFixture(firstLaunch: true)
+        let state = await f.ready()
+        let settings = GeneralSettingsView(state: state, shortcuts: .shared)
+        let run = settings.runBinding
+        state.onConflict = { _ in XCTFail("Settings should not need the menu icon.") }
+        f.conflict = .controllers([.application("Night Desk")])
+        run.wrappedValue = true
+        XCTAssertEqual(state.message, f.conflict?.action)
+        XCTAssertFalse(run.wrappedValue)
+        f.conflict = nil
+        f.engine.onDisconnect?()
+        await state.refresh()
+        run.wrappedValue = true
+        XCTAssertFalse(f.engine.commands.contains(where: \.changesSession))
     }
 
     func testLockPreferenceDefaultsOnAndDoesNotChangePowerPolicy() async {
@@ -544,7 +636,11 @@ final class AppStateTests: XCTestCase {
             let animator = StatusIconAnimator(render: { frames.append($0) }, refreshRate: { 60 })
             for _ in 0..<1_000 { animator.update(keepingAwake: active) }
             XCTAssertEqual(frames.count, 1)
+            XCTAssertFalse(StatusIconAnimator.usesFallback)
             let image = try XCTUnwrap(frames.first)
+            animator.redisplay()
+            XCTAssertTrue(frames.last === image)
+            XCTAssertEqual(frames.count, 2)
             XCTAssertTrue(image.isTemplate)
             XCTAssertEqual(image.size, NSSize(width: 24, height: 18))
             pictures.append(try XCTUnwrap(image.tiffRepresentation))

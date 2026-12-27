@@ -161,13 +161,17 @@ def ready(client):
         time.sleep(.2)
 
 
+def launch_background():
+    run(['/usr/bin/open', '-g', '-n', bundle.APP, '--args', '--background'])
+
+
 def build(configuration, log, identity, launch=False, source=None):
     env = {**os.environ, 'LIDKEEP_SIGNING_IDENTITY': identity}
-    args = [ROOT/'script/build_and_run.sh', configuration]
-    if not launch: args.append('--build')
+    args = [ROOT/'script/build_and_run.sh', configuration, '--build']
     if source is not None: args += ['--debug-source', source]
     with log.open('w') as stream:
         run(args, stdout=stream, stderr=subprocess.STDOUT, env=env, timeout=240)
+    if launch: launch_background()
 
 
 def copy_fault_sources(destination):
@@ -491,7 +495,7 @@ def process_sample(client, pids):
 
 
 def normal_run(client, seconds):
-    app = subprocess.Popen([str(EXECUTABLE)], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    app = subprocess.Popen([str(EXECUTABLE), '--background'], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     owner = None
     try:
         ready(client)
@@ -620,7 +624,7 @@ def main():
             receipt['normal'] = normal_run(client, args.idle_seconds)
             restore_preferences(choices)
             choices_restored = True
-            run(['/usr/bin/open', '-n', bundle.APP])
+            launch_background()
             ready(client)
             gates = run([ROOT/'script/validate_xpc.sh', 'release'], capture_output=True, text=True)
             receipt['identity_passes'] = len(re.findall(r'^PASS:', gates.stdout, re.M))
@@ -652,7 +656,7 @@ def main():
                     if not choices_restored:
                         run([ROOT/'script/build_and_run.sh', '--stop'], stdout=subprocess.DEVNULL, timeout=90)
                         restore_preferences(choices)
-                    if not bundle.owned_pids(): run(['/usr/bin/open', '-n', bundle.APP])
+                    if not bundle.owned_pids(): launch_background()
             except BaseException as error:
                 receipt['status'] = 'failed'
                 receipt['cleanup_error'] = str(error)

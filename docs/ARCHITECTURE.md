@@ -52,7 +52,7 @@
 
 ### 冲突从哪里识别
 
-菜单、全局快捷键和状态查询共用同一套判断。优先使用可归属到进程的实际请求。对于 macOS 只记录开关值的路径，另识别有证据表明会干预他人会话的运行程序。
+设置开关、菜单、全局快捷键和状态查询共用同一套判断。优先使用可归属到进程的实际请求。对于 macOS 只记录开关值的路径，另识别有证据表明会干预他人会话的运行程序。
 
 | 可观察的证据 | 决策和用户提示 |
 | --- | --- |
@@ -312,6 +312,16 @@ App 内按 App、Models、Menu、Settings、Services、Updates 分工。顶栏�
 - 桌面变化在派发时取最新状态。等待确认时如有新事件，再采一次。上报过程仍由 Recovery 按连接和序号裁决。退出时取消尚未派发的上报。
 - 每段连续断线至多自动尝试五次，间隔依次为 0.2、1、2、4、8 秒。命令和重启预约结束后继续未执行的尝试。自动注册成功后还要收到状态回复，才能算恢复。注册本身达到系统等待上限或需要授权时交回用户处理。显式重试、退出和安装失效会终止前一轮。重连只读取状态，不会重放开启或编辑。
 
+### 打开设置和登录启动
+
+[启动判断](../Sources/LidKeepApp/App/ApplicationLaunch.swift)在 AppKit 交付启动事件时读取[登录项标志](https://developer.apple.com/documentation/coreservices/1556410-launch_apple_event_constants/keyaelaunchedasloginitem)。普通打开直接进入设置。登录项、服务、非默认启动和显式 `--background` 保持安静。再次从访达或聚焦搜索打开时，复用同一个设置窗口。窗口最小化时先还原。切换焦点不会主动打开设置。
+
+Sparkle 立即重启时也会发送普通打开请求。旧进程收到重启回调后暂存目标构建号，确认退出时才写入偏好。新进程读取一次即清除，只对匹配的构建生效。取消退出、更新失败或正常退出时安装不影响下次主动打开。
+
+0.34.2 尚未传递重启来源。从该版本点击「重启」更新时，新进程收到的事件与主动打开相同，会显示一次设置。正常退出后在后台安装仍然安静。
+
+[菜单栏](../Sources/LidKeepApp/Menu/StatusMenuController.swift)首次绘制后记录启动来源、按钮、图标、菜单连接和显示请求。复制诊断时同时读取当前状态。[AppKit 的显示请求](https://developer.apple.com/documentation/appkit/nsstatusitem/isvisible)不能证明菜单栏有足够空间。设置入口独立于图标，重新打开时复用原菜单并补回缺失的图标。
+
 ### 哪一份 App 还可以操作
 
 [安装观察器](../Sources/LidKeepSystem/Services/InstallationObserver.swift)跟踪当前 App 与可执行文件的设备号和文件号。启动时先确认能监视这份安装，再启用更新、快捷键和服务连接。不能确认时，菜单和设置显示「请从“应用程序”重新打开 LidKeep」。退出这份副本时没有需要交还的会话，也不联系已安装的后台。
@@ -343,7 +353,7 @@ App 内按 App、Models、Menu、Settings、Services、Updates 分工。顶栏�
 
 [Recovery](../Sources/LidKeepRecovery/RecoveryRuntime.swift)接受唯一客户端的卸载请求后封闭新准入。客户端断开，控制器先交还系统设置，再把耗时的服务查询交给后台队列。普通退出只结束进程，保留安装器管理的作业。
 
-1. [移除流程](../Sources/LidKeepSystem/Services/JobRemoval.swift)先核对原安装和两份作业文件，再请求停止 Engine。作业仍存在时只查询，不重复提交停止指令。等待按作业的 20 秒退出时限计，单个查询另有限时。超时或无法确认时保留保护，由现有恢复调度重试。
+1. [移除流程](../Sources/LidKeepSystem/Services/JobRemoval.swift)先核对原安装和两份作业文件，再请求停止 Engine。作业仍存在时只查询，不重复提交停止指令。等待按作业的 20 秒退出时限计，单次查询限时 2 秒。只有只读的注册查询超时才可再查一次，未知返回码仍会阻止移除。超时或无法确认时保留保护，由现有恢复调度重试。
 2. Engine 的注册消失后，原控制器在服务队列重新检查恢复记录。若出现新义务，先完成恢复。原安装观察器跨等待和重试保留，核对 App、可执行文件和状态目录。原件已更换时，旧进程结束，不得把卸载许可转给新副本。
 3. 再查 Engine 和两份定义，只删除当前仍属于本安装的普通文件。删除部分文件后中断可以从剩余文件继续。最后再确认 Engine 没有重新注册，才请求移除 Recovery 自身。独立开发版通过 [SMAppService.unregister](https://developer.apple.com/documentation/servicemanagement/smappservice/unregister%28%29) 处理内嵌注册，不删除安装包的文件。
 4. Recovery 无法等待自己退出。[App](../Sources/LidKeepApp/Services/ServiceRegistration.swift)在收到允许或丢失回执后释放原连接。只有两份定义均已消失、固定路径无残留进程、两个系统作业均已移除，才能完成后续卸载。明确拒绝立即返回。检查在主线程之外执行。

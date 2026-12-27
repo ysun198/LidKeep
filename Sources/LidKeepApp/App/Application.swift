@@ -39,23 +39,56 @@ public enum LidKeepApplication {
         case "--status", "--stop-services", "--uninstall-services",
             "--verify-installation":
             runMaintenanceCommand(arguments[0])
-        case nil: runApplication()
+        case nil: runApplication(inBackground: false)
+        case "--background": runApplication(inBackground: true)
         default: usage()
         }
     }
 
-    @MainActor private static func runApplication() {
+    @MainActor private static func runApplication(inBackground: Bool) {
         let app = NSApplication.shared
-        let delegate = AppDelegate()
+        let delegate = AppDelegate(inBackground: inBackground)
         app.delegate = delegate
         withExtendedLifetime(delegate) { app.run() }
     }
 
     private static func usage() -> Never {
         fputs(
-            "Usage: LidKeep [--status|--stop-services|--uninstall-services|--verify-installation]\n",
+            "Usage: LidKeep [--background|--status|--stop-services|--uninstall-services|--verify-installation]\n",
             stderr)
         exit(2)
+    }
+
+    // Allow the 20 s registration window and a final status round trip.
+    // An unresponsive service must not get a new full timeout for each poll.
+    @MainActor static func verifyInstallation(
+        client: EngineServing, power: ApplicationPowerSource,
+        now: () -> TimeInterval = ContinuousTime.now,
+        sleep: (TimeInterval) async throws -> Void = { try await Task.sleep(for: .seconds($0)) },
+        guiRunning: () -> Bool
+    ) async throws {
+        let deadline = now() + 30
+        while now() < deadline {
+            try Task.checkCancellation()
+            if guiRunning() {
+                let issued = now()
+                guard issued < deadline else { break }
+                let request = try EngineRequest(
+                    .status, target: .current, issuedAt: issued,
+                    within: min(Configuration.engineRequestTimeout, deadline - issued))
+                if let snapshot = try? await client.send(request), snapshot.recoveryHealthy,
+                    snapshot.isIdle, snapshot.lastError == nil,
+                    (try? ServiceRemovalConfirmation.requireRestored(power, acknowledgement: snapshot)) != nil,
+                    now() < deadline
+                {
+                    return
+                }
+            }
+            let remaining = deadline - now()
+            guard remaining > 0 else { break }
+            try await sleep(min(0.25, remaining))
+        }
+        throw ServiceError("LidKeep 尚未准备就绪，请重新打开或重试安装。")
     }
 
     @MainActor private static func runMaintenanceCommand(_ argument: String) {
@@ -68,26 +101,13 @@ public enum LidKeepApplication {
                     guard services.installed else {
                         throw ServiceError("后台服务安装不完整，请重新安装 LidKeep。")
                     }
-                    var ready = false
-                    for _ in 0..<60 {
-                        let gui = NSRunningApplication.runningApplications(withBundleIdentifier: Configuration.appID)
-                            .contains {
-                                $0.processIdentifier != ProcessInfo.processInfo.processIdentifier
-                                    && $0.bundleURL == Bundle.main.bundleURL && !$0.isTerminated
-                            }
-                        if gui, let snapshot = try? await client.send(.status), snapshot.recoveryHealthy,
-                            snapshot.isIdle,
-                            snapshot.lastError == nil,
-                            (try? ServiceRemovalConfirmation.requireRestored(SystemPower(), acknowledgement: snapshot))
-                                != nil
-                        {
-                            ready = true
-                            break
+                    try await verifyInstallation(client: client, power: SystemPower()) {
+                        NSRunningApplication.runningApplications(withBundleIdentifier: Configuration.appID).contains {
+                            $0.processIdentifier != ProcessInfo.processInfo.processIdentifier
+                                && $0.bundleURL == Bundle.main.bundleURL && $0.isFinishedLaunching && !$0.isTerminated
                         }
-                        try await Task.sleep(for: .milliseconds(250))
                     }
-                    guard ready else { throw ServiceError("LidKeep 尚未准备就绪，请重新打开或重试安装。") }
-                    print("LidKeep is ready in the menu bar.")
+                    print("LidKeep is ready.")
                 } else if argument == "--status" {
                     if services.installed {
                         let status = try await client.send(.status)

@@ -1,5 +1,30 @@
 import AppKit
 import Combine
+import LidKeepCore
+import OSLog
+
+/// AppKit can report that an item is configured, even when there is no room to draw it.
+struct MenuBarStatus {
+    let button, image, menu, requested, fallback: Bool
+
+    @MainActor init(button: NSButton?, menu: Bool, requested: Bool, fallback: Bool) {
+        self.button = button != nil
+        image = button?.image?.isValid == true
+        self.menu = menu
+        self.requested = requested
+        self.fallback = fallback
+    }
+
+    var configured: Bool { button && image && menu && requested }
+
+    var description: String {
+        let icon = image ? (fallback ? "使用系统备用图标" : "图标正常") : "图标缺失"
+        return [
+            button ? "按钮正常" : "按钮缺失", icon, menu ? "菜单已连接" : "菜单未连接",
+            requested ? "已请求显示" : "未请求显示",
+        ].joined(separator: "，")
+    }
+}
 
 /// One status item owns one native menu. No alternate renderer or window shell.
 @MainActor
@@ -25,25 +50,44 @@ final class StatusMenuController: NSObject {
         quit: { NSApp.terminate(nil) })
     private var observation: AnyCancellable?
     private var startConflictPresentation: Task<Void, Never>?
-    private var icon: StatusIconAnimator?
+    private lazy var icon = StatusIconAnimator(
+        render: { [weak self] image in self?.item.button?.image = image },
+        refreshRate: { [weak self] in
+            self?.item.button?.window?.screen?.maximumFramesPerSecond ?? NSScreen.main?.maximumFramesPerSecond ?? 60
+        })
     private var accessibleStatus = ""
     private var lastInterruptionCandidate: String?
+    private var startup = ""
 
     private override init() {
         super.init()
-        item.menu = controls.menu
         item.autosaveName = "LidKeep"
-        item.isVisible = true
         item.behavior = .terminationOnRemoval
-        item.button?.setAccessibilityLabel("LidKeep")
-        item.button?.setAccessibilityIdentifier("LidKeepMenuBarButton")
-        icon = StatusIconAnimator(
-            render: { [weak self] image in self?.item.button?.image = image },
-            refreshRate: { [weak self] in
-                self?.item.button?.window?.screen?.maximumFramesPerSecond ?? NSScreen.main?.maximumFramesPerSecond ?? 60
-            })
+        restoreVisibility()
     }
-    func start() {
+
+    func restoreVisibility() {
+        if item.menu !== controls.menu { item.menu = controls.menu }
+        item.isVisible = true
+        guard let button = item.button else { return }
+        button.setAccessibilityLabel("LidKeep")
+        button.setAccessibilityIdentifier("LidKeepMenuBarButton")
+        button.setAccessibilityValue(accessibleStatus)
+        button.toolTip = accessibleStatus
+        if button.image == nil { icon.redisplay() }
+    }
+
+    private var status: MenuBarStatus {
+        MenuBarStatus(
+            button: item.button, menu: item.menu === controls.menu,
+            requested: item.isVisible, fallback: StatusIconAnimator.usesFallback)
+    }
+
+    var diagnosticText: String {
+        "菜单栏启动：\(startup)\n菜单栏当前：\(status.description)"
+    }
+
+    func start(launch: ApplicationLaunch) {
         guard observation == nil else { return }
         state.onConflict = { [weak self] conflict in self?.presentStartConflict(conflict) }
         state.onLidLockWarning = { warning in
@@ -58,6 +102,11 @@ final class StatusMenuController: NSObject {
             .receive(on: DispatchQueue.main)
             .sink { [weak self] in self?.renderStatus() }
         renderStatus()
+        let initial = status
+        startup = "\(launch.rawValue)，\(initial.description)"
+        let logger = Logger(subsystem: Configuration.appID, category: "MenuBar")
+        logger.log(
+            level: initial.configured && !initial.fallback ? .default : .error, "\(self.startup, privacy: .public)")
     }
 
     private func presentStartConflict(_ conflict: SleepConflict) {
@@ -86,7 +135,7 @@ final class StatusMenuController: NSObject {
         item.button?.performClick(nil)
     }
     private func renderStatus() {
-        icon?.update(keepingAwake: state.keepingAwake)
+        icon.update(keepingAwake: state.keepingAwake)
         refreshUpdateReminder()
         if state.phase == .ready, let pending = state.interruptions.pending,
             pending.generation != lastInterruptionCandidate
@@ -116,7 +165,6 @@ final class StatusMenuController: NSObject {
         }
     }
     func finishMenuTracking() { if controls.isTracking { controls.menu.cancelTracking() } }
-    func restoreVisibility() { item.isVisible = true }
     func refreshUpdateReminder() {
         updateReminder.update(updater.readyUpdate?.desktopCard) { [weak self] in
             guard let self else { return false }

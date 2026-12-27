@@ -1,19 +1,6 @@
 import Foundation
 import LidKeepCore
 
-/// The menu owns the session preferences. Tests use a private in-memory
-/// store, so exercising persistence never creates a macOS preferences domain.
-@MainActor
-protocol PreferenceStore: AnyObject {
-    func object(forKey key: String) -> Any?
-    func integer(forKey key: String) -> Int
-    func string(forKey key: String) -> String?
-    func data(forKey key: String) -> Data?
-    func set(_ value: Any?, forKey key: String)
-}
-
-extension UserDefaults: PreferenceStore {}
-
 extension AutoClose {
     static let quickTimerChoices = [15, 30, 60].map { AutoClose(rawValue: $0)! }
 

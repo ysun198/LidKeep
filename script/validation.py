@@ -22,7 +22,8 @@ ROOT = PROJECT
 QUALITY_RECEIPT = 'quality-check.json'
 RUNTIME_RECEIPT = 'runtime-check.json'
 POLICY_CASES = 5 * 18 * 4 * 2 * 80 * 216
-SPARKLE_PROBES = {'signed_feed', 'verified_swap', 'signature_rejected', 'truncated', 'untagged'}
+SPARKLE_PROBES = {'signed_feed', 'verified_swap', 'signature_rejected', 'truncated', 'untagged',
+                  'delayed_download', 'helper_retry', 'launch_routing', 'quiet_relaunch'}
 PROTOCOL_MUTATIONS = {
     'missingGuardian', 'missingAck', 'skipFence', 'forgetPreference', 'revive',
     'restoreReservation', 'skipWriteIntent', 'ignoreCancellation', 'publishAfterCancellation',

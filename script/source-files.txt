@@ -18,12 +18,14 @@ Resources/ThirdPartyNotices.txt
 SECURITY.md
 Sources/LidKeepApp/App/AppState.swift
 Sources/LidKeepApp/App/Application.swift
+Sources/LidKeepApp/App/ApplicationLaunch.swift
 Sources/LidKeepApp/App/MenuBarApplication.swift
 Sources/LidKeepApp/Menu/NativeStatusMenu.swift
 Sources/LidKeepApp/Menu/StatusIconAnimator.swift
 Sources/LidKeepApp/Menu/StatusMenuController.swift
 Sources/LidKeepApp/Models/EngineObservations.swift
 Sources/LidKeepApp/Models/InterruptionHistory.swift
+Sources/LidKeepApp/Models/PreferenceStore.swift
 Sources/LidKeepApp/Models/RunOptions.swift
 Sources/LidKeepApp/Models/SessionPresentation.swift
 Sources/LidKeepApp/Resources/StatusIcon.pdf
@@ -92,6 +94,7 @@ Sources/LidKeepValidation/IdentityProbe.swift
 Sources/LidKeepValidation/RuntimeProbe.swift
 Sources/LidKeepValidation/main.swift
 Tests/LidKeepAppTests/AppStateTests.swift
+Tests/LidKeepAppTests/ApplicationLaunchTests.swift
 Tests/LidKeepAppTests/ConflictNotificationsTests.swift
 Tests/LidKeepAppTests/DesktopCompatibilityTests.swift
 Tests/LidKeepAppTests/GlobalShortcutTests.swift

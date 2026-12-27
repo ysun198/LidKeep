@@ -13,13 +13,19 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private var legacyInstallationRemoved = false
     private var lidObserver: PowerChangeObserver?
     private let lockDesktop = NativeLidLock()
+    private let inBackground: Bool
+
+    init(inBackground: Bool) {
+        self.inBackground = inBackground
+        super.init()
+    }
 
     func applicationWillFinishLaunching(_ notification: Notification) {
         ConflictNotifications.installDelegate()
     }
 
     func applicationDidFinishLaunching(_ notification: Notification) {
-        // The installer owns first-time setup. Launching the app opens no onboarding window.
+        let launch = ApplicationLaunch.current(notification, inBackground: inBackground)
         NSApp.setActivationPolicy(.accessory)
         let installerManaged = ManagedServices.usesInstaller
         installation = try? InstallationObserver(queue: .main) { [weak self] in
@@ -35,9 +41,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             AppState.shared.installationUnavailable()
         }
         installApplicationMenu()
-        StatusMenuController.shared.start()
+        StatusMenuController.shared.start(launch: launch)
         // Leave only the menu and diagnostics on a copy that cannot be watched.
-        guard installation != nil else { return }
+        if installation != nil { startServices() }
+        if launch.opensSettings { openSettings() }
+    }
+
+    private func startServices() {
         LidKeepUpdater.shared.start()
         let workspace = NSWorkspace.shared.notificationCenter
         for name in [NSWorkspace.didLaunchApplicationNotification, NSWorkspace.didTerminateApplicationNotification] {
@@ -73,8 +83,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
     }
     func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
+        guard exitState == .running else { return false }
         StatusMenuController.shared.restoreVisibility()
-        SettingsWindowPresentation.shared.show()
+        openSettings()
         return false
     }
     func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool { false }
@@ -99,6 +110,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         AppState.shared.desktopApplicationsChanged()
     }
     func applicationWillTerminate(_ notification: Notification) {
+        if let build = LidKeepUpdater.shared.relaunchBuild {
+            ApplicationLaunch.recordRelaunch(build: build)
+        }
         NSWorkspace.shared.notificationCenter.removeObserver(self)
         lidObserver = nil
         GlobalShortcutController.shared.stop()

@@ -12,7 +12,7 @@ enum SettingsWindowMetrics {
     static let contentTopInset: CGFloat = 20
 }
 
-/// Settings are created lazily by an explicit user action.
+/// The first open creates a window. All subsequent opens reuse it until closed.
 @MainActor
 final class SettingsWindowPresentation: NSObject, NSWindowDelegate, ObservableObject {
     static let shared = SettingsWindowPresentation()
@@ -69,6 +69,9 @@ final class SettingsWindowPresentation: NSObject, NSWindowDelegate, ObservableOb
             }
             window.delegate = self
             controller = NSWindowController(window: window)
+        }
+        if let window = controller?.window, window.isMiniaturized {
+            window.deminiaturize(nil)
         }
         controller?.showWindow(nil)
         controller?.window?.makeKeyAndOrderFront(nil)

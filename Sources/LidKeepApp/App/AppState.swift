@@ -420,14 +420,14 @@ final class AppState: ObservableObject {
     }
 
     @discardableResult
-    func setEnabled(_ enabled: Bool) -> Bool {
+    func setEnabled(_ enabled: Bool, inlineFeedback: Bool = false) -> Bool {
         guard canAcceptCommands else { return false }
         guard enabled != self.enabled else { return true }
         if enabled, lockOnClose, let warning = lidLockUnavailable {
             onLidLockWarning?(warning)
             return false
         }
-        return apply(enabled ? .start : .pause)
+        return apply(enabled ? .start : .pause, inlineFeedback: inlineFeedback)
     }
 
     /// Identifies one continuous opportunity to act. Repeated status samples do not change it.
@@ -528,7 +528,10 @@ final class AppState: ObservableObject {
     // Start the request budget before desktop preflight. A command can be
     // dispatched only while the observation behind the gesture is continuous.
     @discardableResult
-    private func apply(_ action: Action) -> Bool {
+    private func apply(_ action: Action, inlineFeedback: Bool = false) -> Bool {
+        func report(_ conflict: SleepConflict) {
+            if inlineFeedback { message = conflict.action } else { onConflict?(conflict) }
+        }
         let command = action.command(for: options)
         guard canAcceptCommands, let target = observations.target,
             let request = try? EngineRequest(command, target: target, issuedAt: ContinuousTime.now())
@@ -536,7 +539,7 @@ final class AppState: ObservableObject {
         let continuity = observations.continuity
         let opening = action == .start
         if opening, let conflict = conflictBeforeStart() {
-            onConflict?(conflict)
+            report(conflict)
             desktopApplicationsChanged()
             return false
         }
@@ -549,7 +552,7 @@ final class AppState: ObservableObject {
                 try await self.registration.syncDesktopAdmission()
                 guard canDispatch() else { return }
                 if let conflict = self.conflictBeforeStart() {
-                    self.onConflict?(conflict)
+                    report(conflict)
                     return
                 }
             }
@@ -557,7 +560,7 @@ final class AppState: ObservableObject {
             do { updated = try await self.client.send(request) } catch {
                 if opening, canDispatch() {
                     if let notice = self.conflictBeforeStart() {
-                        self.onConflict?(notice)
+                        report(notice)
                         return
                     }
                     // A different signed desktop or the independent root-side check can observe the conflict first.
@@ -565,7 +568,7 @@ final class AppState: ObservableObject {
                         revision == self.actionRevision, self.phase == .ready, !self.stopping,
                         self.accept(status), !self.enabled, status.recoveryHealthy, status.desktopAllowsControl == false
                     {
-                        self.onConflict?(self.conflictAfterDenial(status))
+                        report(self.conflictAfterDenial(status))
                         return
                     }
                 }
@@ -577,7 +580,7 @@ final class AppState: ObservableObject {
             guard self.accept(updated, via: source) else { return }
             if opening, !self.enabled {
                 self.diagnosticError = updated.lastError ?? updated.reason.rawValue
-                self.onConflict?(self.conflictAfterDenial(updated))
+                report(self.conflictAfterDenial(updated))
                 return
             }
             self.scheduleHeartbeat(reset: true)
@@ -722,7 +725,7 @@ final class AppState: ObservableObject {
         return false
     }
 
-    func copyDiagnostics() -> Bool {
+    func copyDiagnostics(update: String?) -> Bool {
         let build = Configuration.buildNumber ?? "未知"
         var lines = [
             "LidKeep \(Configuration.version)（\(build)）",
@@ -755,6 +758,8 @@ final class AppState: ObservableObject {
         if let conflict = desktopConflict() {
             lines.append("合盖控制：\(conflict.names.isEmpty ? conflict.action : conflict.names.joined(separator: "、"))")
         }
+        if let update { lines.append(update) }
+        lines.append(StatusMenuController.shared.diagnosticText)
         lines.append(GlobalShortcutController.shared.diagnosticText)
         lines.append("合盖时锁屏：\(lockOnClose ? "开" : "关")")
         if let lidLockUnavailable { lines.append(lidLockUnavailable) }

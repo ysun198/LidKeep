@@ -3,18 +3,24 @@ set -eu
 
 # The signed package carries a second copy of the payload in its private scripts
 # directory. Check the complete pair before stopping or starting either worker.
-directory=$(/usr/bin/dirname "$0")
+directory=${0%/*}
+
+# Root-owned, with neither group nor other write permission.
+job_matches() {
+    case "$(/usr/bin/stat -f '%u:%Lp' "$1")" in
+        0:*[0145][0145]) /usr/bin/cmp -s "$1" "$2" ;;
+        *) return 1 ;;
+    esac
+}
+
 verify_jobs() {
     for role in engine recovery; do
         job="/Library/LaunchDaemons/com.ysun.lidkeep.$role.plist"
         if [ "$1" = existing ] && [ ! -e "$job" ] && [ ! -L "$job" ]; then
             continue
         fi
-        if [ -f "$job" ] && [ ! -L "$job" ]; then
-            # Root-owned, with neither group nor other write permission.
-            case "$(/usr/bin/stat -f '%u:%Lp' "$job")" in
-                0:*[0145][0145]) if /usr/bin/cmp -s "$job" "$directory/$role.plist"; then continue; fi ;;
-            esac
+        if [ -f "$job" ] && [ ! -L "$job" ] && job_matches "$job" "$directory/$role.plist"; then
+            continue
         fi
         echo "无法确认 LidKeep 后台服务文件，请检查 $job。" >&2
         exit 1
@@ -47,18 +53,51 @@ require_restored() {
     fi
 }
 
-# Only the service can settle the journal. Wait at most the worker's
-# 20-second exit budget, then leave Recovery in place for the next attempt.
-await_restoration() {
-    remaining=100
-    while pending; do
-        if [ "$remaining" -eq 0 ] || [ ! -f "$duty" ] || [ -L "$duty" ]; then
-            require_restored
-            return
-        fi
+# A relative timer runs while launchd or the filesystem is slow. Only start
+# one when a transition is actually pending. It is the shell's sole child job.
+start_timer() {
+    /bin/sleep "$1" </dev/null >/dev/null 2>&1 &
+    timer=$!
+    trap stop_timer EXIT
+}
+
+time_left() {
+    kill -0 "$timer" 2>/dev/null
+}
+
+stop_timer() {
+    trap - EXIT
+    kill %+ 2>/dev/null || :
+    wait "$timer" 2>/dev/null || :
+}
+
+# The caller already observed the condition. Always check again after
+# sleeping, including at the boundary. Never repeat the initiating action.
+await_clear() {
+    start_timer "$1"
+    message=$2
+    shift 2
+    while time_left; do
         /bin/sleep 0.2
-        remaining=$((remaining - 1))
+        if ! "$@"; then
+            stop_timer
+            return 0
+        fi
     done
+    echo "$message" >&2
+    exit 1
+}
+
+restoration_pending() {
+    pending || return 1
+    [ -f "$duty" ] && [ ! -L "$duty" ] || require_restored
+}
+
+# Only Recovery may settle the journal. Leave it in place on timeout.
+await_restoration() {
+    if restoration_pending; then
+        await_clear 20 'LidKeep 尚未确认系统休眠已恢复。' restoration_pending
+    fi
 }
 
 require_absent() {

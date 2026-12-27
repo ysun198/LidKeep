@@ -5,16 +5,16 @@ import AppKit
 @MainActor
 final class StatusIconAnimator {
     private static let imageSize = NSSize(width: 24, height: 18)
-    private static let frames: [NSImage] = {
+    private static let artwork: (frames: [NSImage], fallback: Bool) = {
         guard let url = Bundle.module.url(forResource: "StatusIcon", withExtension: "pdf"),
             let document = CGPDFDocument(url as CFURL), document.numberOfPages > 0
         else {
             let fallback =
                 NSImage(systemSymbolName: "laptopcomputer", accessibilityDescription: nil) ?? NSImage(size: imageSize)
             fallback.isTemplate = true
-            return [fallback]
+            return ([fallback], true)
         }
-        return (1...document.numberOfPages).map { index in
+        let frames = (1...document.numberOfPages).map { index in
             let image = NSImage(size: imageSize, flipped: false) { bounds in
                 guard let context = NSGraphicsContext.current?.cgContext,
                     let page = document.page(at: index)
@@ -29,7 +29,9 @@ final class StatusIconAnimator {
             image.isTemplate = true
             return image
         }
+        return (frames, false)
     }()
+    static var usesFallback: Bool { artwork.fallback }
     private let render: (NSImage) -> Void
     private let refreshRate: () -> Int
     private var position: CGFloat = 0
@@ -73,11 +75,15 @@ final class StatusIconAnimator {
         }
     }
 
+    func redisplay() {
+        if let displayedFrame { render(Self.artwork.frames[displayedFrame]) }
+    }
+
     private func showFrame() {
-        let index = Int((position * CGFloat(Self.frames.count - 1)).rounded())
+        let index = Int((position * CGFloat(Self.artwork.frames.count - 1)).rounded())
         guard index != displayedFrame else { return }
-        render(Self.frames[index])
         displayedFrame = index
+        redisplay()
     }
 }
 

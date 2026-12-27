@@ -5,9 +5,12 @@
 import os
 from pathlib import Path
 import re
+import select
+import signal
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 from unittest.mock import patch
 
@@ -18,10 +21,11 @@ from build_pkg import APP_ID, daemon_files, publisher_requirement, write_install
 
 # No root commands, global launchd mutations or testing hooks in the shipping scripts.
 STUBS = r'''
+exec 3>&1
 step=0
 DELAY=0
 record() {
-    printf '%s\n' "$1" >> events
+    printf '%s\n' "$1" >&3
     step=$((step + 1))
     [ "$step" != "$INTERRUPT" ] || exit 90
     [ "$1" != "$FAIL" ]
@@ -45,6 +49,7 @@ stub_pgrep() {
 stub_sleep() {
     [ "$1" = 0.2 ] || exit 96
     record wait
+    ticks=$((ticks - TICK_COST))
     if [ "$RESTORE" -gt 0 ]; then
         RESTORE=$((RESTORE - 1))
         if [ "$RESTORE" = 0 ]; then /bin/rm "$duty"; fi
@@ -105,13 +110,62 @@ stub_launchctl() {
         esac ;;
       asuser)
         [ "$2 $3 $4 $5 $6" = "$CONSOLE stub_sudo -H -u #$CONSOLE" ] || return 98
-        record "$7 $8${9:+ $9}" || return 1
-        if [ "$8" = --stop-services ] && [ "$FIRST_STOP" = fail ]; then FIRST_STOP=done; return 1; fi
-        if [ "$8" = --stop-services ] && [ "$CHANGE" = stop ]; then /bin/rm "$duty"; fi ;;
+        shift 6
+        record "$*" || return 1
+        if [ "$2" = --stop-services ] && [ "$FIRST_STOP" = fail ]; then FIRST_STOP=done; return 1; fi
+        if [ "$2" = --stop-services ] && [ "$CHANGE" = stop ]; then /bin/rm "$duty"; fi ;;
       *) return 97 ;;
     esac
 }
 '''
+
+# One tick is 200 ms. Scheduling or disk stalls can advance several ticks.
+CLOCK = r"""
+start_timer() { ticks=$(($1 * 5)); }
+time_left() { [ "$ticks" -gt 0 ]; }
+stop_timer() { :; }
+"""
+
+# The transition matrix uses known-good files. Exercise ownership, modes
+# and byte comparisons separately against the unmodified system tools.
+FILE_CHECKS = r"""
+if [ "$INSPECT" = no ]; then
+    job_matches() { :; }
+fi
+"""
+
+
+def run_scenario(name, source, *, cwd, env, volume='/', idle=10, total=30):
+    """Measure progress even when a command's stdout and stderr are redirected."""
+    command = ['/bin/sh', '-c', source, str(name), 'LidKeep.pkg', '/', volume]
+    start = progress = time.monotonic()
+    events = []
+    with tempfile.TemporaryFile() as errors, subprocess.Popen(
+            command, env=env, cwd=cwd, stdout=subprocess.PIPE, stderr=errors, start_new_session=True) as proc:
+        try:
+            pending = b''
+            while True:
+                now = time.monotonic()
+                budget = min(progress + idle, start + total) - now
+                if budget <= 0 or not select.select([proc.stdout], [], [], budget)[0]:
+                    raise subprocess.TimeoutExpired(name, total)
+                data = os.read(proc.stdout.fileno(), 8192)
+                if not data:
+                    proc.wait(timeout=max(0, min(progress + idle, start + total) - time.monotonic()))
+                    break
+                *lines, pending = (pending + data).split(b'\n')
+                if lines:
+                    progress = time.monotonic()
+                    events.extend((line.decode(), round(progress - start, 3)) for line in lines)
+        except subprocess.TimeoutExpired:
+            now = time.monotonic()
+            os.killpg(proc.pid, signal.SIGKILL)
+            proc.wait()
+            raise AssertionError(f'{name} stalled after {now-start:.2f}s, idle {now-progress:.2f}s, '
+                                 f'recent steps (s) {events[-5:]}') from None
+        errors.seek(0)
+        return proc.returncode, events, errors.read().decode()
+
 
 ENGINE = 'system/com.ysun.lidkeep.engine'
 RECOVERY = 'system/com.ysun.lidkeep.recovery'
@@ -135,17 +189,15 @@ class InstallerTests(unittest.TestCase):
         self.duty.parent.mkdir(parents=True)
         self.app = self.root / APP
         self.app.parent.mkdir()
-        self.events = self.root / 'events'
         self.scripts = self.root / 'Installer scripts'
         self.scripts.mkdir()
         with patch('build_pkg.app_cdhash', return_value='a' * 40):
             write_installer_scripts(self.scripts, self.app)
-        # Keep the real stat and cmp operations. Only the fixture location and owner differ.
         helper = self.scripts / 'verify-jobs'
         source = helper.read_text().replace('/Library/', './Library/').replace('0:*[', f'{os.getuid()}:*[')
-        source = source.replace('/bin/launchctl', 'stub_launchctl').replace('/bin/sleep', 'stub_sleep')
         self.assertNotIn('"/Library/', source)
-        helper.write_text(source)
+        source = source.replace('/bin/launchctl', 'stub_launchctl').replace('/bin/sleep', 'stub_sleep')
+        helper.write_text(source + CLOCK + FILE_CHECKS)
         self.jobs = self.root / 'Library/LaunchDaemons'
         self.jobs.mkdir()
 
@@ -160,7 +212,7 @@ class InstallerTests(unittest.TestCase):
         binary.parent.mkdir(parents=True)
         binary.touch(mode=0o700)
 
-    def script(self, name, *, success=True, volume='/', **settings):
+    def script(self, name, *, success=True, volume='/', inspect_jobs=False, **settings):
         source = (self.scripts / name).read_text()
         policy = publisher_requirement(APP_ID, distribution=name == 'postinstall')
         if name == 'postinstall':
@@ -173,20 +225,65 @@ class InstallerTests(unittest.TestCase):
                      '/bin/launchctl', '/bin/sleep', '/usr/sbin/chown', '/usr/bin/chgrp', '/bin/chmod'):
             source = source.replace(path, 'stub_' + Path(path).name)
         source = source.replace('/Applications/LidKeep.app', APP).replace('/Library/', './Library/')
-        self.assertFalse(re.search(r'/(?:usr/)?s?bin/', source.split('\n', 1)[1].replace('/usr/bin/dirname', 'dirname')))
-        self.events.unlink(missing_ok=True)
+        self.assertFalse(re.search(r'/(?:usr/)?s?bin/', source.split('\n', 1)[1]))
+        inspect = inspect_jobs or settings.get('CHANGE') == 'replace'
         registered = '0' if name == 'preinstall' else '113'
-        result = subprocess.run(
-            ['/bin/sh', '-c', STUBS + source, str(self.scripts / name), 'LidKeep.pkg', '/', volume],
-            env={'PATH': '/nonexistent', 'CONSOLE': '501', 'FAIL': '', 'WORKERS': '1', 'CLAIM': 'no', 'DRAIN': '0', 'FIRST_STOP': 'ok',
+        status, events, errors = run_scenario(
+            self.scripts / name, STUBS + source, volume=volume, cwd=self.root,
+            env={'PATH': '/nonexistent', 'INSPECT': 'yes' if inspect else 'no', 'TICK_COST': '1', 'CONSOLE': '501',
+                 'FAIL': '', 'WORKERS': '1', 'CLAIM': 'no', 'DRAIN': '0', 'FIRST_STOP': 'ok',
                  'ENGINE_DELAY': '0', 'RECOVERY_DELAY': '0', 'CHANGE': '', 'RESTORE': '0', 'MANAGED': 'true',
-                 'ENGINE': registered, 'RECOVERY': registered, 'INTERRUPT': '', 'AFTER_ENGINE': '113', 'AFTER_RECOVERY': '113', **settings},
-            cwd=self.root, text=True, capture_output=True, timeout=5)
-        log = self.events.read_text().splitlines() if self.events.exists() else []
-        self.assertEqual(result.returncode == 0, success, (log, result.stderr))
-        if settings.get('INTERRUPT'):
-            self.assertEqual(result.returncode, 90, (log, result.stderr))
-        return log
+                 'ENGINE': registered, 'RECOVERY': registered, 'INTERRUPT': '', 'AFTER_ENGINE': '113',
+                 'AFTER_RECOVERY': '113', **settings})
+        expected = 90 if settings.get('INTERRUPT') else (0 if success else 1)
+        self.assertEqual(status, expected, (name, settings, events[-5:], errors))
+        return [name for name, _ in events]
+
+    def test_real_timer_expires_during_a_slow_operation_and_can_be_cancelled(self):
+        # Source only the timing functions without replacing sleep.
+        helper = ROOT / 'packaging/scripts/verify-jobs'
+        subprocess.run(['/bin/sh', '-c', r"""
+            . "$1"
+            start_timer 0.05
+            /bin/sleep 0.15
+            if time_left; then exit 2; fi
+            stop_timer
+            start_timer 20
+            time_left
+            stop_timer
+            if time_left; then exit 3; fi
+            exit 0
+        """, 'clock-test', helper], cwd=self.root, timeout=30, check=True)
+
+    def test_progressing_scenario_can_exceed_five_seconds(self):
+        command = 'for i in 1 2 3; do echo "$i"; /bin/sleep 1.8; done; echo done'
+        status, events, _ = run_scenario('slow', command, cwd=self.root, env={})
+        self.assertEqual(status, 0)
+        self.assertEqual([step for step, _ in events], ['1', '2', '3', 'done'])
+        self.assertGreater(events[-1][1], 5)
+
+    def test_timed_out_fixture_does_not_count_as_an_expected_rejection(self):
+        for idle, total in [(0.1, 30), (10, 0.1)]:
+            with self.assertRaisesRegex(AssertionError, 'blocked.*idle'):
+                run_scenario('blocked', '/bin/sleep 60', cwd=self.root, env={}, idle=idle, total=total)
+
+    def test_slow_polls_consume_elapsed_budget_without_replaying_commands(self):
+        log = self.script('preinstall', success=False, TICK_COST='25', ENGINE_DELAY='5')
+        self.assertEqual(log.count('wait'), 4)
+        self.assertEqual([e for e in log if e in REMOVALS], REMOVALS[:1])
+        self.add_app()
+        self.add_jobs()
+        self.duty.touch()
+        log = self.script('postinstall', success=False, TICK_COST='51', RESTORE='3')
+        self.assertEqual(log.count('wait'), 2)
+        self.assertEqual([e for e in log if e in LOADS], LOADS[:1])
+        self.assertTrue(self.duty.exists())
+
+    def test_valid_job_pair_passes_both_real_file_checks(self):
+        self.add_app()
+        self.add_jobs()
+        self.script('preinstall', inspect_jobs=True)
+        self.script('postinstall', inspect_jobs=True)
 
     def test_volume_and_bundle_checks_precede_any_mutation(self):
         self.app.symlink_to('missing')
@@ -315,19 +412,20 @@ class InstallerTests(unittest.TestCase):
                     else:
                         os.mkfifo(file)
                     for stage in ('preinstall', 'postinstall'):
-                        self.assertEqual(self.script(stage, success=False), ['signature'])
+                        self.assertEqual(self.script(stage, success=False, inspect_jobs=True), ['signature'])
                     if change == 'directory':
                         file.rmdir()
                         file.touch()
             file.unlink()
-            self.assertEqual(self.script('postinstall', success=False), ['signature'])
+            self.assertEqual(self.script('postinstall', success=False, inspect_jobs=True), ['signature'])
 
     def test_desktop_readiness_requires_both_services_and_a_verified_app(self):
         self.add_app()
         self.add_jobs()
         common = ['signature', *QUERIES, 'owner-501:admin', 'mode-775', LOADS[0], 'signature',
                   QUERIES[1], QUERIES[0], LOADS[1], 'signature', *QUERIES]
-        interactive = common + ['stub_open -n ' + APP, BINARY + ' --verify-installation']
+        interactive = common + ['stub_open -g -n ' + APP + ' --args --background',
+                                BINARY + ' --verify-installation', 'stub_open ' + APP]
         self.assertEqual(self.script('postinstall'), interactive)
         self.assertEqual(self.script('postinstall', COMMAND_LINE_INSTALL='1'), common)
         self.assertEqual(self.script('postinstall', CONSOLE='0'), ['signature', *QUERIES, 'group-admin'] + common[4:])

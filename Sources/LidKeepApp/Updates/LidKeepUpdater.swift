@@ -23,12 +23,55 @@ final class LidKeepUpdater: NSObject, ObservableObject, SPUUpdaterDelegate {
         var desktopCard: Display? { isDismissed ? nil : display }
     }
 
+    enum Stage: String {
+        case checking, downloading, verifying, preparing, installing
+
+        var progress: String {
+            switch self {
+            case .checking: "正在检查…"
+            case .downloading: "正在下载…"
+            case .verifying: "正在验证…"
+            case .preparing: "正在准备…"
+            case .installing: "正在安装…"
+            }
+        }
+
+        var failure: String {
+            switch self {
+            case .checking: "暂时无法检查更新"
+            case .downloading: "更新下载失败"
+            case .verifying: "更新验证失败"
+            case .preparing: "未能准备更新"
+            case .installing: "安装更新失败"
+            }
+        }
+
+        // A helper can fail before it acknowledges the archive. Sparkle's
+        // installation error alone does not mean the app was being replaced.
+        func failedStage(for code: SUError?) -> Stage {
+            switch code {
+            case .appcastError, .appcastParseError: .checking
+            case .downloadError, .temporaryDirectoryError: .downloading
+            case .signatureError, .validationError, .notValidUpdateError, .downgradeError: .verifying
+            case .unarchivingError, .missingInstallerToolError: .preparing
+            case .installationError, .agentInvalidationError: self == .installing ? .installing : .preparing
+            case .fileCopyFailure, .authenticationFailure, .relaunchError, .installationWriteNoPermissionError:
+                .installing
+            default: self
+            }
+        }
+    }
+
     private enum State {
-        case idle, checking, latest, unavailable
+        case idle, latest
+        case working(Stage)
+        case failed(Stage)
         case ready(ReadyUpdate)
     }
 
     @Published private var state = State.idle
+    private(set) var diagnosticText: String?
+    private(set) var relaunchBuild: String?
     private let source: Source?
     private let reserveRestart: () -> Bool
     private let releaseRestart: () -> Void
@@ -49,16 +92,21 @@ final class LidKeepUpdater: NSObject, ObservableObject, SPUUpdaterDelegate {
     }
 
     var isChecking: Bool {
-        if case .checking = state { return true }
+        if case .working = state { return true }
         return false
+    }
+
+    var checkButtonTitle: String {
+        if case .failed = state { return "重试" }
+        return "检查更新"
     }
 
     var checkStatus: String? {
         switch state {
         case .idle, .ready: nil
-        case .checking: "正在检查…"
+        case .working(let stage): stage.progress
+        case .failed(let stage): stage.failure
         case .latest: "已是最新版"
-        case .unavailable: "暂时无法检查更新"
         }
     }
 
@@ -71,13 +119,13 @@ final class LidKeepUpdater: NSObject, ObservableObject, SPUUpdaterDelegate {
             try updater.start()
             self.updater = updater
         } catch {
-            logger.error("Unable to start updater: \(error.localizedDescription, privacy: .public)")
+            recordFailure(.checking, error: error as NSError)
         }
     }
 
     func checkForUpdates() {
         guard let updater, readyUpdate == nil, !isChecking, !updater.sessionInProgress else { return }
-        state = .checking
+        state = .working(.checking)
         updater.checkForUpdatesInBackground()
     }
 
@@ -92,6 +140,7 @@ final class LidKeepUpdater: NSObject, ObservableObject, SPUUpdaterDelegate {
     }
 
     func restartCancelled() {
+        relaunchBuild = nil
         releaseRestart()
     }
 
@@ -108,17 +157,70 @@ final class LidKeepUpdater: NSObject, ObservableObject, SPUUpdaterDelegate {
         state = .ready(update)
     }
 
+    private func recordFailure(_ stage: Stage, error: NSError) {
+        // Keep paths, URLs and server-provided descriptions out of diagnostics.
+        let code = "\(error.domain) \(error.code)"
+        diagnosticText = "最近更新错误：\(stage.failure)（\(code)）"
+        logger.error("Update failed stage=\(stage.rawValue, privacy: .public) error=\(code, privacy: .public)")
+    }
+
     func finishUpdateSession(error: Error? = nil) {
-        if readyUpdate != nil { restartCancelled() }
-        guard isChecking else {
+        let stage: Stage
+        switch state {
+        case .working(let current): stage = current
+        case .ready:
+            restartCancelled()
+            stage = .installing
+        default: stage = .checking
+        }
+        guard let error = error as NSError? else {
             state = .idle
             return
         }
-        let reason = (error as NSError?)?.userInfo[SPUNoUpdateFoundReasonKey] as? NSNumber
-        switch reason.flatMap({ SPUNoUpdateFoundReason(rawValue: $0.int32Value) }) {
-        case .onLatestVersion, .onNewerThanLatestVersion: state = .latest
-        default: state = .unavailable
+        let code = error.sparkleCode
+        if code == .installationCanceledError || code == .installationAuthorizeLaterError {
+            state = .idle
+            return
         }
+        if code == .noUpdateError, let reason = error.userInfo[SPUNoUpdateFoundReasonKey] as? NSNumber,
+            let result = SPUNoUpdateFoundReason(rawValue: reason.int32Value),
+            result == .onLatestVersion || result == .onNewerThanLatestVersion
+        {
+            state = isChecking ? .latest : .idle
+            return
+        }
+        // The installer and its XPC bridge can each wrap the original Sparkle failure.
+        var cause = error
+        while cause.sparkleCode == .installationError,
+            let underlying = cause.userInfo[NSUnderlyingErrorKey] as? NSError, underlying.sparkleCode != nil
+        {
+            cause = underlying
+        }
+        let failed = stage.failedStage(for: cause.sparkleCode)
+        recordFailure(failed, error: cause)
+        // A scheduled feed check should not change the user's About page.
+        state = isChecking || readyUpdate != nil ? .failed(failed) : .idle
+    }
+
+    func updater(_ updater: SPUUpdater, willDownloadUpdate item: SUAppcastItem, with request: NSMutableURLRequest) {
+        state = .working(.downloading)
+    }
+
+    func updater(_ updater: SPUUpdater, didDownloadUpdate item: SUAppcastItem) {
+        state = .working(.verifying)
+    }
+
+    func updater(_ updater: SPUUpdater, didExtractUpdate item: SUAppcastItem) {
+        state = .working(.preparing)
+    }
+
+    func updater(_ updater: SPUUpdater, willInstallUpdate item: SUAppcastItem) {
+        // Keep the prepared handler available if macOS cancels termination.
+        if readyUpdate == nil { state = .working(.installing) }
+    }
+
+    func updaterWillRelaunchApplication(_ updater: SPUUpdater) {
+        relaunchBuild = readyUpdate?.display.build
     }
 
     func feedURLString(for updater: SPUUpdater) -> String? {
@@ -148,6 +250,13 @@ final class LidKeepUpdater: NSObject, ObservableObject, SPUUpdaterDelegate {
 
     func updater(_ updater: SPUUpdater, didFinishUpdateCycleFor updateCheck: SPUUpdateCheck, error: Error?) {
         finishUpdateSession(error: error)
+    }
+}
+
+extension NSError {
+    fileprivate var sparkleCode: SUError? {
+        guard domain == SUSparkleErrorDomain, let code = Int32(exactly: code) else { return nil }
+        return SUError(rawValue: code)
     }
 }
 

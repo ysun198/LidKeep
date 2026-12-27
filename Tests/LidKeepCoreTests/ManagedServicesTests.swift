@@ -141,6 +141,42 @@ final class JobRemovalTests: XCTestCase {
         func run() throws { try removal.removeInstallation(whileCurrent: { self.current }, confirmRestored: {}) }
     }
 
+    func testOnlyTimedOutReadsCanBeRepeatedOnce() throws {
+        for result in [Int32(113), 0, 5, nil] {
+            var observer = Fixture().removal
+            var reads = 0
+            observer.query = { job in
+                guard job == .engine else { return 0 }
+                reads += 1
+                guard reads > 1, let result else { throw ManagedServices.LaunchctlTimeout() }
+                return result
+            }
+            let route = try? observer.route(for: .uninstall) { _ in false }
+            XCTAssertEqual(reads, 2)
+            XCTAssertEqual(route, result == 113 ? .recovery : (result == 0 ? .engine : nil))
+        }
+        var removal = Fixture().removal
+        var reads = 0
+        removal.query = { _ in
+            reads += 1
+            return 5
+        }
+        XCTAssertThrowsError(try removal.route(for: .stop))
+        XCTAssertEqual(reads, 1)
+    }
+
+    func testTimedOutBootoutCannotBeReplayedOrAuthorizeDeletion() {
+        let f = Fixture()
+        var removal = f.removal
+        removal.bootOut = { job in
+            f.actions.append("stop \(job)")
+            throw ManagedServices.LaunchctlTimeout()
+        }
+        XCTAssertThrowsError(try removal.removeInstallation(whileCurrent: { true }, confirmRestored: {}))
+        XCTAssertEqual(f.actions, ["stop engine"])
+        XCTAssertEqual(f.files, [.engine: .owned, .recovery: .owned])
+    }
+
     func testOnlyObservedAbsenceOfBothJobsConfirmsRemoval() {
         let fixture = Fixture()
         fixture.files = [.engine: .absent, .recovery: .absent]

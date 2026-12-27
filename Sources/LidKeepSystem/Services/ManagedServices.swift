@@ -114,6 +114,10 @@ public struct ManagedServices: Sendable {
         try launchctlStatus(["kill", "SIGTERM", Job.engine.target])
     }
 
+    struct LaunchctlTimeout: LocalizedError {
+        var errorDescription: String? { "后台服务操作超时。" }
+    }
+
     @discardableResult static func launchctlStatus(_ arguments: [String]) throws -> Int32 {
         let task = Process()
         task.executableURL = URL(fileURLWithPath: "/bin/launchctl")
@@ -125,7 +129,7 @@ public struct ManagedServices: Sendable {
         while task.isRunning && ContinuousClock.now < deadline { Thread.sleep(forTimeInterval: 0.01) }
         if task.isRunning {
             task.terminate()
-            throw ServiceError("后台服务查询超时。")
+            throw LaunchctlTimeout()
         }
         guard task.terminationReason == .exit else { throw ServiceError("无法确认后台服务状态。") }
         return task.terminationStatus

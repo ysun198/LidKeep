@@ -2,7 +2,7 @@
 set -eu
 
 [ "${3:-}" = / ] || exit 1
-. "$(/usr/bin/dirname "$0")/verify-jobs"
+. "${0%/*}/verify-jobs"
 app=/Applications/LidKeep.app
 console_uid=$(/usr/bin/stat -f %u /dev/console)
 verify_payload() {
@@ -41,9 +41,13 @@ registered "$engine" || exit 1
 registered "$recovery_job" || exit 1
 require_restored
 
-# The interactive wizard starts the App. Command-line callers own relaunch.
+# Let the wizard open Settings only after the idle installation check.
+# Command-line and unattended installs leave launching to their caller.
 if [ -z "${COMMAND_LINE_INSTALL:-}" ] && [ "$console_uid" -ne 0 ]; then
-    /bin/launchctl asuser "$console_uid" /usr/bin/sudo -H -u "#$console_uid" /usr/bin/open -n "$app"
-    /bin/launchctl asuser "$console_uid" /usr/bin/sudo -H -u "#$console_uid" \
-        "$app/Contents/MacOS/LidKeep" --verify-installation
+    as_user() {
+        /bin/launchctl asuser "$console_uid" /usr/bin/sudo -H -u "#$console_uid" "$@"
+    }
+    as_user /usr/bin/open -g -n "$app" --args --background
+    as_user "$app/Contents/MacOS/LidKeep" --verify-installation
+    as_user /usr/bin/open "$app"
 fi

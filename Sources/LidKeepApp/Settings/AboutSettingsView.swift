@@ -36,7 +36,7 @@ struct AboutSettingsView: View {
                                     .disabled(!state.isIdleForUpdate)
                             } else {
                                 if let status = updater.checkStatus { Text(status).foregroundStyle(.secondary) }
-                                Button("检查更新") { updater.checkForUpdates() }
+                                Button(updater.checkButtonTitle) { updater.checkForUpdates() }
                                     .disabled(updater.isChecking)
                                     .accessibilityIdentifier("checkForUpdatesButton")
                             }
@@ -102,7 +102,7 @@ struct AboutSettingsView: View {
     }
 
     private func copyDiagnostics() {
-        guard state.copyDiagnostics() else { return }
+        guard state.copyDiagnostics(update: updater.diagnosticText) else { return }
         copiedDiagnostics = true
         copyFeedbackID = UUID()
     }

@@ -2,7 +2,7 @@
 set -eu
 
 [ "${3:-}" = / ] || exit 1
-. "$(/usr/bin/dirname "$0")/verify-jobs"
+. "${0%/*}/verify-jobs"
 bundle=/Applications/LidKeep.app
 app="$bundle/Contents/MacOS/LidKeep"
 recovery=/Library/LaunchDaemons/com.ysun.lidkeep.recovery.plist
@@ -89,13 +89,7 @@ if [ -x "$app" ]; then
         require_restored
         workers_running || exit 1
         # Last disconnect normally schedules retirement in 0.5 s.
-        remaining=10
-        while :; do
-            [ "$remaining" -gt 0 ] || exit 1
-            /bin/sleep 0.2
-            remaining=$((remaining - 1))
-            workers_running || break
-        done
+        await_clear 2 '旧版服务尚未退出，请稍后重试安装。' workers_running
         [ -x "$app" ] || exit 1
         verify_previous
         require_restored
@@ -113,15 +107,9 @@ remove_job() {
         # bootout can return while the worker is still handling SIGTERM.
         # A concurrent remover can also finish first. Observe, never resubmit.
         /bin/launchctl bootout "$1" || :
-        remaining=100
-        while registered "$1"; do
-            if [ "$remaining" -eq 0 ]; then
-                echo '后台服务尚未退出，请稍后重试安装。' >&2
-                exit 1
-            fi
-            /bin/sleep 0.2
-            remaining=$((remaining - 1))
-        done
+        if registered "$1"; then
+            await_clear 20 '后台服务尚未退出，请稍后重试安装。' registered "$1"
+        fi
     fi
 }
 
