@@ -28,7 +28,7 @@ struct AboutSettingsView: View {
 
                 if state.phase != .reopen && updater.isConfigured {
                     LabeledContent {
-                        HStack(spacing: 8) {
+                        HStack(alignment: .firstTextBaseline) {
                             if let update = updater.readyUpdate?.display {
                                 Text("\(update.version) 已就绪")
                                     .foregroundStyle(.secondary)
@@ -49,7 +49,7 @@ struct AboutSettingsView: View {
                     }
                 }
             } header: {
-                VStack(spacing: 8) {
+                VStack {
                     Image(nsImage: NSApp.applicationIconImage)
                         .resizable()
                         .scaledToFit()

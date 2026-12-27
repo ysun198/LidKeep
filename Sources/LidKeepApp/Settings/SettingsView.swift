@@ -43,6 +43,7 @@ struct SettingsView: View {
             detail
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+        .safeAreaPadding(.top, SettingsWindowMetrics.contentTopInset)
         .background(windowBackground)
         .ignoresSafeArea(.container, edges: .top)
         .onReceive(presentation.$focusRequest, perform: routeFocus)
@@ -59,7 +60,7 @@ struct SettingsView: View {
         .focused($focus, equals: .navigation)
         .frame(width: SettingsWindowMetrics.sidebarWidth)
         .frame(maxHeight: .infinity)
-        .padding(.top, SettingsWindowMetrics.sidebarTopInset)
+        .padding(.top)
         .background(windowBackground)
     }
 
@@ -90,13 +91,12 @@ struct SettingsView: View {
         }
         .formStyle(.grouped)
         .scrollContentBackground(.hidden)
-        .contentMargins(.top, SettingsWindowMetrics.detailTopInset, for: .scrollContent)
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
         .background(windowBackground)
     }
 
     private var setupRow: some View {
-        HStack(spacing: 12) {
+        HStack {
             SettingsRowLabel(systemImage: "exclamationmark.triangle", title: setupDetail)
                 .foregroundStyle(.secondary)
                 .frame(maxWidth: .infinity, alignment: .leading)

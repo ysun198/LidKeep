@@ -96,7 +96,7 @@ struct AutomaticStopSettings: View {
                 }
 
                 LabeledContent {
-                    HStack(spacing: 8) {
+                    HStack(alignment: .firstTextBaseline) {
                         CountdownMinutesField(text: text, focus: focus)
                             .onSubmit { edits.commitCountdown(to: state) }
                             .onExitCommand { edits.cancelCountdown() }
@@ -125,13 +125,13 @@ struct AutomaticStopSettings: View {
                 .accessibilityIdentifier("batteryBehaviorPicker")
 
                 if state.options.allowsBattery {
-                    HStack(spacing: 12) {
+                    HStack {
                         SettingsRowLabel(systemImage: "battery.50percent", title: "停止电量")
-                        Spacer(minLength: 12)
+                        Spacer()
                         batterySlider
                         Text("\(previewPercent)%")
                             .monospacedDigit()
-                            .frame(minWidth: 36, alignment: .trailing)
+                            .fixedSize()
                             .accessibilityHidden(true)
                     }
                 }

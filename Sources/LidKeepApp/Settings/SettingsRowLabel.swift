@@ -1,22 +1,21 @@
 import SwiftUI
 
 struct SettingsRowLabel: View {
-    static let iconColumnWidth: CGFloat = 20
-    static let labelSpacing: CGFloat = 12
+    // Size every symbol column from the same system row, including multi-line notices.
+    @Environment(\.defaultMinListRowHeight) private var rowHeight
 
     let systemImage: String
     let title: String
 
     var body: some View {
-        HStack(alignment: .center, spacing: Self.labelSpacing) {
+        HStack(alignment: .firstTextBaseline) {
             Image(systemName: systemImage)
-                .font(.system(size: 16))
+                .imageScale(.large)
                 .foregroundStyle(.secondary)
-                .frame(width: Self.iconColumnWidth, height: Self.iconColumnWidth)
+                .frame(width: rowHeight)
                 .accessibilityHidden(true)
-
             Text(title)
         }
-        .padding(.vertical, 1)
+        .frame(minHeight: rowHeight)
     }
 }

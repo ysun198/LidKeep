@@ -38,7 +38,7 @@ struct GeneralSettingsView: View {
                 .shortcutValidation(GlobalShortcutController.validate)
                 .keyboardShortcutsConflictPolicy(.init(systemShortcut: .block))
                 .controlSize(.small)
-                .frame(width: 160)
+                .fixedSize()
                 .accessibilityLabel("开启或关闭合盖运行的全局快捷键")
                 .accessibilityIdentifier("toggleGlobalShortcutRecorder")
             } label: {
@@ -46,9 +46,9 @@ struct GeneralSettingsView: View {
             }
 
             if let issue = shortcuts.registrationIssue {
-                HStack(alignment: .center, spacing: 12) {
+                HStack {
                     SettingsRowLabel(systemImage: "exclamationmark.triangle", title: issue)
-                    Spacer(minLength: 12)
+                    Spacer()
                     Button("重试", action: shortcuts.retryRegistration)
                         .controlSize(.small)
                 }

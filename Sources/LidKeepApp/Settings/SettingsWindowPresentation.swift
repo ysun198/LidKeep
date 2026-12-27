@@ -9,8 +9,7 @@ enum SettingsFocus: Hashable {
 enum SettingsWindowMetrics {
     static let windowSize = NSSize(width: 740, height: 460)
     static let sidebarWidth: CGFloat = 200
-    static let sidebarTopInset: CGFloat = 42
-    static let detailTopInset: CGFloat = 20
+    static let contentTopInset: CGFloat = 20
 }
 
 /// Settings are created lazily by an explicit user action.
