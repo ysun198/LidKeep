@@ -153,8 +153,13 @@ class ReleaseTests(unittest.TestCase):
 
     def test_retry_after_feed_failure_keeps_the_published_installation(self):
         self.update.side_effect = TimeoutError('feed')
-        with self.assertRaises(TimeoutError):
-            flow.release(self.version, '')
+        with patch.object(flow, 'prune_installers') as prune, patch.object(
+            flow.installer.release_files, 'prune_previous'
+        ) as local:
+            with self.assertRaises(TimeoutError):
+                flow.release(self.version, '')
+            prune.assert_not_called()
+            local.assert_not_called()
         self.base = self.remote_commit(self.tag)
         self.assertEqual(self.remote_commit('main'), self.base)
         self.update.reset_mock(side_effect=True)
@@ -163,3 +168,61 @@ class ReleaseTests(unittest.TestCase):
         self.assertEqual(len(self.releases), 1)
         self.assertEqual(flow.git('rev-parse', 'HEAD'), self.base)
         self.assertEqual(self.commands.call_count, 2)
+
+
+class RetentionTests(unittest.TestCase):
+    def test_only_old_installer_releases_are_removed_and_source_tags_survive(self):
+        current = Path('LidKeep-0.34.2-199-arm64.pkg')
+
+        def release(build, **overrides):
+            name = f'LidKeep-0.34.1-{build}-arm64.pkg'
+            return dict(id=build, tag_name=f'installer-0.34.1-{build}', draft=False, prerelease=False,
+                        assets=[dict(name=name), dict(name=name + '.sha256')]) | overrides
+
+        releases = [release(198), release(199), release(200), release(197, draft=True),
+                    release(196, prerelease=True), release(195, immutable=True), release(194, tag_name='beta')]
+        custom = release(193)
+        custom['assets'].append(dict(name='notes.pdf'))
+        releases.append(custom)
+        with patch.object(flow, 'installer_releases', return_value=releases), patch.object(flow.updates, 'gh') as gh:
+            gh.return_value = json.dumps({'tag_name': 'installer-0.34.3-200'})
+            with self.assertRaisesRegex(ValueError, '最新版本已变化'):
+                flow.prune_installers(current)
+            self.assertEqual(gh.call_count, 1)
+            gh.reset_mock()
+            gh.return_value = json.dumps({'tag_name': flow.release_tag(current.stem)})
+            flow.prune_installers(current)
+            self.assertEqual(gh.call_count, 2)
+            gh.assert_called_with('api', flow.API + '/releases/198', '--method', 'DELETE')
+
+    def test_local_pruning_leaves_pending_current_and_unrelated_files(self):
+        files = flow.installer.release_files
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+
+            def package(build, status='Accepted'):
+                p = root / f'LidKeep-0.34.0-{build}-arm64.pkg'
+                p.touch()
+                digest = flow.file_sha256(p)
+                record = dict(version='0.34.0', build=str(build), app_archive_sha256=digest,
+                              **dict.fromkeys(files.DELIVERY_KEYS, 'ok'))
+                p.with_suffix('.build.json').write_text(json.dumps(record))
+                ticket = dict(status=status, input_sha256='ok', output_sha256=digest)
+                p.with_suffix('.pkg.notary.json').write_text(json.dumps(ticket))
+                return p
+
+            old, pending, current, newer = map(package, range(197, 201))
+            unfinished = package(196, 'In Progress')
+            changed = package(195)
+            changed.write_bytes(b'replaced')
+            interrupted = package(194)
+            interrupted.unlink()
+            files.pending(pending).mkdir()
+            notes = old.with_suffix('.notes')
+            notes.touch()
+            old.with_suffix('.app.zip').touch()
+            files.prune_previous(current)
+            files.prune_previous(current)
+            self.assertFalse(old.exists() or old.with_suffix('.app.zip').exists() or old.with_suffix('.build.json').exists())
+            self.assertFalse(interrupted.with_suffix('.build.json').exists())
+            self.assertTrue(all(p.exists() for p in (pending, current, newer, notes, unfinished, changed)))

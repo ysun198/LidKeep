@@ -18,7 +18,7 @@ sys.dont_write_bytecode = True
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'packaging'))
 import publish_github_updates as updates
 import release_installer as installer
-from bundle_layout import PROJECT, release_stem
+from bundle_layout import ARCHITECTURE, PROJECT, older_release, release_stem
 from export_source import source_commit, source_files
 from source_notice import SOURCE_REPOSITORY, release_asset_base, release_tag, source_url
 from sync_release_links import updated_documents
@@ -119,6 +119,34 @@ def release_notes(package, notes):
     ]))
 
 
+def installer_releases():
+    pages = json.loads(updates.gh('api', API + '/releases', '--paginate', '--slurp'))
+    return [release for page in pages for release in page]
+
+
+def obsolete_installers(releases, current):
+    for release in releases:
+        tag = release['tag_name']
+        if not tag.startswith('installer-') or release['draft'] or release['prerelease'] or release.get('immutable'):
+            continue
+        stem = f"LidKeep-{tag.removeprefix('installer-')}-{ARCHITECTURE}"
+        attachments = {asset['name'] for asset in release['assets']}
+        if older_release(stem, current) and attachments == {stem + '.pkg', stem + '.pkg.sha256'}:
+            yield release
+
+
+def prune_installers(package):
+    obsolete = list(obsolete_installers(installer_releases(), package.stem))
+    if obsolete:
+        latest = json.loads(updates.gh('api', API + '/releases/latest'))
+        if latest['tag_name'] != release_tag(package.stem):
+            raise ValueError('GitHub 最新版本已变化，保留旧安装包。')
+    for release in obsolete:
+        # Deleting a GitHub release leaves its source tag intact.
+        updates.gh('api', f"{API}/releases/{release['id']}", '--method', 'DELETE')
+        print('Removed old installer:', release['tag_name'])
+
+
 def publish_installer(package, commit, body):
     tag = release_tag(package.stem)
     checksum = package.with_suffix('.pkg.sha256')
@@ -136,8 +164,7 @@ def publish_installer(package, commit, body):
 
     # The list endpoint includes drafts, so a retry never creates a second one.
     releases = API + '/releases'
-    pages = json.loads(updates.gh('api', releases, '--paginate', '--slurp'))
-    existing = [r for page in pages for r in page if r['tag_name'] == tag]
+    existing = [r for r in installer_releases() if r['tag_name'] == tag]
     if existing:
         release, = existing
         if release['prerelease'] or (release['body'] or '').replace('\r\n', '\n').strip() != body.strip():
@@ -181,6 +208,8 @@ def release(version, notes, *, dry_run=False):
     if git('ls-remote', 'origin', 'refs/heads/main').split()[0] != commit:
         raise ValueError('远端 main 与发行提交不一致。')
     updates.main()
+    prune_installers(package)
+    installer.release_files.prune_previous(package)
 
 
 if __name__ == '__main__':

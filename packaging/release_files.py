@@ -9,8 +9,9 @@ import tempfile
 
 import notarization
 from atomic_directory import install_directory
+from bundle_layout import older_release, release_stem
 from release_candidate import APP_OUTPUTS, INSTALLER_OUTPUTS, DELIVERY_KEYS, release_record
-from validation import file_sha256, write_receipt
+from validation import file_sha256, read_receipt, write_receipt
 
 
 # A flat release directory is part of the maintainer's interface. The durable
@@ -24,6 +25,39 @@ def batch(record):
 
 def pending(target):
     return target.parent / ('.' + target.stem + '.pending')
+
+
+def prune_previous(target):
+    """Remove completed outputs only. Keep the record until the last unlink for retries."""
+    for record in target.parent.glob('*.build.json'):
+        stem = record.name.removesuffix('.build.json')
+        if not older_release(stem, target.stem) or record.is_symlink():
+            continue
+        package = record.with_name(stem + '.pkg')
+        if pending(package).exists():
+            continue
+        receipt = read_receipt(record)
+        info = dict(CFBundleShortVersionString=receipt.get('version'), CFBundleVersion=receipt.get('build'))
+        if not DELIVERY_KEYS.issubset(receipt) or release_stem(info) != stem:
+            continue
+        # The distributed PKG includes the stapled ticket, so its hash comes from notarization.
+        outputs = {package.with_suffix(ext): receipt.get(key) for ext, key in (APP_OUTPUTS | INSTALLER_OUTPUTS).items()}
+        if package.exists():
+            ticket = package.with_suffix('.pkg.notary.json')
+            if not ticket.is_file():
+                continue
+            approval = read_receipt(ticket)
+            if approval.get('status') != 'Accepted' or approval.get('input_sha256') != receipt['pkg_input_sha256']:
+                continue
+            outputs[package] = approval.get('output_sha256')
+        if any(path.is_symlink() or (path.exists() and file_sha256(path) != digest) for path, digest in outputs.items()):
+            continue
+        for path in outputs:
+            for extra in ('', '.sha256'):
+                path.with_name(path.name + extra).unlink(missing_ok=True)
+        for extension in ('.app.zip.notary.json', '.pkg.notary.json'):
+            package.with_suffix(extension).unlink(missing_ok=True)
+        record.unlink()
 
 
 def require_vacant(target, outputs):

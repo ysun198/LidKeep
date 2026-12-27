@@ -16,7 +16,7 @@ from urllib.parse import quote
 import xml.etree.ElementTree as ET
 
 from generate_update_feed import prepare_update, signed_archives, write_feed
-from bundle_layout import PROJECT, release_stem
+from bundle_layout import PROJECT, older_release, release_stem
 from export_source import source_commit, source_files, verify_github_archive
 from source_notice import SOURCE_REPOSITORY, release_tag, source_url
 from update_source import APPCAST_URL, ASSET_TAG, ASSET_URL_PREFIX, FEED_FILE, REPOSITORY
@@ -96,13 +96,15 @@ def ensure_asset(api, identifier, path, expected, asset, content_type):
 
 
 def publish_archive(archive, referenced):
+    if referenced != {archive.name}:
+        raise ValueError('更新清单只能引用当前 ZIP。')
     identifier = release_id()
     assets = release_assets(identifier)
-    if referenced - {archive.name} - assets.keys():
-        raise ValueError('GitHub 缺少更新清单引用的历史 ZIP。')
     expected = file_sha256(archive)
     ensure_asset(API, identifier, archive, expected, assets.get(archive.name), 'application/zip')
     wait_for_download(ASSET_URL_PREFIX + quote(archive.name), expected)
+    return [asset for name, asset in assets.items()
+            if name.endswith('.zip') and older_release(name[:-4], archive.stem)]
 
 
 def commit_feed(contents, sha):
@@ -130,20 +132,29 @@ def require_published_source(stage, archive, expected_commit):
     verify_github_archive(source, files)
 
 
+def publish_feed(stage, tool, archive, item):
+    repo = json.loads(gh('api', API))
+    if repo['visibility'] != 'public' or repo['default_branch'] != 'main':
+        raise ValueError('LidKeep 的更新仓库需要提供公开的 main 更新清单。')
+    sha, previous = remote_feed()
+    feed = write_feed(stage, tool, item, previous)
+    obsolete = publish_archive(archive, set(signed_archives(ET.parse(feed))))
+    contents = feed.read_bytes()
+    if contents != previous:
+        commit_feed(contents, sha)
+    wait_for_download(APPCAST_URL, hashlib.sha256(contents).hexdigest())
+    # A retry inventories the assets again, even if the feed was already committed.
+    if obsolete and remote_feed()[1] != contents:
+        raise ValueError('线上更新清单已变化，保留旧 ZIP。')
+    for asset in obsolete:
+        gh('api', f"{API}/releases/assets/{asset['id']}", '--method', 'DELETE')
+        print('Removed old update:', asset['name'])
+
+
 def main():
     with tempfile.TemporaryDirectory(prefix='lidkeep-update-publish-') as directory:
         stage = Path(directory)
         tool, archive, item, commit = prepare_update(stage, reviewed=True)
         require_published_source(stage, archive, commit)
-        repo = json.loads(gh('api', API))
-        if repo['visibility'] != 'public' or repo['default_branch'] != 'main':
-            raise ValueError('LidKeep 的更新仓库需要提供公开的 main 更新清单。')
-        sha, previous = remote_feed()
-        feed = write_feed(stage, tool, item, previous)
-        referenced = set(signed_archives(ET.parse(feed)))
-        publish_archive(archive, referenced)
-        contents = feed.read_bytes()
-        if contents != previous:
-            commit_feed(contents, sha)
-        wait_for_download(APPCAST_URL, hashlib.sha256(contents).hexdigest())
+        publish_feed(stage, tool, archive, item)
     print('LIDKEEP_UPDATE_PUBLISHED', APPCAST_URL)

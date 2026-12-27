@@ -440,7 +440,7 @@ class PackageTests(unittest.TestCase):
             ), patch.object(publish, 'gh') as gh, patch.object(publish, 'wait_for_download') as wait:
                 with self.assertRaisesRegex(ValueError, '同名'):
                     publish.publish_archive(archive, {archive.name})
-                with self.assertRaisesRegex(ValueError, '历史'):
+                with self.assertRaisesRegex(ValueError, '只能引用当前'):
                     publish.publish_archive(archive, {archive.name, 'previous.zip'})
             gh.assert_not_called()
             wait.assert_not_called()
@@ -464,7 +464,7 @@ class PackageTests(unittest.TestCase):
         )), patch.object(publish, 'remote_feed', return_value=('prior-sha', b'prior feed')), patch.object(
             publish, 'prepare_update', return_value=('tool', Path(archive_name), 'item', 'a' * 40)
         ), patch.object(publish, 'write_feed', side_effect=write_feed
-        ), patch.object(publish, 'require_published_source') as source, patch.object(publish, 'publish_archive') as archive, patch.object(
+        ), patch.object(publish, 'require_published_source') as source, patch.object(publish, 'publish_archive', return_value=[]) as archive, patch.object(
             publish, 'commit_feed'
         ) as commit, patch.object(publish, 'wait_for_download') as wait, patch.object(publish, 'print', create=True):
             operations = Mock()
@@ -535,6 +535,60 @@ class PackageTests(unittest.TestCase):
             )
             wait.assert_called_once_with(ASSET_URL_PREFIX + archive.name, checksum)
 
+    def test_only_older_named_update_archives_are_retired(self):
+        with tempfile.TemporaryDirectory() as directory:
+            archive = Path(directory) / 'LidKeep-0.34.2-199-arm64.zip'
+            archive.write_bytes(b'current')
+            names = ['LidKeep-0.34.1-198-arm64.zip', 'LidKeep-0.34.3-200-arm64.zip',
+                     'LidKeep-0.33.0-194-x86_64.zip', 'other.zip', 'LidKeep-0.34.1-198-arm64.app.zip']
+            assets = {name: dict(name=name) for name in names}
+            assets[archive.name] = dict(name=archive.name, state='uploaded', digest='sha256:' + file_sha256(archive))
+            with patch.object(publish, 'release_id', return_value=1), patch.object(
+                publish, 'release_assets', return_value=assets
+            ), patch.object(publish, 'gh') as gh, patch.object(publish, 'wait_for_download'):
+                self.assertEqual(publish.publish_archive(archive, {archive.name}), [assets[names[0]]])
+                gh.assert_not_called()
+
+    def test_update_cleanup_requires_public_feed_and_resumes_after_interruption(self):
+        archive = Path('LidKeep-0.34.2-199-arm64.zip')
+        old = [dict(id=5, name='previous.zip'), dict(id=6, name='older.zip')]
+        with tempfile.TemporaryDirectory() as directory, patch.object(
+            publish, 'remote_feed'
+        ) as remote, patch.object(publish, 'gh') as gh, patch.object(
+            publish, 'publish_archive', return_value=old
+        ) as inventory, patch.object(publish, 'write_feed') as write, patch.object(
+            publish, 'wait_for_download'
+        ) as wait, patch.object(publish, 'commit_feed') as commit:
+            stage = Path(directory)
+            path = stage / 'appcast.xml'
+            data = (f'<rss xmlns:sparkle="{feed.SPARKLE_NS}"><channel><item>'
+                    f'<enclosure url="{ASSET_URL_PREFIX}{archive.name}" sparkle:edSignature="key"/>'
+                    '</item></channel></rss>').encode()
+            path.write_bytes(data)
+            write.return_value = path
+            repo = json.dumps(dict(visibility='public', default_branch='main'))
+            gh.return_value = repo
+            remote.return_value = ('current', data)
+            wait.side_effect = TimeoutError('CDN')
+            with self.assertRaises(TimeoutError):
+                publish.publish_feed(stage, 'tool', archive, 'item')
+            gh.assert_called_once_with('api', publish.API)
+            wait.side_effect = None
+            remote.side_effect = [('current', data), ('newer', b'changed')]
+            with self.assertRaisesRegex(ValueError, '清单已变化'):
+                publish.publish_feed(stage, 'tool', archive, 'item')
+            self.assertEqual(gh.call_count, 2)
+            remote.side_effect = None
+            gh.side_effect = [repo, '', TimeoutError('second delete')]
+            with self.assertRaises(TimeoutError):
+                publish.publish_feed(stage, 'tool', archive, 'item')
+            inventory.return_value = old[1:]
+            gh.reset_mock(side_effect=True)
+            publish.publish_feed(stage, 'tool', archive, 'item')
+            self.assertEqual(gh.call_args_list, [call('api', publish.API),
+                             call('api', publish.API + '/releases/assets/6', '--method', 'DELETE')])
+            commit.assert_not_called()
+
     def test_development_cleanup_preserves_mixed_owner_installed_bundle(self):
         with tempfile.TemporaryDirectory() as directory:
             backup = Path(directory) / 'LidKeep.app'
@@ -563,14 +617,19 @@ class PackageTests(unittest.TestCase):
             ET.SubElement(entry, 'title').text = title
             return entry
 
-        self.assertTrue(feed.add_release(tree, item(180, 'LidKeep 0.32.4')))
-        self.assertFalse(feed.add_release(tree, item(180, 'LidKeep 0.32.4')))
+        self.assertTrue(feed.set_release(tree, item(180, 'LidKeep 0.32.4')))
+        self.assertFalse(feed.set_release(tree, item(180, 'LidKeep 0.32.4')))
         for build in (180, 179):
             with self.assertRaises(ValueError):
-                feed.add_release(tree, item(build, 'Different content'))
-        self.assertTrue(feed.add_release(tree, item(181, 'LidKeep 0.32.5')))
+                feed.set_release(tree, item(build, 'Different content'))
+        self.assertTrue(feed.set_release(tree, item(181, 'LidKeep 0.32.5')))
+        self.assertEqual(len(tree.findall('./channel/item')), 1)
+        # A multi-version feed can be compacted without changing the published build.
+        tree.find('channel').append(item(180, 'LidKeep 0.32.4'))
+        self.assertTrue(feed.set_release(tree, item(181, 'LidKeep 0.32.5')))
         self.assertEqual([entry.findtext(f'{{{feed.SPARKLE_NS}}}version')
-                          for entry in tree.findall('./channel/item')], ['181', '180'])
+                          for entry in tree.findall('./channel/item')], ['181'])
+        self.assertFalse(feed.set_release(tree, item(181, 'LidKeep 0.32.5')))
 
 
 if __name__ == '__main__':

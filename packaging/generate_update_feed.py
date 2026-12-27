@@ -92,7 +92,7 @@ def same_release(first, second):
     return canonical(first) == canonical(second)
 
 
-def add_release(tree, item):
+def set_release(tree, item):
     channel = tree.getroot().find('channel')
     if channel is None:
         raise ValueError('更新清单缺少 channel。')
@@ -102,10 +102,12 @@ def add_release(tree, item):
     if builds != sorted(set(builds), reverse=True):
         raise ValueError('更新清单的构建号必须递减且唯一。')
     if entries and int(item.findtext(key)) <= builds[0]:
-        # Reuse the same signed bytes on an exact retry.
-        if same_release(entries[0], item):
-            return False
-        raise ValueError('更新清单已使用此构建号，请递增后重新发行。')
+        if not same_release(entries[0], item):
+            raise ValueError('更新清单已使用此构建号，请递增后重新发行。')
+        if len(entries) == 1:
+            return False  # Exact retry: keep the original signed bytes.
+    for old in entries:
+        channel.remove(old)
     channel.insert(0, item)
     return True
 
@@ -144,7 +146,7 @@ def prepare_update(stage, *, reviewed=False):
 def write_feed(stage, tool, item, previous):
     feed = stage / FEED_FILE
     tree = read_history(feed, tool, previous)
-    if add_release(tree, item):
+    if set_release(tree, item):
         tree.write(feed, encoding='utf-8', xml_declaration=True)
         subprocess.run([str(tool), '--account', 'ed25519', str(feed)], check=True)
     subprocess.run([str(tool), '--verify', str(feed)], check=True)
