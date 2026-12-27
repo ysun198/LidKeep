@@ -14,6 +14,7 @@ import zipfile
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / 'script'))
 import build_community as community
 from app_bundle import binary_dependencies
+import release
 from export_source import source_commit, source_files, verify_github_archive
 from bundle_layout import APP_ICON, IDENTITY_FILE, LEGAL_FILES, MANAGED_KEY, PROJECT, daemon_files, release_stem
 from source_notice import notices, source_url, verify_notices
@@ -125,18 +126,28 @@ class OpenSourceTests(unittest.TestCase):
             (resources / name).write_bytes(data)
 
     def test_swiftpm_dependencies_match_notices_and_upstream_source_links(self):
-        pin, = json.loads((PROJECT / 'Package.resolved').read_bytes())['pins']
+        pins = json.loads((PROJECT / 'Package.resolved').read_bytes())['pins']
         notes = (PROJECT / 'Resources/ThirdPartyNotices.txt').read_text()
         docs = (PROJECT / 'docs/DISTRIBUTION.md').read_text()
-        self.assertEqual(pin['location'], 'https://github.com/sindresorhus/KeyboardShortcuts')
-        self.assertIn('KeyboardShortcuts ' + pin['state']['version'] + '\n' + pin['location']
-                      + '\nRevision: ' + pin['state']['revision'], notes)
-        self.assertIn(pin['location'] + '/tree/' + pin['state']['revision'], docs)
-        sparkle = binary_dependencies(PROJECT)['Sparkle']
+        binary = binary_dependencies(PROJECT)
+        with patch.object(release, 'binary_dependencies', return_value=binary):
+            links = release.dependency_links(PROJECT)
+        for pin in pins:
+            url = pin['location'].removesuffix('.git')
+            revision = pin['state']['revision']
+            self.assertIn(url, notes)
+            self.assertIn(revision, notes)
+            self.assertIn(url + '/tree/' + revision, docs)
+            self.assertTrue(any(url + '/tree/' + revision in link for link in links))
+            if pin['state'].get('version'):
+                self.assertIn(url.rsplit('/', 1)[-1] + ' ' + pin['state']['version'], notes)
+        sparkle = binary['Sparkle']
         self.assertEqual(sparkle, {'version': '2.10.1',
                                   'checksum': '4c2e48a3e50ebcc2c88a58a4c7264a1a99c3c31857ce754357afb9cdb323022a'})
         self.assertIn('Sparkle ' + sparkle['version'] + '\nhttps://github.com/sparkle-project/Sparkle', notes)
-        self.assertIn('https://github.com/sparkle-project/Sparkle/tree/ab7d71291238df6e0492143b120c9b696a35f603', docs)
+        source = 'https://github.com/sparkle-project/Sparkle/tree/ab7d71291238df6e0492143b120c9b696a35f603'
+        self.assertIn(source, docs)
+        self.assertTrue(any(source in link for link in links))
 
     def test_source_export_pins_bytes_modes_and_commit_even_if_version_is_unchanged(self):
         def git(*args):

@@ -330,7 +330,8 @@ class PackageTests(unittest.TestCase):
             root = Path(directory)
             output = root / 'dist/update-feed'
             output.mkdir(parents=True)
-            archive = output / 'LidKeep-1.0-1-arm64.zip'
+            archive = root / 'dist/releases/LidKeep-1.0-1-arm64.zip'
+            archive.parent.mkdir()
             archive.write_bytes(b'reviewed')
             record = dict(archive_update_channel='fixture', pub_date='date', source_commit='b' * 40,
                           update_archive_sha256=file_sha256(archive))
@@ -455,15 +456,13 @@ class PackageTests(unittest.TestCase):
 
         def write_feed(stage, tool, item, previous):
             self.assertEqual(previous, b'prior feed')
-            path = stage / 'appcast.xml'
-            path.write_bytes(document)
-            return path
+            return document
 
         with patch.object(publish, 'gh', return_value=json.dumps(
             {'visibility': 'public', 'default_branch': 'main'}
         )), patch.object(publish, 'remote_feed', return_value=('prior-sha', b'prior feed')), patch.object(
             publish, 'prepare_update', return_value=('tool', Path(archive_name), 'item', 'a' * 40)
-        ), patch.object(publish, 'write_feed', side_effect=write_feed
+        ), patch.object(publish, 'publication_feed', side_effect=write_feed
         ), patch.object(publish, 'require_published_source') as source, patch.object(publish, 'publish_archive', return_value=[]) as archive, patch.object(
             publish, 'commit_feed'
         ) as commit, patch.object(publish, 'wait_for_download') as wait, patch.object(publish, 'print', create=True):
@@ -535,6 +534,41 @@ class PackageTests(unittest.TestCase):
             )
             wait.assert_called_once_with(ASSET_URL_PREFIX + archive.name, checksum)
 
+    def test_shared_source_proof_skips_only_the_download_and_rechecks_remote_tag(self):
+        archive = Path('LidKeep-1.0-1-arm64.zip')
+        commit = 'c' * 40
+        files = [('Resources/Info.plist', plistlib.dumps(dict(CFBundleShortVersionString='1.0', CFBundleVersion='1')), False)]
+        with patch.object(publish, 'source_files', return_value=files), patch.object(
+            publish, 'source_commit', return_value=commit
+        ), patch.object(publish, 'gh', return_value=commit) as remote, patch.object(
+            publish, 'download', return_value=True
+        ) as download, patch.object(publish, 'verify_github_archive') as verify:
+            proof = publish.require_published_source(Path('.'), archive, commit)
+            publish.require_published_source(Path('.'), archive, commit, proof)
+            download.assert_called_once()
+            verify.assert_called_once()
+            self.assertEqual(remote.call_count, 2)
+            remote.return_value = 'a' * 40
+            with self.assertRaisesRegex(ValueError, '源码标签'):
+                publish.require_published_source(Path('.'), archive, commit, proof)
+
+    def test_publication_reuses_signed_bytes_and_rejects_remote_downgrade(self):
+        def document(version):
+            return (f'<rss xmlns:sparkle="{feed.SPARKLE_NS}"><channel><item>'
+                    f'<sparkle:version>{version}</sparkle:version>'
+                    f'<enclosure url="{ASSET_URL_PREFIX}v{version}.zip" sparkle:edSignature="key"/>'
+                    '</item></channel></rss>').encode()
+        with tempfile.TemporaryDirectory() as directory, patch.object(feed.subprocess, 'run') as verify:
+            stage = Path(directory)
+            local = document(2)
+            (stage / 'candidate.xml').write_bytes(local)
+            item = ET.fromstring(local).find('./channel/item')
+            self.assertEqual(feed.publication_feed(stage, 'tool', item, document(1)), local)
+            self.assertEqual(feed.publication_feed(stage, 'tool', item, local), local)
+            with self.assertRaisesRegex(ValueError, '构建号'):
+                feed.publication_feed(stage, 'tool', item, document(3))
+            self.assertTrue(all(c.args[0][1] == '--verify' for c in verify.call_args_list))
+
     def test_only_older_named_update_archives_are_retired(self):
         with tempfile.TemporaryDirectory() as directory:
             archive = Path(directory) / 'LidKeep-0.34.2-199-arm64.zip'
@@ -556,7 +590,7 @@ class PackageTests(unittest.TestCase):
             publish, 'remote_feed'
         ) as remote, patch.object(publish, 'gh') as gh, patch.object(
             publish, 'publish_archive', return_value=old
-        ) as inventory, patch.object(publish, 'write_feed') as write, patch.object(
+        ) as inventory, patch.object(publish, 'publication_feed') as write, patch.object(
             publish, 'wait_for_download'
         ) as wait, patch.object(publish, 'commit_feed') as commit:
             stage = Path(directory)
@@ -564,8 +598,7 @@ class PackageTests(unittest.TestCase):
             data = (f'<rss xmlns:sparkle="{feed.SPARKLE_NS}"><channel><item>'
                     f'<enclosure url="{ASSET_URL_PREFIX}{archive.name}" sparkle:edSignature="key"/>'
                     '</item></channel></rss>').encode()
-            path.write_bytes(data)
-            write.return_value = path
+            write.return_value = data
             repo = json.dumps(dict(visibility='public', default_branch='main'))
             gh.return_value = repo
             remote.return_value = ('current', data)
@@ -580,8 +613,10 @@ class PackageTests(unittest.TestCase):
             self.assertEqual(gh.call_count, 2)
             remote.side_effect = None
             gh.side_effect = [repo, '', TimeoutError('second delete')]
-            with self.assertRaises(TimeoutError):
-                publish.publish_feed(stage, 'tool', archive, 'item')
+            with patch.object(publish, 'print', create=True) as report:
+                self.assertFalse(publish.publish_feed(stage, 'tool', archive, 'item'))
+                self.assertEqual(report.call_args_list[0].args[0], 'LIDKEEP_UPDATE_PUBLISHED')
+                self.assertEqual(report.call_args.args[0], 'LIDKEEP_CLEANUP_PENDING')
             inventory.return_value = old[1:]
             gh.reset_mock(side_effect=True)
             publish.publish_feed(stage, 'tool', archive, 'item')

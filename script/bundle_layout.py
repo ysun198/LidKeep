@@ -30,14 +30,6 @@ def release_stem(info):
     return f"LidKeep-{info['CFBundleShortVersionString']}-{info['CFBundleVersion']}-{ARCHITECTURE}"
 
 
-def older_release(stem, current):
-    """Only versioned LidKeep outputs for this architecture, ordered by Sparkle build."""
-    pattern = rf'LidKeep-[0-9]+\.[0-9]+\.[0-9]+-([0-9]+)-{ARCHITECTURE}'
-    old = re.fullmatch(pattern, stem)
-    new = re.fullmatch(pattern, current)
-    return bool(old and new and int(old[1]) < int(new[1]))
-
-
 def daemon_files(project=PROJECT):
     """The PKG, the Swift executables and the update channel share the exact file bytes."""
     return {role: (project / 'Resources/LaunchDaemons' / f'{OFFICIAL_APP_ID}.{role}.plist').read_bytes()

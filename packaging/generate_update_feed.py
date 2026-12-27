@@ -12,7 +12,6 @@ from urllib.parse import quote, unquote, urlsplit
 import xml.etree.ElementTree as ET
 
 from release_candidate import PROJECT, verified_update
-from release_files import install_directory
 from bundle_layout import sparkle_artifact
 from update_source import ASSET_URL_PREFIX, FEED_FILE
 from validation import file_sha256
@@ -92,7 +91,7 @@ def same_release(first, second):
     return canonical(first) == canonical(second)
 
 
-def set_release(tree, item):
+def check_release(tree, item):
     channel = tree.getroot().find('channel')
     if channel is None:
         raise ValueError('更新清单缺少 channel。')
@@ -106,7 +105,14 @@ def set_release(tree, item):
             raise ValueError('更新清单已使用此构建号，请递增后重新发行。')
         if len(entries) == 1:
             return False  # Exact retry: keep the original signed bytes.
-    for old in entries:
+    return True
+
+
+def set_release(tree, item):
+    if not check_release(tree, item):
+        return False
+    channel = tree.getroot().find('channel')
+    for old in channel.findall('item'):
         channel.remove(old)
     channel.insert(0, item)
     return True
@@ -116,18 +122,18 @@ def prepare_update(stage, *, reviewed=False):
     """Snapshot only this build's ZIP. Publication also requires its reviewed, signed feed."""
     info, record, update = verified_update()
     tool = signing_tool(info)
-    source = update
+    # The only durable archive lives alongside the signed PKG. The uploader
+    # takes a private snapshot so the published bytes cannot change mid-flight.
+    archive = update
     if reviewed:
-        export = PROJECT / 'dist/update-feed'
-        local = export / FEED_FILE
-        if export.is_symlink() or local.is_symlink() or not local.is_file():
+        local = PROJECT / 'dist/update-feed' / FEED_FILE
+        if local.parent.is_symlink() or local.is_symlink() or not local.is_file():
             raise ValueError('请先生成本机签名更新清单。')
         candidate = read_history(stage / 'candidate.xml', tool, local.read_bytes())
-        source = export / update.name
-    if source.is_symlink() or not source.is_file():
-        raise ValueError('缺少当前构建的更新 ZIP。')
-    archive = stage / source.name
-    shutil.copy2(source, archive)
+        if len(candidate.findall('./channel/item')) != 1:
+            raise ValueError('本机更新清单只能包含当前版本。')
+        archive = stage / update.name
+        shutil.copy2(update, archive)
     if file_sha256(archive) != record['update_archive_sha256']:
         raise ValueError('暂存的更新 ZIP 与公证记录不一致。')
 
@@ -153,6 +159,12 @@ def write_feed(stage, tool, item, previous):
     return feed
 
 
+def publication_feed(stage, tool, item, previous):
+    """Use the signed local feed verbatim. Never sign a different feed on upload."""
+    remote = read_history(stage / 'remote.xml', tool, previous)
+    return (stage / 'candidate.xml').read_bytes() if check_release(remote, item) else previous
+
+
 def export_feed():
     output = PROJECT / 'dist/update-feed'
     if output.is_symlink():
@@ -160,13 +172,10 @@ def export_feed():
     previous = output / FEED_FILE
     if previous.is_symlink():
         raise ValueError('更新清单不能是符号链接。')
-    with tempfile.TemporaryDirectory(prefix='.update-feed-', dir=output.parent) as directory:
-        stage = Path(directory) / 'update-feed'
-        stage.mkdir()
+    output.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(prefix='.update-feed-', dir=output) as directory:
+        stage = Path(directory)
         tool, _, item, _ = prepare_update(stage)
-        current = previous.read_bytes() if output.exists() else None
-        write_feed(stage, tool, item, current)
-        # On replacement, the old directory moves into this temporary
-        # workspace in the same operation that makes the new pair visible.
-        install_directory(stage, output, replace=current is not None)
-    print('LIDKEEP_APPCAST_READY', output / FEED_FILE)
+        current = previous.read_bytes() if previous.is_file() else None
+        write_feed(stage, tool, item, current).replace(previous)
+    print('LIDKEEP_APPCAST_READY', previous)

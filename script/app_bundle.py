@@ -30,7 +30,7 @@ from release_signing import verify_publisher, verify_release_app
 from sign_sparkle_framework import sign_sparkle_framework, strip_sparkle_sdk
 from source_notice import notices, verify_notices
 from update_source import APPCAST_URL, validate_update_feed
-from validation import file_sha256, hashes, read_receipt
+from validation import BUILD_TOOLS, file_sha256, hashes, read_receipt
 
 EXECUTABLE = APP / "Contents/MacOS/LidKeep"
 LIBPROC = ctypes.CDLL("/usr/lib/libproc.dylib")
@@ -211,14 +211,14 @@ def replace_bundle(stage, pending_manifest):
 
 
 def source_hashes(project=PROJECT):
-    files = ('Package.swift', 'Package.resolved', *LEGAL_FILES)
+    files = ('Package.swift', 'Package.resolved', *LEGAL_FILES, *BUILD_TOOLS)
     if not IS_COMMUNITY:
         icon = project / APP_ICON
         if not icon.is_file() or icon.resolve() != project.resolve() / APP_ICON:
             raise ValueError("Official artwork unavailable. Use script/build_community.py --team TEAM_ID "
                              "for an independent App or ./script/check.sh for tests.")
         files += (APP_ICON,)
-    return {'source_sha256': hashes(project, ('Sources', 'Resources', 'script'), files)}
+    return {'source_sha256': hashes(project, ('Sources', 'Resources'), files)}
 
 
 def binary_dependencies(project):
@@ -343,28 +343,6 @@ def prepare_release_binary(binary, work):
     command(['xcrun', 'strip', '-u', '-r', binary])
     if macho_uuid(symbols) != identifier or macho_uuid(binary) != identifier:
         raise ValueError(f'Release symbols do not match {binary.name}')
-
-
-def prune_debug_symbols(record):
-    """Retain the published executables' UUIDs, including those reused across builds."""
-    with bundle_lock():
-        verify_executables(APP, record)
-        root = APP.parent / 'debug-symbols'
-        if root.resolve() != root:
-            raise ValueError('调试符号目录不能是符号链接。')
-        current = {symbol_name(name, macho_uuid(APP / 'Contents/MacOS' / name)) for name in EXECUTABLES}
-        verified = set()
-        for symbols in root.glob('*.dSYM'):
-            name = symbols.stem.partition('-')[0]
-            dwarf = symbols / 'Contents/Resources/DWARF' / name
-            if name not in EXECUTABLES or not dwarf.is_file() or dwarf.resolve() != dwarf:
-                continue
-            if symbols.name == symbol_name(name, macho_uuid(dwarf)):
-                verified.add(symbols.name)
-        if not current <= verified:
-            raise ValueError('当前发行版的调试符号缺失或不匹配，已保留全部符号。')
-        for name in sorted(verified - current):
-            shutil.rmtree(root / name)
 
 
 def build(configuration, project=PROJECT, *, check_bundle=False):

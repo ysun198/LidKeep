@@ -11,6 +11,7 @@ import json
 import os
 from pathlib import Path
 import platform
+import plistlib
 import re
 import subprocess
 import tempfile
@@ -95,19 +96,44 @@ def quality_inputs(root=ROOT):
     return inputs
 
 
+# Limit the build manifest to files actually used to assemble the App.
+BUILD_TOOLS = (
+    'script/app_bundle.py', 'script/build_and_run.sh', 'script/bundle_layout.py',
+    'script/release_signing.py', 'script/sign_sparkle_framework.py', 'script/source_notice.py',
+    'script/update_source.py',
+)
+# Only explicitly listed distribution tools may skip the Swift and device
+# checks. Unknown tools, installer scripts and signing code take the full path.
+PUBLISH_TOOLS = {
+    'script/release.py', 'script/sync_release_links.py', 'script/export_source.py', 'script/source-files.txt',
+    'packaging/generate_update_feed.py', 'packaging/publish_github_updates.py', 'packaging/release_files.py',
+}
+
+
+def packaging_only(name):
+    return name in PUBLISH_TOOLS or name.startswith('Tests/PackagingTests/')
+
+
+def runtime_inputs(root=ROOT):
+    return {name: digest for name, digest in quality_inputs(root).items()
+            if not packaging_only(name) and not name.startswith('Tests/') and name != '.swift-format'}
+
+
 def safety_inputs(root=ROOT):
-    # Reuse a fault matrix for a UI-only change; a normal run still binds the
-    # entire final App. Protocol, native bridge and lifecycle changes invalidate it.
-    paths = hashes(root, ('Sources/LidKeepCore', 'Sources/LidKeepSystem', 'Sources/LidKeepEngine',
-                         'Sources/LidKeepRecovery', 'Sources/LidKeepValidation',
-                         'Sources/LidKeepApp/Services', 'Sources/LidKeepApp/App', 'Sources/LidKeepApp/Models',
-                         'Sources/LidKeepLauncher', 'Resources/LaunchDaemons'), ('Package.swift', 'Package.resolved'))
-    for name in ('script/validate_runtime.py', 'script/validation.py', 'script/app_bundle.py', 'script/bundle_layout.py',
-                 'script/release_signing.py', 'script/sign_sparkle_framework.py', 'script/validate_xpc.sh',
-                 'Resources/Info.plist'):
-        path = root / name
-        if path.exists(): paths[name] = file_sha256(path)
-    return paths
+    # Cosmetic settings and display versions can reuse fault observations.
+    # Normal lifecycle checks always bind the exact shipped build inputs.
+    inputs = {name: digest for name, digest in runtime_inputs(root).items()
+              if not name.startswith('Sources/LidKeepApp/Settings/')}
+    info = 'Resources/Info.plist'
+    if info in inputs:
+        try:
+            metadata = plistlib.loads((root / info).read_bytes())
+        except plistlib.InvalidFileException:
+            return inputs
+        for key in ('CFBundleVersion', 'CFBundleShortVersionString'):
+            metadata.pop(key, None)
+        inputs[info] = hashlib.sha256(plistlib.dumps(metadata)).hexdigest()
+    return inputs
 
 
 def runtime_environment():
@@ -164,6 +190,8 @@ def require_quality(root=ROOT, build=None):
     if receipt.get('status') != 'passed' or receipt.get('inputs') != quality_inputs(root):
         raise ValueError('Run script/check.sh for the current source and tests before distribution.')
     require_checks(receipt.get('checks', {}))
+    if receipt.get('environment') != runtime_environment():
+        raise ValueError('Quality checks belong to another OS or toolchain environment.')
     if build and receipt.get('swift_version') != build.get('swift_version'):
         raise ValueError('Quality checks and App were built with different Swift toolchains.')
     return receipt
@@ -253,6 +281,17 @@ def complete_cycles(normal):
     return observed == expected and all(type(n) is int for n in observed.values())
 
 
+def validated_faults(receipt, inputs, environment):
+    faults = receipt.get('faults', {})
+    if (receipt.get('status') != 'passed' or faults.get('inputs') != inputs
+            or faults.get('environment') != environment):
+        return None
+    cases = faults.get('cases', {})
+    if all(complete_case(name, cases.get(name, {})) for name in FAULT_CASES):
+        return faults
+    return None
+
+
 def require_runtime(root=ROOT, build=None):
     build = build or read_receipt(root / 'dist/current-build.json')
     receipt = read_receipt(root / 'dist' / RUNTIME_RECEIPT)
@@ -263,7 +302,7 @@ def require_runtime(root=ROOT, build=None):
         raise ValueError('Runtime validation belongs to another OS or toolchain environment.')
     if any(build.get(k) != environment[k] for k in ('swift_version', 'sdk_version')):
         raise ValueError('The App and runtime validation used different toolchains or SDKs.')
-    if receipt.get('inputs') != quality_inputs(root):
+    if receipt.get('inputs') != runtime_inputs(root):
         raise ValueError('Runtime validation does not match the current inputs.')
     binaries = build.get('binary_sha256')
     if not isinstance(binaries, dict) or set(binaries) != set(EXECUTABLES):
@@ -282,12 +321,8 @@ def require_runtime(root=ROOT, build=None):
             or not complete_flow(flow)
             or receipt.get('identity_passes') != 6):
         raise ValueError('Normal lifecycle or XPC identity validation is incomplete.')
-    faults = receipt.get('faults', {})
-    if faults.get('inputs') != safety_inputs(root) or faults.get('environment') != environment:
+    if not validated_faults(receipt, safety_inputs(root), environment):
         raise ValueError('Run the runtime fault matrix for the current safety implementation.')
-    cases = faults.get('cases', {})
-    if any(not complete_case(case, cases.get(case, {})) for case in FAULT_CASES):
-        raise ValueError('The runtime fault matrix is incomplete.')
     return receipt
 
 

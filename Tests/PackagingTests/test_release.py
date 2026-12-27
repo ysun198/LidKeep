@@ -56,7 +56,7 @@ class ReleaseTests(unittest.TestCase):
         use(patch.object(flow.installer, 'package'))
         use(patch.object(flow.installer, 'notarize', side_effect=self.package))
         use(patch.object(flow.installer.generate_update_feed, 'export_feed'))
-        self.update = use(patch.object(flow.updates, 'main'))
+        self.update = use(patch.object(flow.updates, 'main', return_value=True))
         self.prune_symbols = use(patch.object(flow, 'prune_debug_symbols'))
         use(patch.object(flow.updates, 'gh', side_effect=self.github))
         use(patch.object(flow.updates, 'download', side_effect=self.source_zip))
@@ -65,6 +65,9 @@ class ReleaseTests(unittest.TestCase):
         self.assets = {}
         self.releases = []
         self.interrupt = False
+
+    def assets_stem(self):
+        return next(Path(name).stem for name in self.assets if name.endswith('.pkg'))
 
     def remote_commit(self, ref):
         return flow.git('--git-dir', str(self.remote), 'rev-parse', ref)
@@ -138,13 +141,14 @@ class ReleaseTests(unittest.TestCase):
         self.prune_symbols.assert_not_called()
         self.interrupt = False
         flow.release(self.version, '改进下载')
-        self.assertEqual(self.commands.call_count, 2)  # Quality and runtime checks ran once each.
+        self.assertEqual(self.commands.call_count, 2)
+        self.commands.assert_called_with(sys.executable, '-B', flow.PROJECT / 'script/validate_runtime.py', '--release')
         self.assertFalse((flow.PROJECT / '.local/rollback').exists())
         self.assertEqual(flow.updated_documents(flow.PROJECT), {})
         self.assertEqual(self.remote_commit('main'), commit)
         self.assertEqual(flow.git('rev-parse', 'HEAD'), commit)
         self.assertEqual(self.download.call_count, 2)
-        self.update.assert_called_once_with()
+        self.update.assert_called_once_with(verified_source=(self.assets_stem(), self.remote_commit(self.tag)))
 
     def test_download_failure_holds_main_and_different_bytes_never_replace_a_release(self):
         self.download.side_effect = TimeoutError('download')
@@ -171,14 +175,47 @@ class ReleaseTests(unittest.TestCase):
         self.assertEqual(self.remote_commit('main'), self.base)
         self.update.reset_mock(side_effect=True)
         flow.release(self.version, '')
-        self.update.assert_called_once_with()
+        self.update.assert_called_once_with(verified_source=(self.assets_stem(), self.remote_commit(self.tag)))
         self.prune_symbols.assert_called_once_with({'source_commit': self.base})
         self.assertEqual(len(self.releases), 1)
         self.assertEqual(flow.git('rev-parse', 'HEAD'), self.base)
         self.assertEqual(self.commands.call_count, 2)
 
 
+    def test_release_reuses_an_exact_runtime_result_without_replacing_the_app(self):
+        with patch.object(flow, 'require_runtime') as validate:
+            flow.release(self.version, '')
+        validate.assert_called_once_with(flow.PROJECT)
+        self.commands.assert_called_once_with(flow.PROJECT / 'script/check.sh')
+        self.update.assert_called_once()
+
+    def test_housekeeping_failure_is_distinct_from_publication_failure(self):
+        self.prune_symbols.side_effect = ValueError('missing symbols')
+        with patch.object(flow.sys, 'stderr', io.StringIO()) as errors:
+            flow.release(self.version, '')
+            self.assertIn('LIDKEEP_CLEANUP_PENDING', errors.getvalue())
+        self.assertIn('LIDKEEP_RELEASE_PUBLISHED', self.preview.getvalue())
+        self.assertEqual(self.remote_commit('main'), self.remote_commit(self.tag))
+
+
 class RetentionTests(unittest.TestCase):
+    def test_release_notes_do_not_parse_markdown_or_assume_a_pin_count(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            path = root / 'Package.resolved'
+            pin = {'location': 'https://github.com/example/AppTools.git',
+                   'state': {'version': '3.0', 'revision': 'a' * 40}}
+            path.write_text(json.dumps({'pins': [pin, dict(pin, location='https://github.com/example/Extra')]}))
+            with patch.object(flow, 'binary_dependencies', return_value={'Sparkle': {'version': '2.10.1'}}):
+                links = flow.dependency_links(root)
+                self.assertEqual(len(links), 3)
+                self.assertIn('AppTools/tree/' + 'a' * 40, links[0])
+                self.assertIn('Extra/tree/', links[1])
+                self.assertIn('Sparkle/tree/', links[2])
+            with patch.object(flow, 'binary_dependencies', return_value={'Sparkle': {'version': 'unreviewed'}}):
+                with self.assertRaisesRegex(ValueError, 'Sparkle'):
+                    flow.dependency_links(root)
+
     def test_only_old_installer_releases_are_removed_and_source_tags_survive(self):
         current = Path('LidKeep-0.34.2-199-arm64.pkg')
 

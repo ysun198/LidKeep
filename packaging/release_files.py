@@ -5,11 +5,14 @@
 import json
 import os
 from pathlib import Path
+import re
+import shutil
 import tempfile
 
+import app_bundle
 import notarization
 from atomic_directory import install_directory
-from bundle_layout import older_release, release_stem
+from bundle_layout import ARCHITECTURE, EXECUTABLES, release_stem
 from release_candidate import APP_OUTPUTS, INSTALLER_OUTPUTS, DELIVERY_KEYS, release_record
 from validation import file_sha256, read_receipt, write_receipt
 
@@ -25,6 +28,37 @@ def batch(record):
 
 def pending(target):
     return target.parent / ('.' + target.stem + '.pending')
+
+
+def older_release(stem, current):
+    """Only versioned LidKeep outputs for this architecture, ordered by Sparkle build."""
+    pattern = rf'LidKeep-[0-9]+\.[0-9]+\.[0-9]+-([0-9]+)-{ARCHITECTURE}'
+    old = re.fullmatch(pattern, stem)
+    new = re.fullmatch(pattern, current)
+    return bool(old and new and int(old[1]) < int(new[1]))
+
+
+def prune_debug_symbols(record):
+    """Retain the published executables' UUIDs, including those reused across builds."""
+    with app_bundle.bundle_lock():
+        app = app_bundle.APP
+        app_bundle.verify_executables(app, record)
+        root = app.parent / 'debug-symbols'
+        if root.resolve() != root:
+            raise ValueError('调试符号目录不能是符号链接。')
+        current = {app_bundle.symbol_name(name, app_bundle.macho_uuid(app / 'Contents/MacOS' / name)) for name in EXECUTABLES}
+        verified = set()
+        for symbols in root.glob('*.dSYM'):
+            name = symbols.stem.partition('-')[0]
+            dwarf = symbols / 'Contents/Resources/DWARF' / name
+            if name not in EXECUTABLES or not dwarf.is_file() or dwarf.resolve() != dwarf:
+                continue
+            if symbols.name == app_bundle.symbol_name(name, app_bundle.macho_uuid(dwarf)):
+                verified.add(symbols.name)
+        if not current <= verified:
+            raise ValueError('当前发行版的调试符号缺失或不匹配，已保留全部符号。')
+        for name in sorted(verified - current):
+            shutil.rmtree(root / name)
 
 
 def prune_previous(target):

@@ -130,7 +130,7 @@
 | 保护失联、过热、取消或其他中断 | 沿用已确认的设置。错误文字为空也不能证明提交成功 |
 | 旧服务没提供编号、已断线或被更新操作取代 | 已观察到的运行设置仍有效。缺少证明时放弃用迟到回复补写，不重发命令 |
 
-[Apple 对 XPC 中断的说明](https://developer.apple.com/documentation/foundation/nsxpcconnection/interruptionhandler)允许下一次发送重建连接，连接对象的身份不足以证明后台进程未变。首次连接时可缓存推送，查询回复到达后只比较同一实例内的修订号。已确认的连接收到其他实例的消息时，收回操作入口并重连。[时序实验与反例](ACCEPTANCE.md#编辑结果和消息次序)
+[Apple 对 XPC 中断的说明](https://developer.apple.com/documentation/foundation/nsxpcconnection/interruptionhandler)允许下一次发送重建连接，连接对象的身份不足以证明后台进程未变。首次连接时可缓存推送，查询回复到达后只比较同一实例内的修订号。已确认的连接收到其他实例的消息时，收回操作入口并重连。[消息次序验收](ACCEPTANCE.md#编辑结果和消息次序)
 
 ### 开启、编辑和结束
 
@@ -149,7 +149,7 @@ Engine 先读电源与归属，再读取唤醒时钟和连续时钟。旧设置�
 - Engine 对每次编辑分配独立 UUID。同一会话、同一次接管、甚至相同的新设置都可能对应多次编辑。[保护服务](../Sources/LidKeepSystem/Session/RecoveryController.swift)同一时刻只保留一个待提交提议。提交前，不接受其他编辑或用心跳替代提交。沿用现有接管时，新旧设置必须都允许继续。等待接电时可以按新设置申请一次独立接管。两种情况下，原会话的结束条件都有效。
 - [Engine](../Sources/LidKeepSystem/Session/EngineController.swift)在最终复核通过后、释放事务锁和回复前公布编辑标识。结果仍在等待接电也要公布。公布失败则结束会话并进入原有恢复流程。普通开启、自动接管和续期无需写入。Recovery 在下次检查、心跳或新审批时只认本次标识。提前安排的旧检查可以唤醒一次，但不能直接决定结束。
 - [RootStore](../Sources/LidKeepSystem/Session/RootStore.swift)复用已有的 `state.lock`。写入者持有 [flock](https://developer.apple.com/library/archive/documentation/System/Conceptual/ManPages_iPhoneOS/man2/flock.2.html)，Recovery 在锁忙时仍可读取。只有内存中已批准的一条提议能消费该记录。审批时拒绝已经存在的编号。重启后只处理恢复义务，不从文件重建运行许可。
-- **读满 16 字节也可能读到半次提交。** [Darwin 允许短写](https://github.com/apple-oss-distributions/xnu/blob/main/bsd/vfs/vfs_vnops.c#L1296-L1333)。直接覆盖 UUID 时，旧值的末尾可能碰巧与新值相同。Engine 先用 [pwrite](https://developer.apple.com/library/archive/documentation/System/Conceptual/ManPages_iPhoneOS/man2/pwrite.2.html) 在偏移 15 写入目标末字节按位取反的值，成功后再从偏移 0 写入整个编号。第一步失败不继续。第二步只写入前 0 至 15 字节时，末字节必然不匹配。固定写零对末字节为零的编号无效。[三种方案的对照](ACCEPTANCE.md#写入失败时保护服务看见了什么)覆盖这两步之间的停顿和第二步的短写。
+- **读满 16 字节也可能读到半次提交。** [Darwin 允许短写](https://github.com/apple-oss-distributions/xnu/blob/main/bsd/vfs/vfs_vnops.c#L1296-L1333)。直接覆盖 UUID 时，旧值的末尾可能碰巧与新值相同。Engine 先用 [pwrite](https://developer.apple.com/library/archive/documentation/System/Conceptual/ManPages_iPhoneOS/man2/pwrite.2.html) 在偏移 15 写入目标末字节按位取反的值，成功后再从偏移 0 写入整个编号。第一步失败不继续。第二步只写入前 0 至 15 字节时，末字节必然不匹配。固定写零对末字节为零的编号无效。[短写验收](ACCEPTANCE.md#写入失败时保护服务看见了什么)覆盖这两步之间的停顿和第二步的短写。
 - 确认只占原来的 16 字节，无需新增文件、持久化同步或第三次 XPC 往返。保留原限制直到读到完整、相符的编号。此规则仅用于一次编辑的单个写入者。后面的电源回执记录已经发生的操作，多个进程可确认同一件事，不能先抹掉另一进程已写好的证明。
 - 锁忙时 Recovery 仍须判断是否需要终止停滞的写入者。先读取实际控制位，再看提交记录，最后读取两个时钟。若提交恰在系统读取中完成，可以按新设置判断。无锁检查无法把外部系统、文件和进程调度合成一个原子操作。
 - [内部授权消息](../Sources/LidKeepCore/EngineCommand.swift)把必填的 `lease` 键改为 `proposedLease`。只添加可选标识会被旧解码器忽略。新旧服务混用时首次授权即失败，需配套替换两服务。App 的第 6 版命令、持久恢复记录和可见状态不变。
@@ -204,9 +204,9 @@ Engine 与 Recovery 都调用 [LeaseRules](../Sources/LidKeepCore/Lease.swift) �
 
 只记录开关的归还会有一个问题。看门狗可能已经决定不休眠，服务恢复后却用几秒后的盖子状态重新发出旧请求。单补一份完成记录也有问题，两个进程可以在记录出现前同时开始操作。
 
-因此，开关的归还不等待休眠决策。[恢复方](../Sources/LidKeepSystem/Session/SleepRestoration.swift)可以并行准备电源连接，准备和关闭连接都不持有休眠决策锁。只有最后一步在已核验的状态目录上用 [非阻塞独占锁](https://developer.apple.com/library/archive/documentation/System/Conceptual/ManPages_iPhoneOS/man2/flock.2.html) 串行执行最后的判断、请求和回执写入。进入后先复查对方是否已经完成。即便自己的连接失败，对方的完成回执仍然有效。其他应用的合盖请求和最终系统属性放在锁内复核，避免在检查与提交之间再等待文件读取。看门狗只取自己已有的启用锁和这把短期锁，不反向等待事务锁。遇到竞争立即返回重试。持锁者退出后内核释放锁。若进程在复核、调用系统或写回执时暂停，主动合盖请求仍可能推迟。代价还包括竞争时可能有两份临时连接。[两进程对照](ACCEPTANCE.md#两个恢复方如何交接)记录了前后的差异。
+因此，开关的归还不等待休眠决策。[恢复方](../Sources/LidKeepSystem/Session/SleepRestoration.swift)可以并行准备电源连接，准备和关闭连接都不持有休眠决策锁。只有最后一步在已核验的状态目录上用 [非阻塞独占锁](https://developer.apple.com/library/archive/documentation/System/Conceptual/ManPages_iPhoneOS/man2/flock.2.html) 串行执行最后的判断、请求和回执写入。进入后先复查对方是否已经完成。即便自己的连接失败，对方的完成回执仍然有效。其他应用的合盖请求和最终系统属性放在锁内复核，避免在检查与提交之间再等待文件读取。看门狗只取自己已有的启用锁和这把短期锁，不反向等待事务锁。遇到竞争立即返回重试。持锁者退出后内核释放锁。若进程在复核、调用系统或写回执时暂停，主动合盖请求仍可能推迟。代价还包括竞争时可能有两份临时连接。[交接验收](ACCEPTANCE.md#两个恢复方如何交接)列出关键中断点。
 
-系统偏好、软件休眠和磁盘回执没有跨接口的原子提交。提前写完成记录可能永久漏掉请求，所以明确处理完毕后才写。若系统已接收请求但进程在留证前退出，后来者会重新检查现场，仍符合条件时可能重复请求。[两种提交顺序的进程实验](ACCEPTANCE.md#两个恢复方如何交接)覆盖这一限制。开关交还后、第一份回执落盘前崩溃，或回执丢失又没有其他证明时，仍按可能已写入处理。磁盘写入失败还有一个独立的问题，原进程知道已处理到哪一步，接手进程也需要知道。
+系统偏好、软件休眠和磁盘回执没有跨接口的原子提交。提前写完成记录可能永久漏掉请求，所以明确处理完毕后才写。若系统已接收请求但进程在留证前退出，后来者会重新检查现场，仍符合条件时可能重复请求。[中断验收](ACCEPTANCE.md#两个恢复方如何交接)覆盖这一限制。开关交还后、第一份回执落盘前崩溃，或回执丢失又没有其他证明时，仍按可能已写入处理。磁盘写入失败还有一个独立的问题，原进程知道已处理到哪一步，接手进程也需要知道。
 
 **记录跟随接管**　写入意图仍通过同步临时文件、原子改名和同步目录提交。[RootStore](../Sources/LidKeepSystem/Session/RootStore.swift) 在改名前用 [fsetxattr](https://developer.apple.com/library/archive/documentation/System/Conceptual/ManPages_iPhoneOS/man2/setxattr.2.html) 创建两个 32 字节的空属性。准备失败时不提交意图，也不改变系统设置。预先写入全零值用于验证可用性，不能证明系统会为后续写入保留空间。
 
@@ -225,7 +225,7 @@ Engine 与 Recovery 都调用 [LeaseRules](../Sources/LidKeepCore/Lease.swift) �
 
 控制文件只供同一次启动的进程交接，不做持久化同步，不能用于重建会话或批准新的控制操作。若两个位置都无法写入，原进程仍在内存保留操作进度。持事务锁的服务可以通过改名结清。没有结清证明的看门狗要把电源处理结果交给其他进程才能退出。若只剩自己知道结果，就在原有重试流程中补交，期间继续占有启用锁，不重复已经完成的操作。代价是持续的写入失败可能延后下一次开启。
 
-日志属性已提交时，即使临时控制文件消失，接手者仍可确认进度。只有控制文件成功时不能依赖它跨重启保留。如果日志和控制文件都无法写入，下一进程可能在原进程补交前重复操作。选择依据见[交接方案对比](ACCEPTANCE.md#写入失败后谁还记得进度)。
+日志属性已提交时，即使临时控制文件消失，接手者仍可确认进度。只有控制文件成功时不能依赖它跨重启保留。如果日志和控制文件都无法写入，下一进程可能在原进程补交前重复操作。选择依据见[进度验收](ACCEPTANCE.md#写入失败后谁还记得进度)。
 
 监测中的 `ownershipWrites` 仅统计预约和写入意图两次写入。交接回执、写入失败时的临时确认、最终改名和诊断另计。以上事实都不增加菜单状态。
 
@@ -296,7 +296,7 @@ Engine、Recovery 和看门狗共用 RootStore 的证据判定。回执按接管
 
 [已安装 App](../Sources/LidKeepApp/Updates/InstalledUpdates.swift)从签名包和当前服务定义确定更新源。[更新控制器](../Sources/LidKeepApp/Updates/LidKeepUpdater.swift)只保留一个展示状态。检查中、检查结论和可安装版本互斥。可安装版本同时持有展示数据和 Sparkle 提供的安装操作，菜单、设置页和桌面提醒使用同一份数据。三个入口都要传回用户看到的版本名与构建号。两者都相符且 App 仍允许重启时，才调用当前安装操作。关闭卡片只影响本次构建的桌面展示。
 
-[发行候选](../packaging/release_candidate.py)把源码和质量输入、当前签名构建、实机回执、首次安装包和更新 ZIP 连在一起。生成清单与发布复用同一个校验入口。在线历史与本机历史可能不同，因此发布时只复用经过本机核对的当前版本条目，再合并已验签的在线历史。流程与恢复边界见[分发](DISTRIBUTION.md)。
+[发行候选](../packaging/release_candidate.py)把源码和质量输入、当前签名构建、实机回执、首次安装包和更新 ZIP 连在一起。生成清单与发布复用同一个校验入口。签名清单只含当前版本。上传前核对线上签名、构建号和条目内容，拒绝降级或复用同一构建号发布不同内容。已有完全一致的条目时保留线上签名原文。流程与恢复边界见[分发](DISTRIBUTION.md)。
 
 ## 模块与交互
 

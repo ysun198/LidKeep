@@ -27,9 +27,9 @@ import tempfile
 import time
 
 import app_bundle as bundle
-from validation import (ROOT, FAULT_CASES, ACTIVATION_CASES, valid_activation, RUNTIME_RECEIPT, quality_inputs, safety_inputs,
+from validation import (ROOT, FAULT_CASES, ACTIVATION_CASES, valid_activation, RUNTIME_RECEIPT, runtime_inputs, safety_inputs,
                         read_receipt, write_receipt, runtime_environment, complete_case, saw_fault,
-                        READINESS_STEPS, valid_readiness)
+                        READINESS_STEPS, valid_readiness, validated_faults)
 
 MARKER = '// LIDKEEP_TEMPORARY_RUNTIME_FAULT'
 EXECUTABLE = bundle.EXECUTABLE
@@ -559,6 +559,7 @@ def main():
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument('--compile-faults', action='store_true', help='only compile temporary Debug variants, without installation or power changes')
     mode.add_argument('--faults', action='store_true', help='run the temporary Debug fault matrix')
+    mode.add_argument('--release', action='store_true', help='run all missing checks for a release')
     mode.add_argument('--read-only', action='store_true', help='stress idle status readers without starting a power session')
     parser.add_argument('--idle-seconds', type=float, default=30)
     args = parser.parse_args()
@@ -570,17 +571,16 @@ def main():
         return
     if not 5 <= args.idle_seconds <= 120: parser.error('idle duration must be between 5 and 120 seconds')
     check_desktop()
-    before = quality_inputs()
+    before = runtime_inputs()
     safety = safety_inputs()
     environment = runtime_environment()
     choices = preferences()
     path = ROOT/'dist'/RUNTIME_RECEIPT
     try: old = read_receipt(path)
     except ValueError: old = {}
-    old_faults = old.get('faults', {})
+    old_faults = validated_faults(old, safety, environment)
     receipt = {'status': 'running', 'inputs': before, 'environment': environment,
-               'faults': old_faults if old_faults.get('inputs') == safety
-                         and old_faults.get('environment') == environment else {}}
+               'faults': old_faults or {}}
     write_receipt(path, receipt)
     identity = bundle.signing_identity('release')
     restored = False
@@ -606,17 +606,17 @@ def main():
             baseline = work/'baseline'
             build('release', work/'baseline-release.log', identity)
             restored = True
-            baseline.mkdir()
-            run(['/usr/bin/ditto', bundle.APP, baseline/'LidKeep.app'])
-            shutil.copy2(ROOT/'dist/current-build.json', baseline/'current-build.json')
-            if args.faults:
+            if args.faults or (args.release and not old_faults):
+                baseline.mkdir()
+                run(['/usr/bin/ditto', bundle.APP, baseline/'LidKeep.app'])
+                shutil.copy2(ROOT/'dist/current-build.json', baseline/'current-build.json')
                 restored = False
                 source = work / 'source'
                 copy_fault_sources(source)
                 cases = {case: fault_case(case, client, work, identity, source) for case in FAULT_CASES}
                 receipt['faults'] = {'inputs': safety, 'environment': environment, 'cases': cases}
-            build('release', work/'release.log', identity)
-            restored = True
+                build('release', work/'release.log', identity)
+                restored = True
             receipt['normal'] = normal_run(client, args.idle_seconds)
             restore_preferences(choices)
             choices_restored = True
@@ -625,7 +625,7 @@ def main():
             gates = run([ROOT/'script/validate_xpc.sh', 'release'], capture_output=True, text=True)
             receipt['identity_passes'] = len(re.findall(r'^PASS:', gates.stdout, re.M))
             if receipt['identity_passes'] != 6: raise RuntimeError('The full XPC identity gate did not run')
-            if quality_inputs() != before: raise RuntimeError('Validation inputs changed during runtime acceptance')
+            if runtime_inputs() != before: raise RuntimeError('Validation inputs changed during runtime acceptance')
             if runtime_environment() != environment: raise RuntimeError('Runtime environment changed during acceptance')
             if preferences() != choices: raise RuntimeError('Runtime validation changed saved user choices')
             manifest = read_receipt(ROOT/'dist/current-build.json')
@@ -641,7 +641,7 @@ def main():
                 if not restored and (work/'baseline/LidKeep.app').exists():
                     # Do not leave the fixed path holding an instrumented Debug App.
                     try:
-                        if quality_inputs() != before: raise RuntimeError('Validation inputs changed')
+                        if runtime_inputs() != before: raise RuntimeError('Validation inputs changed')
                         build('release', work/'restore-release.log', identity)
                     except BaseException:
                         if not (work/'baseline/LidKeep.app').exists(): raise

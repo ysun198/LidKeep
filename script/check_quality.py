@@ -3,6 +3,7 @@
 # SPDX-License-Identifier: GPL-3.0-only
 
 """Run the inexpensive local gate and atomically record its real inputs."""
+import argparse
 from collections import Counter
 from datetime import datetime, timezone
 import hashlib
@@ -12,7 +13,9 @@ import re
 import subprocess
 import sys
 import tempfile
-from validation import ROOT, QUALITY_RECEIPT, quality_inputs, require_checks, write_receipt
+from bundle_layout import sparkle_artifact
+from validation import (ROOT, QUALITY_RECEIPT, packaging_only, quality_inputs, read_receipt,
+                        require_checks, runtime_environment, write_receipt)
 
 SWIFT_TEST = ['xcrun', 'swift', 'test']
 
@@ -86,11 +89,37 @@ def run_check(label, command):
         return summarized_check(label, result.stdout + '\n' + result.stderr, discovered=discovered)
 
 
+def reusable_checks(previous, inputs, environment):
+    if previous.get('status') != 'passed' or previous.get('environment') != environment:
+        return {}
+    old = previous.get('inputs', {})
+    if not old:
+        return {}
+    changed = {k for k in old.keys() | inputs.keys() if old.get(k) != inputs.get(k)}
+    if not changed or not all(map(packaging_only, changed)):
+        return {}
+    checks = previous.get('checks', {})
+    try:
+        require_checks(checks)
+    except ValueError:
+        return {}
+    return {name: result for name, result in checks.items() if name != 'packaging'}
+
+
 def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('--full', action='store_true', help='rerun all checks even for publication-only changes')
+    args = parser.parse_args()
     before = quality_inputs()
-    swift = subprocess.check_output(['xcrun', 'swift', '--version'], text=True).strip()
-    receipt = {'status': 'running', 'inputs': before, 'swift_version': swift, 'checks': {}}
+    environment = runtime_environment()
     path = ROOT / 'dist' / QUALITY_RECEIPT
+    try:
+        previous = read_receipt(path) if not args.full and path.is_file() else {}
+    except ValueError:
+        previous = {}
+    reused = reusable_checks(previous, before, environment)
+    receipt = {'status': 'running', 'inputs': before, 'swift_version': environment['swift_version'],
+               'environment': environment, 'reused': sorted(reused), 'checks': reused}
     write_receipt(path, receipt)
     checks = [
         ('format', ['xcrun', 'swift-format', 'lint', '--strict', '--recursive', '--configuration',
@@ -101,8 +130,17 @@ def main():
         ('packaging', [sys.executable, '-B', '-m', 'unittest', 'discover', '-s', 'Tests/PackagingTests']),
     ]
     try:
+        if reused:
+            # The Sparkle integration tests still need the pinned framework after a cache cleanup.
+            try:
+                sparkle_artifact(ROOT)
+            except ValueError:
+                subprocess.run(['xcrun', 'swift', 'package', 'resolve'], cwd=ROOT, check=True)
         for label, command in checks:
-            receipt['checks'][label] = run_check(label, command)
+            if label in reused:
+                print('Reusing verified result:', label, flush=True)
+            else:
+                receipt['checks'][label] = run_check(label, command)
         require_checks(receipt['checks'])
         if quality_inputs() != before: raise RuntimeError('Validation inputs changed during the gate')
         receipt['status'] = 'passed'

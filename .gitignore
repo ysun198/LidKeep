@@ -23,11 +23,9 @@ __pycache__/
 *.dmg
 
 # Local research and reference images.
-docs/references/CODE_PROOF.md
 docs/references/CONTROL_CENTER_SOURCE.md
 docs/references/conflict-toast.png
 docs/references/*.research.md
-docs/references/RELEASE_ACCEPTANCE_HISTORY.md
 
 # Official artwork is maintained independently.
 /marketing/

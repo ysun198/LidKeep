@@ -18,12 +18,13 @@ sys.dont_write_bytecode = True
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'packaging'))
 import publish_github_updates as updates
 import release_installer as installer
-from app_bundle import prune_debug_symbols
-from bundle_layout import ARCHITECTURE, PROJECT, older_release, release_stem
+from app_bundle import binary_dependencies
+from release_files import older_release, prune_debug_symbols
+from bundle_layout import ARCHITECTURE, PROJECT, release_stem
 from export_source import source_commit, source_files
 from source_notice import SOURCE_REPOSITORY, release_asset_base, release_tag, source_url
 from sync_release_links import updated_documents
-from validation import file_sha256
+from validation import file_sha256, require_runtime
 
 API = 'repos/' + SOURCE_REPOSITORY
 VERSION = r'(?:0|[1-9][0-9]*)(?:\.(?:0|[1-9][0-9]*)){2}'
@@ -101,17 +102,38 @@ def build(package):
     # Reuse the normal packaging transaction and notary receipts on retries.
     if not package.with_suffix('.build.json').exists() and not installer.release_files.pending(package).exists():
         installer.run(PROJECT / 'script/check.sh')
-        installer.run(sys.executable, '-B', PROJECT / 'script/validate_runtime.py', '--faults')
+        try:
+            require_runtime(PROJECT)
+        except (ValueError, FileNotFoundError):
+            installer.run(sys.executable, '-B', PROJECT / 'script/validate_runtime.py', '--release')
         installer.package()
     installer.notarize(package)
     installer.generate_update_feed.export_feed()
 
 
+# SwiftPM records source revisions in Package.resolved. Its binary targets
+# only expose a version and checksum, so pin Sparkle's source alongside them.
+SPARKLE_REVISIONS = {'2.10.1': 'ab7d71291238df6e0492143b120c9b696a35f603'}
+
+
+def dependency_links(project):
+    links = []
+    for pin in json.loads((project / 'Package.resolved').read_text())['pins']:
+        url = pin['location'].removesuffix('.git')
+        state = pin['state']
+        if not url.startswith('https://github.com/') or not re.fullmatch('[0-9a-f]{40}', state['revision']):
+            raise ValueError('请核对 SwiftPM 依赖的源码地址和提交。')
+        name = url.rsplit('/', 1)[-1]
+        links.append(f"[{name} {state.get('version', state['revision'][:7])}]({url}/tree/{state['revision']})")
+    version = binary_dependencies(project)['Sparkle']['version']
+    if version not in SPARKLE_REVISIONS:
+        raise ValueError('请为当前 Sparkle 版本指定对应的源码提交。')
+    links.append(f'[Sparkle {version}](https://github.com/sparkle-project/Sparkle/tree/{SPARKLE_REVISIONS[version]})')
+    return links
+
+
 def release_notes(package, notes):
-    links = re.findall(r'^- (\[[^]]+\]\(https://github\.com/[^)]+/tree/[0-9a-f]{40}\))',
-                       (PROJECT / 'docs/DISTRIBUTION.md').read_text(), re.M)
-    if len(links) != 2:
-        raise ValueError('请核对分发说明中的依赖源码链接。')
+    links = dependency_links(PROJECT)
     url = release_asset_base(package.stem)
     return '\n\n'.join(filter(None, [
         f'**[下载 LidKeep / Download macOS installer]({url}.pkg)** · [SHA-256]({url}.pkg.sha256)',
@@ -161,7 +183,7 @@ def publish_installer(package, commit, body):
         raise ValueError('标签与发行提交不一致。')
     git('push', '-q', 'origin', ref)
     with tempfile.TemporaryDirectory() as temp:
-        updates.require_published_source(Path(temp), package, commit)
+        verified_source = updates.require_published_source(Path(temp), package, commit)
 
     # The list endpoint includes drafts, so a retry never creates a second one.
     releases = API + '/releases'
@@ -186,6 +208,7 @@ def publish_installer(package, commit, body):
     url = release_asset_base(package.stem) + '.pkg'
     updates.wait_for_download(url, digest)
     updates.wait_for_download(url + '.sha256', file_sha256(checksum))
+    return verified_source
 
 
 def release(version, notes, *, dry_run=False):
@@ -203,15 +226,18 @@ def release(version, notes, *, dry_run=False):
     record = installer.read_receipt(package.with_suffix('.build.json'))
     if record.get('source_commit') != commit or source_commit(PROJECT, source_files(PROJECT)) != commit:
         raise ValueError('安装包与当前源码提交不一致。')
-    publish_installer(package, commit, body)
+    verified_source = publish_installer(package, commit, body)
     # Keep the previous download link on main until both new files are public.
     git('push', '-q', 'origin', commit + ':refs/heads/main')
     if git('ls-remote', 'origin', 'refs/heads/main').split()[0] != commit:
         raise ValueError('远端 main 与发行提交不一致。')
-    updates.main()
-    prune_installers(package)
-    installer.release_files.prune_previous(package)
-    prune_debug_symbols(record)
+    clean = updates.main(verified_source=verified_source)
+    print('LIDKEEP_RELEASE_PUBLISHED', release_tag(stem), flush=True)
+    clean &= updates.cleanup('旧安装发行页', prune_installers, package)
+    clean &= updates.cleanup('旧发行文件', installer.release_files.prune_previous, package)
+    clean &= updates.cleanup('旧调试符号', prune_debug_symbols, record)
+    if not clean:
+        print('新版已上线，清理未完成。用相同版本号和说明重试即可。', file=sys.stderr)
 
 
 if __name__ == '__main__':

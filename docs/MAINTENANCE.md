@@ -4,7 +4,7 @@
 
 | 操作 | 入口及结果 |
 | --- | --- |
-| 检查代码 | `./script/check.sh` 执行严格格式、Debug 与优化 Release 测试、Swift actor 编译正负对照和 Python 封装测试，保存 `dist/quality-check.json`。测试产物留在 `.build/` |
+| 检查代码 | `./script/check.sh` 按下方规则选择检查，`./script/check.sh --full` 强制完整运行，结果写入 `dist/quality-check.json` |
 | 检查内存与线程 | 在独立解压目录分别执行 `xcrun swift test --sanitize=address -Xswiftc -warnings-as-errors` 和 `xcrun swift test --sanitize=thread -Xswiftc -warnings-as-errors`。分别运行，避免复用带检测的产物进行签名构建 |
 | 编译故障变体 | `python3 -B script/validate_runtime.py --compile-faults` 在独立副本编译全部 Debug 注入点，不运行服务或写实机回执 |
 | 检查签名包 | `./script/build_and_run.sh release --check-bundle` 在临时目录构建、签名并检查。Release 还会生成临时 PKG 并展开核对，不执行安装脚本，结束后清理。保留现有安装和清单 |
@@ -72,9 +72,18 @@ PKG 负责 `/Applications/LidKeep.app` 和 `/Library/LaunchDaemons/` 下本产�
 
 ## 测试与证据
 
+| 改动范围 | 需要的验证 |
+| --- | --- |
+| 首次检查，或系统、SDK、Swift 版本变化 | 完整格式检查、Debug 与 Release XCTest、隔离编译、打包测试。发行时重新验证实机 |
+| 仅发布工具或打包测试 | 有同环境的完整通过记录时只运行打包测试。回执中的 `reused` 列出复用的项目 |
+| 设置视图或版本号 | 重跑软件检查和实际 Release 的生命周期、XPC 验证。故障矩阵的输入和环境完全匹配时可复用 |
+| 电源、锁屏、签名、安装、服务协议或未分类工具 | 完整软件检查和实机故障验证 |
+
+[验证规则](../script/validation.py)分别记录构建、实机运行和故障注入的输入。发行候选始终核对完整提交、实际二进制与打包输入。普通发布按需调用 `validate_runtime.py --release`，手动使用 `--faults` 可强制重跑全部故障。两者都可能启动服务并更改电源设置。
+
 软件检查逐一比较 XCTest 通过记录和[SwiftPM 从同一构建发现的用例](https://github.com/swiftlang/swift-package-manager/blob/swift-6.2-RELEASE/Sources/Commands/SwiftTestCommand.swift#L693-L723)。用 `xcrun swift test list --skip-build -c debug` 或 `-c release` 查看清单。漏跑、跳过、重复或替换方法都会使核对失败。按声明模块统计用例，合并和分离的测试包使用相同的规则。Debug 和 Release 还要有相同的有序用例标识摘要。检查无法发现两个配置均未编入的测试或遗漏的业务场景。增加不同测试框架时需要先增加对应的执行证据。
 
-每轮软件检查为模拟服务分配独立的临时目录，跨进程写入方和接管方使用同一个目录。测试退出后仍保留模拟日志或文件锁时，整轮检查失败并清理该轮工作目录。实机回执的故障矩阵仅在安全相关输入和运行环境保持一致时可以复用。
+模拟测试使用独立临时目录。子进程共享本轮目录，结束后遗留日志或锁文件会让本轮失败。
 
 - 模型与可注入时钟、电源、文件和进程身份的测试不动系统休眠设置。策略、控制器和协议模型之间通过相同开启与解除前置条件进行交叉核对。Swift 编译正对照应能通过，负对照必须由预期的调用导致失败。普通导入无法直接开关系统禁眠或增删归属记录。只有检查 actor 隔离和恢复协议的两段测试代码使用测试导入。验收回执同时核对两种配置的策略组合数与反例名称，删除关键路径后不能用其他反例凑足数量。
 - 软件检查在已登录的 Mac 上运行。电源监听测试在测试进程里注册原生通知、注入局部事件并核对 Mach 端口回收。App 状态测试每个用例使用独立内存偏好，并在结束后检查测试对象已释放。快捷键测试用进程内偏好临时注册 ⌃⌥⇧⌘F19，只把菜单事件发给 XCTest，结束时注销。安装脚本测试在临时目录运行打包工具生成的脚本，用替身记录系统调用。

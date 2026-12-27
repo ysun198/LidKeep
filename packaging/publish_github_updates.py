@@ -10,13 +10,15 @@ import json
 from pathlib import Path
 import plistlib
 import subprocess
+import sys
 import tempfile
 import time
 from urllib.parse import quote
 import xml.etree.ElementTree as ET
 
-from generate_update_feed import prepare_update, signed_archives, write_feed
-from bundle_layout import PROJECT, older_release, release_stem
+from generate_update_feed import prepare_update, signed_archives, publication_feed
+from bundle_layout import PROJECT, release_stem
+from release_files import older_release
 from export_source import source_commit, source_files, verify_github_archive
 from source_notice import SOURCE_REPOSITORY, release_tag, source_url
 from update_source import APPCAST_URL, ASSET_TAG, ASSET_URL_PREFIX, FEED_FILE, REPOSITORY
@@ -115,9 +117,8 @@ def commit_feed(contents, sha):
     gh('api', '--method', 'PUT', f'{API}/contents/{FEED_FILE}', '--input', '-', data=json.dumps(payload))
 
 
-def require_published_source(stage, archive, expected_commit):
-    # Source publication is always a separate, deliberate operation. This
-    # read-only check must succeed before the first update-repository write.
+def require_published_source(stage, archive, expected_commit, verified=None):
+    # A standalone upload must pass the same source checks as a full release.
     files = list(source_files(PROJECT))
     info = plistlib.loads(next(data for name, data, _ in files if name == 'Resources/Info.plist'))
     if release_stem(info) != archive.stem or source_commit(PROJECT, files) != expected_commit:
@@ -126,10 +127,31 @@ def require_published_source(stage, archive, expected_commit):
     remote = gh('api', f'repos/{SOURCE_REPOSITORY}/commits/refs/tags/{tag}', '--jq', '.sha')
     if remote.strip() != expected_commit:
         raise ValueError('GitHub 源码标签与安装包的发行提交不一致。')
+    # Recheck mutable refs, but fetch the immutable tree only once per invocation.
+    identity = (archive.stem, expected_commit)
+    if verified == identity:
+        return identity
     source = stage / (tag + '.zip')
     if not download(source_url(archive.stem), source):
         raise ValueError('无法下载 GitHub 自动生成的源码包。')
     verify_github_archive(source, files)
+    return identity
+
+
+def cleanup(label, operation, *args):
+    """A housekeeping error cannot undo a confirmed public release."""
+    try:
+        operation(*args)
+    except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as error:
+        print('LIDKEEP_CLEANUP_PENDING', label, str(error), file=sys.stderr)
+        return False
+    return True
+
+
+def prune_updates(obsolete):
+    for asset in obsolete:
+        gh('api', f"{API}/releases/assets/{asset['id']}", '--method', 'DELETE')
+        print('Removed old update:', asset['name'])
 
 
 def publish_feed(stage, tool, archive, item):
@@ -137,24 +159,21 @@ def publish_feed(stage, tool, archive, item):
     if repo['visibility'] != 'public' or repo['default_branch'] != 'main':
         raise ValueError('LidKeep 的更新仓库需要提供公开的 main 更新清单。')
     sha, previous = remote_feed()
-    feed = write_feed(stage, tool, item, previous)
-    obsolete = publish_archive(archive, set(signed_archives(ET.parse(feed))))
-    contents = feed.read_bytes()
+    contents = publication_feed(stage, tool, item, previous)
+    obsolete = publish_archive(archive, set(signed_archives(ET.fromstring(contents))))
     if contents != previous:
         commit_feed(contents, sha)
     wait_for_download(APPCAST_URL, hashlib.sha256(contents).hexdigest())
     # A retry inventories the assets again, even if the feed was already committed.
     if obsolete and remote_feed()[1] != contents:
         raise ValueError('线上更新清单已变化，保留旧 ZIP。')
-    for asset in obsolete:
-        gh('api', f"{API}/releases/assets/{asset['id']}", '--method', 'DELETE')
-        print('Removed old update:', asset['name'])
+    print('LIDKEEP_UPDATE_PUBLISHED', APPCAST_URL, flush=True)
+    return cleanup('旧更新包', prune_updates, obsolete)
 
 
-def main():
+def main(*, verified_source=None):
     with tempfile.TemporaryDirectory(prefix='lidkeep-update-publish-') as directory:
         stage = Path(directory)
         tool, archive, item, commit = prepare_update(stage, reviewed=True)
-        require_published_source(stage, archive, commit)
-        publish_feed(stage, tool, archive, item)
-    print('LIDKEEP_UPDATE_PUBLISHED', APPCAST_URL)
+        require_published_source(stage, archive, commit, verified_source)
+        return publish_feed(stage, tool, archive, item)

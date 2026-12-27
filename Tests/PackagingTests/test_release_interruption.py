@@ -220,40 +220,35 @@ class ReleaseInterruptionTests(unittest.TestCase):
         self.assertEqual((dest / 'name').read_text(), winner.name)
         self.assertEqual((loser / 'name').read_text(), loser.name)
 
-    def test_feed_directory_is_always_a_complete_old_or_new_pair(self):
+    def test_feed_replacement_is_atomic_and_leaves_one_canonical_archive(self):
         parent = self.root / 'dist'
         output = parent / 'update-feed'
-        parent.mkdir()
-
-        def stage(folder):
-            (folder / 'new.zip').write_bytes(b'new')
-            return 'tool', None, None, MANIFEST['source_commit']
+        output.mkdir(parents=True)
+        path = output / feed.FEED_FILE
+        path.write_bytes(b'old')
+        archive = parent / 'releases/update.zip'
+        archive.parent.mkdir()
+        archive.write_bytes(b'canonical')
+        self.stub(feed, 'PROJECT', self.root)
+        self.stub(feed, 'prepare_update', return_value=('tool', archive, None, MANIFEST['source_commit']))
 
         def write(folder, tool, item, previous):
             self.assertEqual(previous, b'old')
-            (folder / feed.FEED_FILE).write_bytes(b'new')
+            staged = folder / feed.FEED_FILE
+            staged.write_bytes(b'new')
+            self.assertEqual(path.read_bytes(), b'old')
+            return staged
 
-        def read_pair():
-            return {p.name: p.read_bytes() for p in output.iterdir()}
-
-        def swap(source, dest, *, replace):
-            self.assertTrue(replace)
-            self.assertEqual(read_pair(), old)
-            files.install_directory(source, dest, replace=replace)
-            self.assertEqual(read_pair(), new)
-            raise InterruptedError('after swap')
-
-        self.stub(feed, 'PROJECT', self.root)
-        self.stub(feed, 'prepare_update', side_effect=stage)
         self.stub(feed, 'write_feed', side_effect=write)
-        old = {feed.FEED_FILE: b'old', 'old.zip': b'old'}
-        new = {feed.FEED_FILE: b'new', 'new.zip': b'new'}
-        output.mkdir()
-        for name, data in old.items(): (output / name).write_bytes(data)
-        for stop, expected in [(InterruptedError('before swap'), old), (swap, new)]:
-            with patch.object(feed, 'install_directory', side_effect=stop), self.assertRaises(InterruptedError):
+        with patch.object(Path, 'replace', side_effect=InterruptedError('before commit')):
+            with self.assertRaises(InterruptedError):
                 feed.export_feed()
-            self.assertEqual(read_pair(), expected)
+        self.assertEqual(path.read_bytes(), b'old')
+        feed.export_feed()
+        self.assertEqual(path.read_bytes(), b'new')
+        self.assertEqual(list(output.iterdir()), [path])
+        self.assertEqual(archive.read_bytes(), b'canonical')
+
 
 
 if __name__ == '__main__' and sys.argv[1:2] == ['interrupt']:

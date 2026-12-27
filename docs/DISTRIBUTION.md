@@ -24,7 +24,7 @@ python3 -B packaging/build_pkg.py
 - 两段脚本都按 0.2 秒间隔最多等待 100 次。等待结束后复核文件、注册及记录。恢复超时、身份改变或无法查询时停止交接，已经加载的 Recovery 仍可继续恢复。实际总耗时包含命令执行和系统调度。重跑 PKG 从当前状态重新判断，不能跳过安装前步骤直接重放安装后脚本。
 - 中断重试时，[当前 App 的停止入口](ARCHITECTURE.md#中断后重试需要联系谁)不会要求已经注销的 Engine 回答。若磁盘上仍是旧版，第一次停止可能连接失败。仅在 Engine 已注销、Recovery 仍登记且没有未结记录时，才观察旧进程是否从运行变成全部退出。每隔 0.2 秒检查，最多 10 次。观察到退出后重新核对签名、定义、记录和 Engine 状态，最多再请求一次。旧 App 必须明确确认，失败时保留原安装。此分支只服务于可从旧停止入口直接升级的版本，停止支持这些来源后可移除。
 - `postinstall` 和 `preinstall` 回答不同的问题。旧 App 参与正常收尾时核对产品和团队。主动唤起旧保护服务还须满足上面的安装身份要求。新版本必须是这份 PKG 打包时的签名 App。[打包工具](../packaging/build_pkg.py)从最终签名的 arm64 App 提取唯一的 [CDHash](https://developer.apple.com/documentation/technotes/tn3126-inside-code-signing-hashes)，加到安装后的 [Developer ID 签名要求](https://developer.apple.com/documentation/technotes/tn3127-inside-code-signing-requirements)中。相同版本和构建号不足以通过。这个要求只在本次安装时使用，不影响之后由 Sparkle 安装下一版。
-- [安装后脚本](../packaging/scripts/postinstall)在交接 App 所有权之前核对 App、两份服务文件和旧注册是否已移除。加载 Recovery 后，等未结记录消失，再核对签名、文件、保护服务已登记、Engine 尚未登记和没有新义务，才能加载 Engine。随后核对整个安装内容、两项注册和恢复记录。命令行安装和无人登录时到此结束。交互安装还要以控制台用户身份打开 App，确认 GUI、后台版本、保护状态和休眠设置。任一步失败都不报告成功。脚本没有自动回滚文件，也不会为消除错误而直接删除 Recovery。重试从安装前检查开始，仍须原服务正常收尾。[中断与重试对照](ACCEPTANCE.md#安装完成的判断)
+- [安装后脚本](../packaging/scripts/postinstall)在交接 App 所有权之前核对 App、两份服务文件和旧注册是否已移除。加载 Recovery 后，等未结记录消失，再核对签名、文件、保护服务已登记、Engine 尚未登记和没有新义务，才能加载 Engine。随后核对整个安装内容、两项注册和恢复记录。命令行安装和无人登录时到此结束。交互安装还要以控制台用户身份打开 App，确认 GUI、后台版本、保护状态和休眠设置。任一步失败都不报告成功。脚本没有自动回滚文件，也不会为消除错误而直接删除 Recovery。重试从安装前检查开始，仍须原服务正常收尾。[中断与重试验收](ACCEPTANCE.md#安装完成的判断)
 - 发行检查从 arm64 Mach-O 载入命令读取三项产品程序及五项 Sparkle 程序的目标平台与最低版本。任一程序要求的系统高于 App 声明时停止打包。最低版本上的实际启动仍需另测。
 
 ## 发行保护
@@ -69,17 +69,19 @@ xcrun notarytool history --keychain-profile "$LIDKEEP_NOTARY_PROFILE"
 在已配置签名、公证和 GitHub 写权限的发行机上，基于公开的 `main` 提交好代码，保持工作区干净。版本号必填，更新说明可省略。
 
 ```sh
-./script/release.py 0.34.0 "本次更新说明" --dry-run
-./script/release.py 0.34.0 "本次更新说明"
+./script/release.py 0.34.3 "本次更新说明" --dry-run
+./script/release.py 0.34.3 "本次更新说明"
 ```
 
-第一条只预览标签、下载链接和发布说明。第二条会正式发布，**包括 App 自动更新**。默认使用钥匙串里的 `LidKeep-Notary`，可用 `LIDKEEP_NOTARY_PROFILE` 指定其他配置。实机验收会运行故障测试并短暂改变休眠设置。请保持开盖、暂停合盖运行。发行脚本不再保存旧安装和用户偏好的长期副本。
+第一条只预览。第二条会正式发布，**包括 App 自动更新**。示例版本号须换成尚未使用的新版本。默认公证配置为 `LidKeep-Notary`，可通过 `LIDKEEP_NOTARY_PROFILE` 指定。实机检查可能短暂改变休眠设置，请保持开盖、暂停合盖运行并接电。
 
-脚本递增构建号，把版本和中英文首页、指南中的下载链接一起提交到本地。测试、签名、公证通过后，给该提交打标签，核对 GitHub 自动生成的源码包，发布首装包和校验文件。两个文件都能匿名下载且摘要一致，才推送同一提交到 `main`，最后发布自动更新。
+1. 递增构建号，提交版本和双语下载链接。发布说明从 `Package.resolved` 读取源码依赖，从 SwiftPM 二进制目标与[已核对的提交](../script/release.py)取得 Sparkle 源码链接。
+2. 按[改动范围](MAINTENANCE.md#测试与证据)检查。验收、签名、公证通过后，首次安装包和唯一一份更新 ZIP 存放在 `dist/releases/`，签名清单在 `dist/update-feed/appcast.xml`。
+3. 给本次提交打标签并核对 GitHub 源码包。安装包和校验文件都能匿名下载且摘要相符后，再推送 `main`。发布自动更新前重新核对标签和工作区，同一次发布只下载一次源码包。
+4. 验签线上清单并排除降级、同号异包。确认 ZIP 可下载后再更新清单。上传使用本机已签名的原文，重试同一条目时复用线上原文。
+5. 公网验证通过后清理旧 ZIP 和安装发行页，保留源码标签、提交历史、草稿、预发布及含其他附件的发行页。按 UUID 保留最新版的三份 dSYM。缺失或不匹配时不删除符号。清理后可能无法还原旧版独有的崩溃地址。
 
-发布完成后只保留最新版安装包和自动更新包。每次发布的是完整应用，旧版可以直接更新。脚本先验签已有清单、核对构建号并确认新版 ZIP 可下载，再发布只含最新版的签名清单。公开地址返回的清单与发布内容一致后，才清理旧 ZIP。完整发行流程还会移除旧安装包的 GitHub Release 和本地旧产物，保留源码标签和提交历史。草稿、预发布版和带有其他附件的安装发行页不参与清理。
-
-完整发布成功后，脚本根据发行记录核对本机构建，再按 UUID 保留主程序、Engine 和 Recovery 的三份 dSYM。任一份缺失或不匹配时，保留全部调试符号。清理后，旧版独有的崩溃地址可能无法再还原到源码行。
+`LIDKEEP_RELEASE_PUBLISHED` 表示首装和自动更新均已上线。`LIDKEEP_CLEANUP_PENDING` 表示仍有旧文件未清理，已上线的版本继续有效。保留原提交、版本号和说明重试，不要递增版本号。
 
 旧二进制文件的直链会失效。长期分享请使用[最新版下载页](https://github.com/ysun198/LidKeep/releases/latest)。调整最低系统要求或服务频道前，先确认旧用户的升级路径。
 
@@ -95,8 +97,8 @@ xcrun notarytool history --keychain-profile "$LIDKEEP_NOTARY_PROFILE"
 | `python3 -B script/validate_runtime.py --faults` | 在本机生成对应构建的实机运行及恢复验收回执 |
 | `packaging/package_distribution.sh package` | 通过发行预检后，用可信时间戳签名 App 和内嵌程序，生成公证输入 |
 | `packaging/package_distribution.sh notarize <发行 PKG 路径>` | 先公证并装订 App，从同一 App 生成更新 ZIP 和首装 PKG。签名、公证并装订 PKG 后，在本机暂存签名清单与更新 ZIP。按摘要和提交 ID 续接中断的请求 |
-| `packaging/package_distribution.sh appcast` | 在 `dist/update-feed/` 准备签名清单和当前更新 ZIP，供本机核对 |
-| `packaging/package_distribution.sh publish` | 先在本机核对验收构建、公证记录与签名清单首项，核对 Git 标签和源码包内的文件，再验签线上历史，上传编译好的更新 ZIP。公开地址可下载且摘要相符后，提交签名清单并校验线上内容 |
+| `packaging/package_distribution.sh appcast` | 从正式 ZIP 生成签名清单并原子替换本机 XML |
+| `packaging/package_distribution.sh publish` | 独立核对 Git 标签、源码包和本机签名，发布自动更新并清理旧 ZIP。不会发布首装包 |
 
 执行公证前导出 `LIDKEEP_NOTARY_PROFILE=LidKeep-Notary`。成品在 `dist/releases/`。首装使用通过公证的 `.pkg`。GitHub 更新发布使用同一构建的 `.zip` 和签名清单。[Apple 代码签名](https://developer.apple.com/documentation/xcode/creating-distribution-signed-code-for-the-mac/) · [Apple 公证](https://developer.apple.com/documentation/security/notarizing-macos-software-before-distribution)
 

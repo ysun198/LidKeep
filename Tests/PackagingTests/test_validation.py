@@ -2,6 +2,7 @@
 # SPDX-License-Identifier: GPL-3.0-only
 
 import hashlib
+import plistlib
 from pathlib import Path
 import sys
 import tempfile
@@ -10,7 +11,7 @@ from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / 'script'))
 import validation as gate
-from check_quality import run_check, summarized_check
+from check_quality import reusable_checks, run_check, summarized_check
 
 DISCOVERED = ['LidKeepCoreTests.CoreTests/testA', 'LidKeepCoreTests.CoreTests/testB',
               'LidKeepCoreTests.PolicyTests/testMatrix', 'LidKeepAppTests.AppTests/testA',
@@ -62,6 +63,7 @@ class ValidationTests(unittest.TestCase):
                    'packaging': ''.join('SPARKLE_PROBE ' + case + '\n' for case in gate.SPARKLE_PROBES)
                    + 'Ran 10 tests in 0.05s\n\nOK\n'}
         self.quality = {'status': 'passed', 'inputs': gate.quality_inputs(self.root), 'swift_version': 'test Swift',
+                        'environment': self.environment,
                         'checks': {k: summarized_check(k, v, discovered=DISCOVERED) for k, v in outputs.items()}}
         normal = {'passed': True, 'quit_from_active': True, 'auxiliary_client_alive': True,
                   'service_processes_stopped': True, 'start_without_gui_rejected': True, 'quit_exit_code': 0,
@@ -71,7 +73,7 @@ class ValidationTests(unittest.TestCase):
                   'idle': {'seconds': 5}}
         fault = {'passed': True, 'configuration': 'debug', 'app_survived': True,
                  'injected_sources': {'source.swift': 'fixture'}, 'instrumented_binary_sha256': binaries.copy()}
-        self.runtime = {'status': 'passed', 'inputs': gate.quality_inputs(self.root), 'environment': self.environment,
+        self.runtime = {'status': 'passed', 'inputs': gate.runtime_inputs(self.root), 'environment': self.environment,
                         'binary_sha256': binaries, 'normal': normal, 'identity_passes': 6,
                         'faults': {'inputs': gate.safety_inputs(self.root), 'environment': self.environment,
                                    'cases': {k: fault.copy() for k in gate.FAULT_CASES}}}
@@ -261,7 +263,64 @@ class ValidationTests(unittest.TestCase):
             path.parent.mkdir(parents=True, exist_ok=True)
             baseline = gate.safety_inputs(self.root)
             path.write_text('changed')
+            path.chmod(0o755)
             self.assertNotEqual(gate.safety_inputs(self.root), baseline)
+
+    def test_publication_changes_only_need_the_packaging_suite(self):
+        previous = dict(self.quality, environment=self.environment)
+        for name in (*gate.PUBLISH_TOOLS, 'Tests/PackagingTests/test_publish.py'):
+            file = self.root / name
+            file.parent.mkdir(exist_ok=True, parents=True)
+            file.write_text('new release tooling')
+            with self.subTest(name=name):
+                self.assertEqual(set(reusable_checks(previous, gate.quality_inputs(self.root), self.environment)),
+                                 {'format', 'isolation', 'debug', 'release'})
+                gate.require_runtime(self.root, self.build)
+                with self.assertRaises(ValueError):
+                    gate.require_quality(self.root, self.build)
+        self.assertFalse(reusable_checks(previous, gate.quality_inputs(self.root), dict(self.environment, sdk_version='new')))
+        self.assertFalse(reusable_checks(dict(previous, status='failed'), gate.quality_inputs(self.root), self.environment))
+
+    def test_signing_installation_or_unknown_tools_require_all_checks(self):
+        previous = dict(self.quality, environment=self.environment)
+        for name in ('script/release_signing.py', 'packaging/scripts/postinstall', 'packaging/release_installer.py',
+                     'script/unknown.py', 'Sources/LidKeepCore/Core.swift', 'Sources/LidKeepApp/Services/NativeLidLock.swift'):
+            file = self.root / name
+            file.parent.mkdir(exist_ok=True, parents=True)
+            original = file.read_bytes() if file.exists() else None
+            file.write_text('changed')
+            file.chmod(0o755)
+            with self.subTest(name=name):
+                self.assertFalse(reusable_checks(previous, gate.quality_inputs(self.root), self.environment))
+                self.assertFalse(gate.validated_faults(self.runtime, gate.safety_inputs(self.root), self.environment))
+                with self.assertRaisesRegex(ValueError, 'current inputs'):
+                    gate.require_runtime(self.root, self.build)
+            file.unlink()
+            if original is not None:
+                file.write_bytes(original)
+
+    def test_version_and_settings_changes_preserve_only_complete_fault_results(self):
+        info = self.root / 'Resources/Info.plist'
+        info.parent.mkdir()
+        values = dict(CFBundleVersion='100', CFBundleShortVersionString='0.1.0', CFBundleIdentifier='test')
+        info.write_bytes(plistlib.dumps(values))
+        self.runtime['inputs'] = gate.runtime_inputs(self.root)
+        self.runtime['faults']['inputs'] = gate.safety_inputs(self.root)
+        self.save()
+        settings = self.root / 'Sources/LidKeepApp/Settings/Layout.swift'
+        settings.parent.mkdir(parents=True)
+        settings.write_text('new layout')
+        info.write_bytes(plistlib.dumps(dict(values, CFBundleVersion='101', CFBundleShortVersionString='0.1.1')))
+        with self.assertRaisesRegex(ValueError, 'current inputs'):
+            gate.require_runtime(self.root, self.build)
+        safety = gate.safety_inputs(self.root)
+        self.assertTrue(gate.validated_faults(self.runtime, safety, self.environment))
+        self.assertFalse(gate.validated_faults(dict(self.runtime, status='failed'), safety, self.environment))
+        self.assertFalse(gate.validated_faults(self.runtime, safety, dict(self.environment, os_build='other')))
+        info.write_bytes(plistlib.dumps(dict(values, CFBundleIdentifier='other')))
+        self.assertNotEqual(safety, gate.safety_inputs(self.root))
+        del self.runtime['faults']['cases']['observation-stall']
+        self.assertFalse(gate.validated_faults(self.runtime, safety, self.environment))
 
     def testChangingOnlyATestInvalidatesTheReceipt(self):
         (self.root / 'Tests/CoreTests.swift').write_text('changed test')
