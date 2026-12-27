@@ -6,7 +6,7 @@
 </p>
 
 <p align="center">
-  <a href="https://github.com/ysun198/LidKeep/releases/download/installer-0.34.1-198/LidKeep-0.34.1-198-arm64.pkg"><strong>Download 0.34.1</strong></a> ·
+  <a href="https://github.com/ysun198/LidKeep/releases/download/installer-0.34.2-199/LidKeep-0.34.2-199-arm64.pkg"><strong>Download 0.34.2</strong></a> ·
   <a href="docs/GUIDE.en.md">Guide</a> ·
   <a href="README.md">简体中文</a><br>
   <sub>Apple silicon &nbsp;·&nbsp; macOS 15+ &nbsp;·&nbsp; Chinese UI</sub>
