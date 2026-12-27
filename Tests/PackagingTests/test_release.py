@@ -13,8 +13,10 @@ import sys
 import tempfile
 import unittest
 from unittest.mock import patch
+from uuid import uuid4
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / 'script'))
+import app_bundle
 import release as flow
 
 
@@ -55,6 +57,7 @@ class ReleaseTests(unittest.TestCase):
         use(patch.object(flow.installer, 'notarize', side_effect=self.package))
         use(patch.object(flow.installer.generate_update_feed, 'export_feed'))
         self.update = use(patch.object(flow.updates, 'main'))
+        self.prune_symbols = use(patch.object(flow, 'prune_debug_symbols'))
         use(patch.object(flow.updates, 'gh', side_effect=self.github))
         use(patch.object(flow.updates, 'download', side_effect=self.source_zip))
         self.download = use(patch.object(flow.updates, 'wait_for_download', side_effect=self.public_download))
@@ -123,6 +126,7 @@ class ReleaseTests(unittest.TestCase):
             flow.release(self.version, '')
         self.commands.assert_not_called()
         self.update.assert_not_called()
+        self.prune_symbols.assert_not_called()
 
     def test_interrupted_upload_reuses_commit_and_assets_before_notifying_users(self):
         self.interrupt = True
@@ -131,6 +135,7 @@ class ReleaseTests(unittest.TestCase):
         commit = self.remote_commit(self.tag)
         self.assertEqual(self.remote_commit('main'), self.base)
         self.update.assert_not_called()
+        self.prune_symbols.assert_not_called()
         self.interrupt = False
         flow.release(self.version, '改进下载')
         self.assertEqual(self.commands.call_count, 2)  # Quality and runtime checks ran once each.
@@ -150,6 +155,7 @@ class ReleaseTests(unittest.TestCase):
             flow.release(self.version, '')
         self.assertEqual(self.remote_commit('main'), self.base)
         self.update.assert_not_called()
+        self.prune_symbols.assert_not_called()
 
     def test_retry_after_feed_failure_keeps_the_published_installation(self):
         self.update.side_effect = TimeoutError('feed')
@@ -160,11 +166,13 @@ class ReleaseTests(unittest.TestCase):
                 flow.release(self.version, '')
             prune.assert_not_called()
             local.assert_not_called()
+            self.prune_symbols.assert_not_called()
         self.base = self.remote_commit(self.tag)
         self.assertEqual(self.remote_commit('main'), self.base)
         self.update.reset_mock(side_effect=True)
         flow.release(self.version, '')
         self.update.assert_called_once_with()
+        self.prune_symbols.assert_called_once_with({'source_commit': self.base})
         self.assertEqual(len(self.releases), 1)
         self.assertEqual(flow.git('rev-parse', 'HEAD'), self.base)
         self.assertEqual(self.commands.call_count, 2)
@@ -226,3 +234,65 @@ class RetentionTests(unittest.TestCase):
             self.assertFalse(old.exists() or old.with_suffix('.app.zip').exists() or old.with_suffix('.build.json').exists())
             self.assertFalse(interrupted.with_suffix('.build.json').exists())
             self.assertTrue(all(p.exists() for p in (pending, current, newer, notes, unfinished, changed)))
+
+
+class SymbolRetentionTests(unittest.TestCase):
+    def setUp(self):
+        stack = ExitStack()
+        self.addCleanup(stack.close)
+        use = stack.enter_context
+        root = Path(use(tempfile.TemporaryDirectory())).resolve()
+        self.symbols = root / 'debug-symbols'
+        app = root / 'LidKeep.app'
+        self.binaries = app / 'Contents/MacOS'
+        self.binaries.mkdir(parents=True)
+        use(patch.object(app_bundle, 'APP', app))
+        use(patch.object(app_bundle, 'macho_uuid', side_effect=Path.read_text))
+        self.current = {}
+        for name in app_bundle.EXECUTABLES:
+            identifier = str(uuid4()).upper()
+            (self.binaries / name).write_text(identifier)
+            self.current[name] = self.symbol(name, identifier)
+        self.record = dict(binary_sha256={name: flow.file_sha256(self.binaries / name) for name in self.current})
+        self.old = self.symbol('LidKeep', str(uuid4()).upper())
+
+    def symbol(self, name, identifier):
+        folder = self.symbols / f'{name}-{identifier}.dSYM'
+        dwarf = folder / 'Contents/Resources/DWARF' / name
+        dwarf.parent.mkdir(parents=True)
+        dwarf.write_text(identifier)
+        return folder
+
+    def test_only_verified_lidkeep_symbols_are_pruned_and_retry_is_safe(self):
+        unrelated = self.symbol('Other', str(uuid4()).upper())
+        renamed = self.symbol('LidKeepEngine', str(uuid4()).upper())
+        (renamed / 'Contents/Resources/DWARF/LidKeepEngine').write_text('different')
+        link = self.symbols / ('LidKeep-' + str(uuid4()).upper() + '.dSYM')
+        link.symlink_to(self.current['LidKeep'])
+        for _ in range(2):
+            flow.prune_debug_symbols(self.record)
+            self.assertEqual(set(self.symbols.iterdir()), {*self.current.values(), unrelated, renamed, link})
+
+    def test_missing_or_mismatched_current_symbols_leave_every_old_bundle_intact(self):
+        dwarf = self.current['LidKeepRecovery'] / 'Contents/Resources/DWARF/LidKeepRecovery'
+        dwarf.unlink()
+        for missing in (True, False):
+            if not missing:
+                dwarf.write_text('other build')
+            with self.assertRaisesRegex(ValueError, '缺失或不匹配'):
+                flow.prune_debug_symbols(self.record)
+            self.assertTrue(self.old.exists())
+
+    def test_a_different_local_build_cannot_retire_the_published_symbols(self):
+        (self.binaries / 'LidKeep').write_text('different build')
+        with self.assertRaisesRegex(ValueError, 'executable changed'):
+            flow.prune_debug_symbols(self.record)
+        self.assertTrue(self.old.exists())
+
+    def test_redirected_symbol_directory_is_never_cleaned(self):
+        external = self.symbols.with_name('external')
+        self.symbols.rename(external)
+        self.symbols.symlink_to(external)
+        with self.assertRaisesRegex(ValueError, '符号链接'):
+            flow.prune_debug_symbols(self.record)
+        self.assertTrue((external / self.old.name).exists())

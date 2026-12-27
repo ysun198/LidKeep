@@ -4,6 +4,7 @@
 
 """Build and run the standalone LidKeep bundle."""
 import argparse
+from contextlib import contextmanager
 import ctypes
 import fcntl
 import hashlib
@@ -102,11 +103,19 @@ def installer_services():
     return SIGNING_TEAM_ID
 
 
-def install_bundle(stage, pending_manifest, project=None):
-    # Serialize the manifest and both bundle replacements on the fixed dist directory.
+@contextmanager
+def bundle_lock():
+    """Keep the build, its manifest and its symbols together when dist changes."""
     descriptor = os.open(APP.parent, os.O_RDONLY)
     try:
         fcntl.flock(descriptor, fcntl.LOCK_EX)
+        yield
+    finally:
+        os.close(descriptor)
+
+
+def install_bundle(stage, pending_manifest, project=None):
+    with bundle_lock():
         if project is not None:
             require_sources(json.loads(pending_manifest.read_text()), project)
         for symbols in stage.parent.glob('*.dSYM'):
@@ -115,8 +124,6 @@ def install_bundle(stage, pending_manifest, project=None):
             if not destination.exists():
                 symbols.rename(destination)
         replace_bundle(stage, pending_manifest)
-    finally:
-        os.close(descriptor)
 
 
 def discard_development_backup(backup):
@@ -325,13 +332,39 @@ def macho_uuid(path):
     return identifiers[0]
 
 
+def symbol_name(name, identifier):
+    return f'{name}-{identifier}.dSYM'
+
+
 def prepare_release_binary(binary, work):
     identifier = macho_uuid(binary)
-    symbols = work / f'{binary.name}-{identifier}.dSYM'
+    symbols = work / symbol_name(binary.name, identifier)
     command(['xcrun', 'dsymutil', binary, '-o', symbols])
     command(['xcrun', 'strip', '-u', '-r', binary])
     if macho_uuid(symbols) != identifier or macho_uuid(binary) != identifier:
         raise ValueError(f'Release symbols do not match {binary.name}')
+
+
+def prune_debug_symbols(record):
+    """Retain the published executables' UUIDs, including those reused across builds."""
+    with bundle_lock():
+        verify_executables(APP, record)
+        root = APP.parent / 'debug-symbols'
+        if root.resolve() != root:
+            raise ValueError('调试符号目录不能是符号链接。')
+        current = {symbol_name(name, macho_uuid(APP / 'Contents/MacOS' / name)) for name in EXECUTABLES}
+        verified = set()
+        for symbols in root.glob('*.dSYM'):
+            name = symbols.stem.partition('-')[0]
+            dwarf = symbols / 'Contents/Resources/DWARF' / name
+            if name not in EXECUTABLES or not dwarf.is_file() or dwarf.resolve() != dwarf:
+                continue
+            if symbols.name == symbol_name(name, macho_uuid(dwarf)):
+                verified.add(symbols.name)
+        if not current <= verified:
+            raise ValueError('当前发行版的调试符号缺失或不匹配，已保留全部符号。')
+        for name in sorted(verified - current):
+            shutil.rmtree(root / name)
 
 
 def build(configuration, project=PROJECT, *, check_bundle=False):

@@ -18,6 +18,7 @@ sys.dont_write_bytecode = True
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'packaging'))
 import publish_github_updates as updates
 import release_installer as installer
+from app_bundle import prune_debug_symbols
 from bundle_layout import ARCHITECTURE, PROJECT, older_release, release_stem
 from export_source import source_commit, source_files
 from source_notice import SOURCE_REPOSITORY, release_asset_base, release_tag, source_url
@@ -199,8 +200,8 @@ def release(version, notes, *, dry_run=False):
     commit = commit_version(info, changes)
     build(package)
     check_origin()
-    if (installer.read_receipt(package.with_suffix('.build.json')).get('source_commit') != commit
-            or source_commit(PROJECT, source_files(PROJECT)) != commit):
+    record = installer.read_receipt(package.with_suffix('.build.json'))
+    if record.get('source_commit') != commit or source_commit(PROJECT, source_files(PROJECT)) != commit:
         raise ValueError('安装包与当前源码提交不一致。')
     publish_installer(package, commit, body)
     # Keep the previous download link on main until both new files are public.
@@ -210,6 +211,7 @@ def release(version, notes, *, dry_run=False):
     updates.main()
     prune_installers(package)
     installer.release_files.prune_previous(package)
+    prune_debug_symbols(record)
 
 
 if __name__ == '__main__':

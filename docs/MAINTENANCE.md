@@ -54,7 +54,7 @@ python3 -B script/export_source.py dist/LidKeep-source.zip
 
 保留当前的 `dist/LidKeep.app`、构建清单、验收回执和最新发行产物。确认线上下载和本机安装后，清理过期安装副本、旧更新暂存目录和重复的源码包。公开版本的源码可从 Git 标签获取。
 
-用 `xcrun dwarfdump --uuid` 对照可执行文件和调试符号。已发布版本的 dSYM 可用于分析旧版本崩溃，保存在 `dist/debug-symbols/`。
+用 `xcrun dwarfdump --uuid` 对照可执行文件和调试符号。每次[完整发布](DISTRIBUTION.md)成功后，`dist/debug-symbols/` 只保留与最新版三个程序匹配的 dSYM。不同版本可能复用同一份符号，请勿按日期清理。
 
 ## 构建与服务
 
@@ -68,7 +68,7 @@ PKG 负责 `/Applications/LidKeep.app` 和 `/Library/LaunchDaemons/` 下本产�
 
 **改服务定义需要迁移方案。** 调整团队、服务名或安装路径时，要同时审查服务文件与程序身份。改缩进或行尾也会改变频道。更新前先从已有签名包核对旧定义，决定允许迁移的旧版本，针对升级中断和旧服务留存添加回归，再更新[频道兼容性检查](../Tests/PackagingTests/test_pkg.py)。现有安装遇到未知文件会原样保留并停止覆盖。不要通过关闭核对强行重装。
 
-文件摘要由构建、验收和分发共用的校验工具计算。构建停止期间可清理 `.build/`。保留 `dist/` 中的当前签名产物、回执及发行材料。已分发版本的 dSYM 随本机发行材料归档。
+文件摘要由构建、验收和分发共用的校验工具计算。构建停止期间可清理 `.build/`。保留 `dist/` 中的当前签名产物、回执及发行材料。
 
 ## 测试与证据
 
