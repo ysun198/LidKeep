@@ -7,13 +7,17 @@ final class ApplicationLifetimeSession: NSObject, ApplicationLifetimeProtocol, S
     private let id: String
     private let uid: UInt32
     private let runtime: RecoveryRuntime
-    init(id: String, uid: UInt32, runtime: RecoveryRuntime) {
+    private let installation: InstallationObserver?
+    @ServiceActor init(id: String, uid: UInt32, runtime: RecoveryRuntime) {
+        installation = runtime.installation
         self.id = id
         self.uid = uid
         self.runtime = runtime
     }
 
     func attach(allowsControl: Bool, revision: UInt64, withReply reply: @escaping @Sendable (Bool) -> Void) {
+        // This native XPC callback is independent of the proof queue.
+        let console = installation?.matchesInstallation == true ? SystemIdentity.consoleUID() : nil
         ServiceActor.enqueue {
             // Invalidation can overtake a queued attach. A dead connection
             // must never leave behind an owner that can no longer disconnect.
@@ -22,7 +26,8 @@ final class ApplicationLifetimeSession: NSObject, ApplicationLifetimeProtocol, S
                 return
             }
             reply(
-                self.runtime.attachApplication(self.id, uid: self.uid, allowsControl: allowsControl, revision: revision)
+                self.runtime.attachApplication(
+                    self.id, uid: self.uid, console: console, allowsControl: allowsControl, revision: revision)
             )
         }
     }

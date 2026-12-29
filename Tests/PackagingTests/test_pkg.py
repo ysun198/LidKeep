@@ -1,6 +1,7 @@
 # SPDX-FileCopyrightText: 2026 LidKeep contributors
 # SPDX-License-Identifier: GPL-3.0-only
 
+from itertools import product
 import json
 import os
 from pathlib import Path
@@ -18,6 +19,7 @@ ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / 'packaging'))
 sys.path.insert(0, str(ROOT / 'script'))
 
+import app_bundle
 import build_pkg as pkg
 import generate_update_feed as feed
 import publish_github_updates as publish
@@ -623,6 +625,58 @@ class PackageTests(unittest.TestCase):
             self.assertEqual(gh.call_args_list, [call('api', publish.API),
                              call('api', publish.API + '/releases/assets/6', '--method', 'DELETE')])
             commit.assert_not_called()
+
+    def test_launchd_query_failure_is_not_evidence_of_absence(self):
+        for status in (0, 113, 5, -9):
+            with patch.object(app_bundle.subprocess, 'run', return_value=SimpleNamespace(returncode=status)):
+                if status in (0, 113):
+                    self.assertEqual(app_bundle.service_job('test', 'engine').returncode, status)
+                else:
+                    with self.assertRaises(RuntimeError):
+                        app_bundle.service_job('test', 'engine')
+
+    def test_developer_build_publishes_complete_directories_and_rolls_back_on_receipt_failure(self):
+        for managed, previous, fail in product((False, True), repeat=3):
+            with self.subTest(managed=managed, previous=previous, fail=fail), tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                app = root / 'dist/LidKeep.app'
+                app.parent.mkdir()
+                installed = root / 'Applications/LidKeep.app'
+                stage = root / 'stage/LidKeep.app'
+                manifest = root / 'new.json'
+                if not fail:
+                    manifest.write_text('new')
+                receipt = app.parent / 'current-build.json'
+                receipt.write_text('old')
+                info = plistlib.dumps({'CFBundleIdentifier': pkg.APP_ID, pkg.MANAGED_KEY: managed})
+                for path in (stage, *([app] if previous else []), *([installed] if managed else [])):
+                    (path / 'Contents').mkdir(parents=True)
+                    (path / 'Contents/Info.plist').write_bytes(info)
+                    (path / 'version').write_text('new' if path == stage else 'old')
+
+                def command(args, **kwargs):
+                    if args[0] == '/usr/bin/ditto':
+                        shutil.copytree(*args[1:])
+
+                jobs = pkg.SIGNING_TEAM_ID if managed else None
+                with patch.multiple(app_bundle, APP=app, INSTALLED_APP=installed, command=command,
+                                    installer_services=lambda: jobs, verify_publisher=Mock(),
+                                    service_job=Mock(return_value=SimpleNamespace(returncode=113)),
+                                    owned_pids=Mock(return_value=[]), stop=Mock()), patch.object(
+                    Path, 'home', return_value=root
+                ), patch.object(Path, 'rename', side_effect=AssertionError('Nonatomic bundle replacement')):
+                    if fail:
+                        with self.assertRaises(FileNotFoundError):
+                            app_bundle.replace_bundle(stage, manifest)
+                    else:
+                        app_bundle.replace_bundle(stage, manifest)
+                self.assertEqual(receipt.read_text(), 'old' if fail else 'new')
+                self.assertEqual(app.exists(), previous or not fail)
+                if app.exists():
+                    self.assertEqual((app / 'version').read_text(), receipt.read_text())
+                if managed:
+                    self.assertEqual((installed / 'version').read_text(), receipt.read_text())
+                    self.assertEqual(list(installed.parent.iterdir()), [installed])
 
     def test_development_cleanup_preserves_mixed_owner_installed_bundle(self):
         with tempfile.TemporaryDirectory() as directory:

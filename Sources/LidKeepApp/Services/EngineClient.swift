@@ -67,6 +67,8 @@ final class XPCReply<Value: Sendable>: Sendable {
 
 @MainActor
 protocol EngineServing: AnyObject {
+    var safetyLink: ServiceChannel.Link? { get }
+    var onControl: (@Sendable (UUID, EngineSnapshot) -> Void)? { get set }
     var onSnapshot: ((EngineSnapshot) -> Void)? { get set }
     var onDisconnect: (() -> Void)? { get set }
     func send(_ request: EngineRequest) async throws -> EngineSnapshot
@@ -117,6 +119,7 @@ final class EngineClient: EngineServing {
     private let channel = ServiceChannel()
     private let logger = Logger(subsystem: Configuration.appID, category: "app-transport")
     var onSnapshot: ((EngineSnapshot) -> Void)?
+    var onControl: (@Sendable (UUID, EngineSnapshot) -> Void)?
     var onDisconnect: (() -> Void)? {
         get { channel.onDisconnect }
         set { channel.onDisconnect = newValue }
@@ -132,39 +135,9 @@ final class EngineClient: EngineServing {
             throw EngineRequestError(message: "操作已过期，请重试。")
         }
         let link = try channel.ready ?? connect()
-        let connection = link.connection
         let id = link.id
         do {
-            let snapshot: EngineSnapshot = try await withCheckedThrowingContinuation { continuation in
-                let once = XPCReply(continuation, expiresAt: request.deadline.expiresAt)
-                guard
-                    let proxy = connection.remoteObjectProxyWithErrorHandler({ @Sendable error in
-                        once.finish(.failure(error))
-                    })
-                        as? EngineProtocol
-                else {
-                    once.finish(.failure(ServiceError("无法访问后台服务。")))
-                    return
-                }
-                let reply: @Sendable (Data?, String?) -> Void = { data, message in
-                    if let message {
-                        once.finish(.failure(EngineRequestError(message: message)))
-                        return
-                    }
-                    guard let data else {
-                        once.finish(.failure(ServiceError("后台返回了空状态。")))
-                        return
-                    }
-                    do { once.finish(.success(try EngineSnapshot.decodeObservation(data))) } catch {
-                        once.finish(.failure(error))
-                    }
-                }
-                do {
-                    proxy.request(try JSONEncoder().encode(request), withReply: reply)
-                } catch {
-                    once.finish(.failure(error))
-                }
-            }
+            let snapshot = try await link.request(request)
             // A decoded reply can wait for MainActor while the connection is
             // replaced. It must not overwrite the new service's current state.
             guard channel.ready?.id == id else {
@@ -189,6 +162,10 @@ final class EngineClient: EngineServing {
         }
     }
 
+    // The lock coordinator uses this same signed link and reply decoder.
+    // It cannot connect a new client or borrow a replacement generation.
+    var safetyLink: ServiceChannel.Link? { channel.ready }
+
     private func connect() throws -> ServiceChannel.Link {
         let connection = NSXPCConnection(machServiceName: Configuration.engineID, options: .privileged)
         connection.setCodeSigningRequirement(try SystemIdentity.requirement(identifier: Configuration.engineID))
@@ -196,10 +173,12 @@ final class EngineClient: EngineServing {
         connection.exportedInterface = NSXPCInterface(with: EngineEventsProtocol.self)
         let link = ServiceChannel.Link(connection: connection)
         let id = link.id
-        connection.exportedObject = EngineEvents { [weak self] data in
+        connection.exportedObject = EngineEvents { [weak self, onControl] data in
+            let decoded = try? EngineSnapshot.decodeObservation(data)
+            if let decoded { onControl?(id, decoded) }
             Task { @MainActor in
                 guard let self, self.channel.ready?.id == id else { return }
-                guard let value = try? EngineSnapshot.decodeObservation(data) else {
+                guard let value = decoded else {
                     self.channel.disconnect(id)
                     return
                 }

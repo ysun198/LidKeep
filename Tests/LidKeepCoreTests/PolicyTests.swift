@@ -418,7 +418,7 @@ final class PolicyTests: XCTestCase {
 
     func testMonotonicLeaseChecksRejectClockAndBootAnomalies() {
         XCTAssertTrue(LeaseRules.isFresh(10, now: 29.9, timeout: 20))
-        for pulse in [10, -1, 100, .nan, .infinity] {
+        for pulse in [10, -1, 30.0.nextUp, 30.5, 100, .nan, .infinity] {
             XCTAssertFalse(LeaseRules.isFresh(pulse, now: 30, timeout: 20))
         }
         XCTAssertFalse(

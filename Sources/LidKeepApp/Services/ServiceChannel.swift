@@ -1,12 +1,45 @@
 import Foundation
+import LidKeepCore
+import LidKeepSystem
 
 /// One lifetime for the XPC object and its identity. Only the current link
 /// may announce a loss. Explicit retirement never requests a reconnect.
 @MainActor
 final class ServiceChannel {
-    struct Link {
+    /// Foundation does not annotate NSXPCConnection as Sendable. Configuration,
+    /// activation and replacement stay on MainActor. The only cross-queue
+    /// operations on an already active link are sending an RPC and invalidation.
+    struct Link: @unchecked Sendable {
         let id = UUID()
-        let connection: NSXPCConnection
+        private let peer: NSXPCConnection
+
+        @MainActor init(connection: NSXPCConnection) { peer = connection }
+        @MainActor var connection: NSXPCConnection { peer }
+        func invalidate() { peer.invalidate() }
+
+        func request(_ request: EngineRequest) async throws -> EngineSnapshot {
+            try await withCheckedThrowingContinuation { continuation in
+                let once = XPCReply(continuation, expiresAt: request.deadline.expiresAt)
+                guard
+                    let proxy = peer.remoteObjectProxyWithErrorHandler({ @Sendable error in
+                        once.finish(.failure(error))
+                    }) as? EngineProtocol
+                else {
+                    once.finish(.failure(ServiceError("无法访问后台服务。")))
+                    return
+                }
+                do {
+                    try proxy.request(JSONEncoder().encode(request)) { @Sendable data, message in
+                        once.finish(
+                            Result {
+                                if let message { throw EngineRequestError(message: message) }
+                                guard let data else { throw ServiceError("后台返回了空状态。") }
+                                return try EngineSnapshot.decodeObservation(data)
+                            })
+                    }
+                } catch { once.finish(.failure(error)) }
+            }
+        }
     }
 
     private enum State {

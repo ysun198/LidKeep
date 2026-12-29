@@ -8,6 +8,7 @@ final class ServiceDeadline {
     private let source = DispatchSource.makeTimerSource(flags: .strict, queue: ServiceActor.queue)
     private let action: @ServiceActor () -> Void
     private(set) var due: DispatchTime?
+    private(set) var deliveryDelay: TimeInterval = 0
 
     init(action: @escaping @ServiceActor () -> Void) {
         self.action = action
@@ -29,6 +30,7 @@ final class ServiceDeadline {
             source.schedule(deadline: due)
             return
         }
+        deliveryDelay = Double(now.uptimeNanoseconds - due.uptimeNanoseconds) / 1e9
         self.due = nil
         action()
     }
@@ -43,6 +45,7 @@ public final class ActivityScheduler {
     private let queue = ServiceActor.queue
     private let sample: @ServiceActor () -> Void
     private let deadline: ServiceDeadline
+    package var deliveryDelay: TimeInterval { deadline.deliveryDelay }
     private var sampling: DispatchSourceTimer?
     private var active = false
 

@@ -64,7 +64,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         let lidLock = LidLockController(desktop: lockDesktop)
         lidObserver = try? PowerChangeObserver(
             queue: .main,
-            action: {
+            action: { _ in
                 Task { @MainActor in
                     StatusMenuController.shared.refreshUpdateReminder()
                     StatusMenuController.shared.presentInterruption()

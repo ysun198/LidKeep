@@ -82,14 +82,39 @@ enum DesktopCompatibility {
         return result
     }
 
+    /// A known writer can veto immediately, even while an earlier daemon
+    /// inspection is blocked. A grant needs both observations to be clear.
+    private static let daemonReader = DispatchQueue(label: "LidKeep.desktop-writer", qos: .userInitiated)
+
+    @MainActor static func allowsControl(
+        appRunning: () -> Bool = {
+            recurringApplications.keys.contains { id in
+                NSRunningApplication.runningApplications(withBundleIdentifier: id).contains { !$0.isTerminated }
+            }
+        },
+        daemonRunning: @escaping @Sendable () -> Bool = { macMiniModeDaemonRunning() }
+    ) async -> Bool {
+        guard !appRunning() else { return false }
+        let running = await withCheckedContinuation { result in
+            daemonReader.async { result.resume(returning: daemonRunning()) }
+        }
+        return !running && !appRunning()
+    }
+
+    static func recurringWriters(in apps: [NSRunningApplication] = NSWorkspace.shared.runningApplications)
+        -> [SleepController]
+    {
+        let runningIDs = Set(apps.lazy.filter { !$0.isTerminated }.compactMap(\.bundleIdentifier))
+        return recurringWriters(runningIDs: runningIDs, daemonRunning: macMiniModeDaemonRunning())
+    }
+
+    // Explicit start and diagnostics can also name the current powerd owners.
     // Snapshot applications before reading powerd so a replacement process reusing a PID is not named.
     static func conflict(
         in apps: [NSRunningApplication] = NSWorkspace.shared.runningApplications,
         assertions: LidSleepAssertions = .current()
     ) -> SleepConflict? {
-        let runningIDs = Set(apps.lazy.filter { !$0.isTerminated }.compactMap(\.bundleIdentifier))
-        let writers = recurringWriters(runningIDs: runningIDs, daemonRunning: macMiniModeDaemonRunning())
-        return conflict(writers: writers, assertions: assertions) { pid in
+        return conflict(writers: recurringWriters(in: apps), assertions: assertions) { pid in
             guard let app = apps.first(where: { $0.processIdentifier == pid }), !app.isTerminated,
                 app.activationPolicy != .prohibited, let url = app.bundleURL, url.pathExtension == "app",
                 !url.path.hasPrefix("/System/Library/"), let name = app.localizedName

@@ -1,6 +1,7 @@
 import Darwin
 import Foundation
 import LidKeepCore
+import LightweightCodeRequirements
 import Security
 import SystemConfiguration
 
@@ -84,15 +85,20 @@ public enum SystemIdentity {
     }
 
     public static func currentProcess() throws -> ProcessIdentity {
+        guard let token = auditToken(of: mach_task_self_) else { throw ServiceError("无法读取控制进程身份。") }
+        return ProcessIdentity(pid: getpid(), auditToken: withUnsafeBytes(of: token) { Data($0) })
+    }
+
+    private static func auditToken(of task: mach_port_t) -> audit_token_t? {
         var token = audit_token_t()
-        var count = mach_msg_type_number_t(MemoryLayout<audit_token_t>.size / MemoryLayout<integer_t>.size)
+        let size = MemoryLayout<audit_token_t>.size / MemoryLayout<integer_t>.size
+        var count = mach_msg_type_number_t(size)
         let result = withUnsafeMutablePointer(to: &token) { pointer in
-            pointer.withMemoryRebound(to: integer_t.self, capacity: Int(count)) {
-                task_info(mach_task_self_, task_flavor_t(TASK_AUDIT_TOKEN), $0, &count)
+            pointer.withMemoryRebound(to: integer_t.self, capacity: size) {
+                task_info(task, task_flavor_t(TASK_AUDIT_TOKEN), $0, &count)
             }
         }
-        guard result == KERN_SUCCESS else { throw ServiceError("无法读取控制进程身份。") }
-        return ProcessIdentity(pid: getpid(), auditToken: withUnsafeBytes(of: token) { Data($0) })
+        return result == KERN_SUCCESS && count == size ? token : nil
     }
 
     static func nativeToken(_ identity: ProcessIdentity) throws -> audit_token_t {
@@ -129,10 +135,16 @@ public enum SystemIdentity {
             requirement: requirement(identifier: identifier, team: team))
     }
 
-    static func matchesRunningCode(pid: Int32, requirement: String) -> Bool {
-        matchesRunningCode(
-            attributes: [kSecGuestAttributePid as String: NSNumber(value: pid)] as CFDictionary,
-            requirement: requirement)
+    /// A PID from powerd is a lookup key, never a reusable grant. Bind this
+    /// check to the kernel's current process identity without opening the app.
+    static func matchesRunningCode(pid: pid_t, requirement: ProcessCodeRequirement) -> Bool {
+        var name: mach_port_t = 0
+        guard pid > 1, task_name_for_pid(mach_task_self_, pid, &name) == KERN_SUCCESS else { return false }
+        defer { mach_port_deallocate(mach_task_self_, name) }
+        guard let token = auditToken(of: name), audit_token_to_pid(token) == pid,
+            audit_token_to_pidversion(token) != 0, let task = SecTaskCreateWithAuditToken(nil, token)
+        else { return false }
+        return (try? SecTaskValidateForRequirement(task: task, requirement: requirement)) == true
     }
 
     private static func matchesRunningCode(attributes: CFDictionary, requirement: String) -> Bool {

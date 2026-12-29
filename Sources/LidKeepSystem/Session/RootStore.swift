@@ -147,7 +147,19 @@ public final class RootStore {
     func withLock<T>(timeout: TimeInterval = 2, _ operation: () throws -> T) throws -> T {
         // flock is per open file description and cannot detect reentry.
         guard !inTransaction else { throw StoreLockError.busy }
+        let started = ContinuousTime.now()
+        var acquired: TimeInterval?
+        defer {
+            let finished = ContinuousTime.now()
+            if finished - started >= RenewalCadence.slow {
+                let locked = acquired ?? finished
+                log.notice(
+                    "Slow transaction wait=\(locked - started, privacy: .public) hold=\(finished - locked, privacy: .public)"
+                )
+            }
+        }
         try acquire(controlFD, timeout: timeout)
+        acquired = ContinuousTime.now()
         defer {
             inTransaction = false
             _ = flock(controlFD, LOCK_UN)
@@ -225,28 +237,45 @@ public final class RootStore {
 
     private func diskStop() throws -> SessionStop? { try decode("last-stop.json") }
 
-    // The watchdog may fence Engine after it revokes but before last-stop.json
-    // can be saved. This slot is diagnostic only, outside the two power receipts.
-    private static let lossOffset = PowerFact.settled.offset + off_t(SHA256.Digest.byteCount)
-
-    func noteRecoveryLoss(_ generation: String) {
-        guard let id = UUID(uuidString: generation) else { return }
-        _ = withUnsafeBytes(of: id.uuid) {
-            pwrite(controlFD, $0.baseAddress, $0.count, Self.lossOffset)
+    // Independent observations may arrive after a different process has
+    // started the restore. These slots have no bearing on power or permission.
+    private enum StopEvidence: Int {
+        case recoveryLoss, watchdog
+        var offset: off_t {
+            PowerFact.settled.offset + off_t(SHA256.Digest.byteCount + rawValue * MemoryLayout<uuid_t>.size)
         }
     }
 
+    func noteRecoveryLoss(_ generation: String) { note(.recoveryLoss, generation) }
+    func noteWatchdogTakeover(_ generation: String) { note(.watchdog, generation) }
+
+    private func note(_ evidence: StopEvidence, _ generation: String) {
+        guard let id = UUID(uuidString: generation) else { return }
+        _ = withUnsafeBytes(of: id.uuid) { pwrite(controlFD, $0.baseAddress, $0.count, evidence.offset) }
+    }
+
     private func diagnosticStop(_ stop: SessionStop) -> SessionStop {
-        guard stop.origin == "recovery", stop.reason == .externalSetting || stop.reason == .waiting,
-            let id = UUID(uuidString: stop.generation)
-        else { return stop }
-        var bytes = id.uuid
-        let count = withUnsafeMutableBytes(of: &bytes) {
-            pread(controlFD, $0.baseAddress, $0.count, Self.lossOffset)
+        switch stop.reason {
+        case .engineLost, .externalSetting, .waiting: break
+        default: return stop
         }
-        guard count == MemoryLayout<uuid_t>.size, UUID(uuid: bytes) == id else { return stop }
+        guard let id = UUID(uuidString: stop.generation) else { return stop }
+        func recorded(_ evidence: StopEvidence) -> Bool {
+            var bytes = id.uuid
+            let count = withUnsafeMutableBytes(of: &bytes) {
+                pread(controlFD, $0.baseAddress, $0.count, evidence.offset)
+            }
+            return count == MemoryLayout<uuid_t>.size && UUID(uuid: bytes) == id
+        }
+        // A writer that already revoked Recovery takes precedence over a
+        // later watchdog fence. Neither can supersede a battery or heat veto.
         var diagnostic = stop
-        diagnostic.reason = .recoveryLost
+        if recorded(.recoveryLoss) {
+            diagnostic.reason = .recoveryLost
+        } else if recorded(.watchdog) {
+            diagnostic.reason = .engineLost
+        }
+        if diagnostic.reason != stop.reason { diagnostic.observedReason = stop.reason }
         return diagnostic
     }
 
@@ -292,12 +321,22 @@ public final class RootStore {
     /// compares the exact duty again on ServiceActor. Only the locked API may
     /// authorize a transition or settle any evidence. Readers never use flock
     /// on the writer's open file description or access its mutable receipts.
-    nonisolated func observesWrite(_ expected: SwitchDuty) -> Bool {
-        guard matches(controlFD, transactionLock), isCurrentDirectory,
-            let journal = try? readJournal(local: [:]),
-            journal.stage == .writePending, journal.duty == expected
-        else { return false }
-        return true
+    enum SwitchObservation: Sendable, Equatable {
+        case clear
+        case owned(SwitchDuty)
+        case unsettled
+
+        func confirms(_ duty: SwitchDuty?) -> Bool {
+            self == (duty.map(Self.owned) ?? .clear)
+        }
+    }
+
+    nonisolated func observeSwitch() -> SwitchObservation {
+        guard matches(controlFD, transactionLock), isCurrentDirectory else { return .unsettled }
+        do {
+            guard let journal = try readJournal(local: [:]) else { return .clear }
+            return journal.stage == .writePending ? .owned(journal.duty) : .unsettled
+        } catch { return .unsettled }
     }
 
     private nonisolated func readJournal(local: [PowerFact: SwitchDuty]) throws -> SwitchJournal? {
@@ -407,6 +446,7 @@ public final class RootStore {
             }
             guard saved == true else { throw ServiceError("恢复记录已改变。") }
             unsaved[fact] = nil
+            // fault-point: store.receipt
             return true
         } catch {
             // Keep local evidence even if sharing it also fails. This is
@@ -450,6 +490,7 @@ public final class RootStore {
         else { throw ServiceError("休眠接管记录已失效。") }
         record.writeStage = .writePending
         try write(encoder.encode(record), name: "owned-switch", prepare: prepareProgress)
+        // fault-point: store.write-durable
         ownershipWriteCount &+= 1
     }
 

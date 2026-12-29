@@ -11,10 +11,19 @@ private func testLease(at now: TimeInterval) -> EngineLease {
         battery: BatteryPolicy(allowsBattery: true))
 }
 
+extension RecoveryHealthClient {
+    fileprivate func renew(_ lease: EngineLease) {
+        renew(lease, at: lease.enginePulse, timerDelay: 0) { _, finish in
+            finish(true, .init(dispatch: 0, elapsed: 0, cpu: 0, queue: 0))
+        }
+    }
+}
+
 /// Exercise the real XPC proxy and timers without registering a service or touching power.
 private final class HealthPeer: NSObject, NSXPCListenerDelegate, RecoveryHealthProtocol, Sendable {
     let delay: TimeInterval
     let instance: String
+    let answered = DispatchSemaphore(value: 0)
 
     init(delay: TimeInterval, instance: String = "A") {
         self.delay = delay
@@ -38,8 +47,9 @@ private final class HealthPeer: NSObject, NSXPCListenerDelegate, RecoveryHealthP
         }
         let renewal = try? JSONDecoder().decode(RecoveryRenewal.self, from: lease)
         XCTAssertEqual(renewal?.instanceID, "A")
-        DispatchQueue.global().asyncAfter(deadline: .now() + delay) { [instance] in
+        DispatchQueue.global().asyncAfter(deadline: .now() + delay) { [instance, answered] in
             reply("boot-A", nil, nil, instance, true)
+            answered.signal()
         }
     }
 
@@ -79,6 +89,94 @@ final class RecoveryRenewalTests: XCTestCase {
         try run(client)
     }
 
+    func testLocalReadAndXPCOverlapAndBothMustPassBeforeCommit() throws {
+        for outcome in ["allow", "deny", "revoke"] {
+            let peer = HealthPeer(delay: 0)
+            try withClient(peer) { client in
+                let release = DispatchSemaphore(value: 0)
+                let drained = expectation(description: "Local read drained")
+                let settled = outcome == "revoke" ? nil : expectation(description: "Request settled")
+                let lease = testLease(at: ProcessInfo.processInfo.systemUptime)
+                let original = try ServiceActor.sync {
+                    let original = try XCTUnwrap(client.pulse?.uptime)
+                    let lane = ServiceReadLane("local-test")
+                    client.didUpdate = { proof, _ in
+                        settled?.fulfill()
+                        XCTAssertNotEqual(outcome, "revoke")
+                        XCTAssertEqual(proof?.generation, outcome == "allow" ? lease.generation : nil)
+                        return proof != nil
+                    }
+                    client.renew(lease, at: lease.enginePulse, timerDelay: 0.3) { _, finish in
+                        lane.submitTimed({
+                            release.wait(timeout: .now() + 4) == .success && outcome == "allow"
+                        }) { passed, timing in
+                            finish(passed, timing)
+                            drained.fulfill()
+                        }
+                    }
+                    return original
+                }
+                XCTAssertEqual(peer.answered.wait(timeout: .now() + 2), .success)
+                ServiceActor.sync {
+                    XCTAssertEqual(client.pulse?.uptime, original)
+                    XCTAssertEqual(client.diagnostics.count, 0)
+                    XCTAssertNil(client.nextPollDelay(now: original + 3))
+                    if outcome == "revoke" { client.revoke(lease.generation, reason: .paused) }
+                }
+                release.signal()
+                wait(for: [drained, settled].compactMap { $0 }, timeout: 2)
+                ServiceActor.sync {
+                    switch outcome {
+                    case "allow":
+                        XCTAssertEqual(client.diagnostics.count, 1)
+                        XCTAssertEqual(client.diagnostics.maxTimerDelay, 0.3)
+                        XCTAssertGreaterThanOrEqual(
+                            client.diagnostics.maxVerification ?? -1, client.diagnostics.maxRoundTrip)
+                    case "deny": XCTAssertNil(client.pulse)
+                    default: XCTAssertEqual(client.pulse?.uptime, original)
+                    }
+                }
+            }
+        }
+    }
+
+    func testPeerDenialCannotWaitBehindLocalVerification() {
+        let peer = HealthPeer(delay: 0, instance: "wrong")
+        withClient(peer) { client in
+            let lost = expectation(description: "Denied despite stalled local reader")
+            ServiceActor.sync {
+                client.didUpdate = { proof, _ in
+                    XCTAssertNil(proof)
+                    lost.fulfill()
+                    return false
+                }
+                let now = ProcessInfo.processInfo.systemUptime
+                client.renew(testLease(at: now), at: now, timerDelay: 0) { _, _ in }
+            }
+            wait(for: [lost], timeout: 2)
+            ServiceActor.sync { XCTAssertNil(client.pulse) }
+        }
+    }
+
+    func testKernelSampleIsOnlyABoundedHintWithoutAnEvent() throws {
+        for level: UInt? in [nil, 0, 1, 2, 3, 4, 8, UInt.max] {
+            let peer = HealthPeer(delay: 0)
+            try withClient(peer) { client in
+                try ServiceActor.sync {
+                    let anchor = try XCTUnwrap(client.pulse?.uptime)
+                    client.samplePressure(level, at: anchor - 5)
+                    XCTAssertNil(client.diagnostics.sampledPressure)
+                    client.samplePressure(level, at: anchor)
+                    XCTAssertEqual(client.diagnostics.pressure, 0)
+                    XCTAssertEqual(client.diagnostics.sampledPressure, [1, 2, 4].contains(level) ? level : nil)
+                    XCTAssertEqual(client.nextPollDelay(now: anchor), level == 2 || level == 4 ? 1 : 2)
+                    XCTAssertEqual(client.pulse?.uptime, anchor)
+                    XCTAssertFalse(LeaseRules.recoveryAlive(client.pulse, bootID: "boot-A", now: anchor + 5))
+                }
+            }
+        }
+    }
+
     func testSlowXPCReplyUsesOriginalSendTimeAndOneRequest() throws {
         let peer = HealthPeer(delay: 2.4)
         try withClient(peer) { client in
@@ -90,7 +188,10 @@ final class RecoveryRenewalTests: XCTestCase {
                 let first = try XCTUnwrap(client.pulse?.uptime)
                 let sent = ProcessInfo.processInfo.systemUptime
                 XCTAssertEqual(client.nextPollDelay(now: sent), 0)
-                client.didUpdate = { _ in received.fulfill() }
+                client.didUpdate = { _, _ in
+                    received.fulfill()
+                    return true
+                }
                 let lease = testLease(at: sent)
                 for _ in 0..<1_000 { client.renew(lease) }
                 XCTAssertNil(client.nextPollDelay(now: sent))
@@ -110,6 +211,54 @@ final class RecoveryRenewalTests: XCTestCase {
         }
     }
 
+    func testBlockedObservationAndItsCompletionCannotDelayAnXPCProof() throws {
+        let peer = HealthPeer(delay: 0.02)
+        try withClient(peer) { client in
+            let reading = DispatchSemaphore(value: 0)
+            let resume = DispatchSemaphore(value: 0)
+            let accepted = expectation(description: "Reply accepted during blocked I/O")
+            let completed = expectation(description: "Sample consumed without synchronous re-read")
+            let cache = try ServiceActor.sync {
+                let h = try Harness()
+                try h.enable()
+                try h.recovery.sweep(now: 100.1, consoleUID: h.uid)
+                h.power.onControlRead = { XCTFail("Re-read after observation blocks the next proof") }
+                let sample = h.power.value
+                let cache = PowerSnapshotCache(h.power, store: h.store) {
+                    reading.signal()
+                    _ = resume.wait(timeout: .now() + 5)
+                    return sample
+                }
+                cache.onObservation = { reading in
+                    // The test owner need not be the interactive console user.
+                    let event = PowerObservation(
+                        started: reading.started, sample: reading.sample, consoleUID: h.uid, control: reading.control)
+                    do {
+                        let snapshot = try h.engine.observePower(event, now: 101, lastStop: nil)
+                        XCTAssertTrue(snapshot?.keepAwakeApplied == true)
+                        XCTAssertFalse(h.recovery.needsReconciliation(for: event, now: 101))
+                    } catch { XCTFail(String(describing: error)) }
+                    completed.fulfill()
+                }
+                cache.requestUpdate()
+                return cache
+            }
+            XCTAssertEqual(reading.wait(timeout: .now() + 1), .success)
+            ServiceActor.sync {
+                client.didUpdate = { proof, _ in
+                    XCTAssertNotNil(proof)
+                    accepted.fulfill()
+                    return true
+                }
+                client.renew(testLease(at: ProcessInfo.processInfo.systemUptime))
+            }
+            wait(for: [accepted], timeout: 1.5)
+            resume.signal()
+            wait(for: [completed], timeout: 2)
+            withExtendedLifetime(cache) {}
+        }
+    }
+
     func testQueuedXPCReplyCannotBeatAnExpiredTimer() throws {
         let peer = HealthPeer(delay: 0.02)
         try withClient(peer) { client in
@@ -118,7 +267,10 @@ final class RecoveryRenewalTests: XCTestCase {
             let uptime = { ProcessInfo.processInfo.systemUptime }
             Thread.sleep(forTimeInterval: max(0, anchor + 3.6 - uptime()))
             ServiceActor.sync {
-                client.didUpdate = { _ in rejected.fulfill() }
+                client.didUpdate = { _, _ in
+                    rejected.fulfill()
+                    return false
+                }
                 client.renew(testLease(at: uptime()))
                 XCTAssertEqual(client.requestCount, 2)
                 // A prompt reply reaches the XPC handler while Engine is
@@ -160,13 +312,14 @@ final class RecoveryRenewalTests: XCTestCase {
                 let pulse = try XCTUnwrap(client.pulse)
                 for event in [DispatchSource.MemoryPressureEvent.warning, .critical, .normal] {
                     client.memoryPressureChanged(event)
-                    XCTAssertEqual(client.nextPollDelay(now: pulse.uptime), event == .normal ? 2 : 1)
+                    XCTAssertEqual(client.nextPollDelay(now: pulse.uptime), 1)
                     XCTAssertEqual(client.pulse?.uptime, pulse.uptime)
                     XCTAssertFalse(LeaseRules.recoveryAlive(client.pulse, bootID: "boot-A", now: pulse.uptime + 5))
                 }
-                client.didUpdate = { contract in
+                client.didUpdate = { contract, _ in
                     XCTAssertEqual(contract?.ownerUID, getuid())
                     acknowledged.fulfill()
+                    return true
                 }
                 let lease = testLease(at: ProcessInfo.processInfo.systemUptime)
                 client.renew(lease)
@@ -186,6 +339,58 @@ final class RecoveryRenewalTests: XCTestCase {
         }
     }
 
+    func testOpeningAdvancesTheFirstProbeWithoutChangingTheProof() throws {
+        let peer = HealthPeer(delay: 0)
+        try withClient(peer) { client in
+            try ServiceActor.sync {
+                let anchor = try XCTUnwrap(client.pulse?.uptime)
+                XCTAssertEqual(client.nextPollDelay(now: anchor), 2)
+                client.lidOpened(at: ContinuousTime.now() - 5)
+                XCTAssertEqual(client.nextPollDelay(now: anchor), 2)
+                client.lidOpened(at: ContinuousTime.now())
+                XCTAssertEqual(client.nextPollDelay(now: anchor), 1)
+                XCTAssertEqual(client.pulse?.uptime, anchor)
+                XCTAssertEqual(client.requestCount, 1)
+                XCTAssertFalse(LeaseRules.recoveryAlive(client.pulse, bootID: "boot-A", now: anchor + 5))
+            }
+        }
+    }
+
+    func testFirstSpikeAndExactExpiryUseTheSameBoundaryOnBothSides() throws {
+        let proof = RecoveryPulse(bootID: "boot-A", uptime: 100, desktopAllowsControl: true, instanceID: "A")
+        let old = SessionProtection.Deadlines(renewBefore: 105, restoreBy: 105.25)
+        for opening in [false, true] {
+            var cadence = RenewalCadence()
+            if opening { cadence.expedite(from: 100.5) }
+            let plan = LeaseRules.nextRecoveryProbeDelay(
+                pulse: proof, lastAttempt: 100, now: 100, expedited: cadence.expedited(at: 100))
+            let sent = 100 + plan + 1.1
+            let request = try XCTUnwrap(RecoveryRenewal(lease: testLease(at: sent), proof: proof))
+            let next = SessionProtection.Deadlines(renewBefore: sent + 5, restoreBy: sent + 5.25)
+            XCTAssertEqual(request.isOpen(at: sent + 2.1, instanceID: "A"), opening)
+            for at in [104.999, 105, 105.001, 105.249] {
+                XCTAssertEqual(request.isOpen(at: at, instanceID: "A"), at < 105)
+                XCTAssertEqual(old.accepting(next, at: at) != nil, at < 105)
+            }
+        }
+    }
+
+    func testPeerSuccessWithoutEngineCommitDoesNotCountAsRenewal() {
+        let peer = HealthPeer(delay: 0)
+        withClient(peer) { client in
+            let called = expectation(description: "Engine rejected reply")
+            ServiceActor.sync {
+                client.didUpdate = { _, _ in
+                    called.fulfill()
+                    return false
+                }
+                client.renew(testLease(at: ProcessInfo.processInfo.systemUptime))
+            }
+            wait(for: [called], timeout: 2)
+            ServiceActor.sync { XCTAssertEqual(client.diagnostics.count, 0) }
+        }
+    }
+
     func testSlowCycleAdvancesOnlySchedulingUntilAFullyHealthyWindow() {
         let pulse = RecoveryPulse(bootID: "boot-A", uptime: 100, desktopAllowsControl: true, instanceID: "A")
         for (late, cost) in [(0.25, 0.01), (0.01, 0.25), (0.96, 0.28)] {
@@ -193,8 +398,6 @@ final class RecoveryRenewalTests: XCTestCase {
             cadence.observe(at: 99, lateness: 0.249, roundTrip: 0.249)
             XCTAssertFalse(cadence.expedited(at: 100))
             cadence.observe(at: 100, lateness: late, roundTrip: cost)
-            cadence.memoryConstrained = true
-            cadence.memoryConstrained = false
             XCTAssertTrue(cadence.expedited(at: 104.999))
             XCTAssertFalse(cadence.expedited(at: 105))
             let early = cadence.expedited(at: pulse.uptime)
@@ -214,12 +417,16 @@ final class RecoveryRenewalTests: XCTestCase {
             try ServiceActor.sync {
                 let first = try XCTUnwrap(client.pulse)
                 XCTAssertEqual(client.nextPollDelay(now: first.uptime), 2)
-                client.didUpdate = { _ in
-                    guard let current = client.pulse else { return XCTFail("Lost proof") }
+                client.didUpdate = { _, _ in
+                    guard let current = client.pulse else {
+                        XCTFail("Lost proof")
+                        return false
+                    }
                     XCTAssertEqual(client.nextPollDelay(now: current.uptime), 1)
                     XCTAssertEqual(client.diagnostics.pressure, 0)
                     if client.requestCount == 2 { client.renew(testLease(at: ProcessInfo.processInfo.systemUptime)) }
                     replied.fulfill()
+                    return true
                 }
                 client.renew(testLease(at: ProcessInfo.processInfo.systemUptime))
             }
@@ -236,7 +443,10 @@ final class RecoveryRenewalTests: XCTestCase {
         withClient(peer) { client in
             let rejected = expectation(description: "Rejected replacement")
             ServiceActor.sync {
-                client.didUpdate = { _ in rejected.fulfill() }
+                client.didUpdate = { _, _ in
+                    rejected.fulfill()
+                    return false
+                }
                 client.renew(testLease(at: ProcessInfo.processInfo.systemUptime))
             }
             wait(for: [rejected], timeout: 2)
@@ -417,6 +627,51 @@ final class RecoveryRenewalTests: XCTestCase {
         }
     }
 
+    func testRestartRecordsTheInitiatingLossAcrossProcessesWithoutOverwritingSafetyStops() throws {
+        try ServiceActor.sync {
+            let h = try Harness()
+            for origin in ["engine", "recovery"] {
+                for reason in StopReason.allCases {
+                    for sameSession in [true, false] {
+                        let id = UUID().uuidString
+                        h.store.noteRecoveryLoss(sameSession ? id : UUID().uuidString)
+                        let stop = SessionStop(generation: id, reason: reason, origin: origin, power: h.power.value)
+                        try h.recoveryStore.withLock { h.recoveryStore.recordStop(stop) }
+                        let recorded = try XCTUnwrap(h.store.lastStop())
+                        let consequence = [StopReason.engineLost, .waiting, .externalSetting].contains(reason)
+                        XCTAssertEqual(recorded.reason, sameSession && consequence ? .recoveryLost : reason)
+                        XCTAssertEqual(recorded.origin, origin)
+                        XCTAssertEqual(recorded.generation, id)
+                    }
+                }
+            }
+        }
+    }
+
+    func testWatchdogTakeoverExplainsOnlySecondarySymptomsForItsOwnGeneration() throws {
+        try ServiceActor.sync {
+            let h = try Harness()
+            for reason in StopReason.allCases {
+                for matched in [false, true] {
+                    for writerReportedLoss in [false, true] {
+                        let id = UUID().uuidString
+                        if writerReportedLoss { h.store.noteRecoveryLoss(id) }
+                        h.store.noteWatchdogTakeover(matched ? id : UUID().uuidString)
+                        let stop = SessionStop(generation: id, reason: reason, origin: "recovery", power: h.power.value)
+                        try h.recoveryStore.withLock { h.recoveryStore.recordStop(stop) }
+                        let recorded = try XCTUnwrap(h.store.lastStop())
+                        let symptom = [StopReason.engineLost, .externalSetting, .waiting].contains(reason)
+                        let cause: StopReason = writerReportedLoss ? .recoveryLost : matched ? .engineLost : reason
+                        let expected = symptom ? cause : reason
+                        XCTAssertEqual(recorded.reason, expected)
+                        XCTAssertEqual(recorded.observedReason, expected == reason ? nil : reason)
+                        XCTAssertEqual(recorded.origin, "recovery")
+                    }
+                }
+            }
+        }
+    }
+
     func testEarlierTimerAndClientExpiryClipWatchdogGrace() throws {
         var lease = testLease(at: 100)
         lease.timing = try XCTUnwrap(SessionTiming(minutes: 1, startingAt: 942))
@@ -472,6 +727,31 @@ final class RecoveryRenewalTests: XCTestCase {
         XCTAssertThrowsError(try read(now + 1, limit: 0.5))
     }
 
+    func testGuardianMeasuresReceiptAtConsumptionAndIgnoresMetadataForPermission() throws {
+        try ServiceActor.sync {
+            typealias Deadlines = SessionProtection.Deadlines
+            for expired in [false, true] {
+                let channel = Pipe()
+                let now = ContinuousTime.now()
+                let until = expired ? now : now + 3
+                var old = Deadlines(renewBefore: until, restoreBy: until + 0.25)
+                let next = Deadlines(renewBefore: now + 4, restoreBy: now + 4.25)
+                let frame = SessionGuardian.renewalMessage(next, request: now + 500, submitted: now - 0.6)
+                try channel.fileHandleForWriting.write(
+                    contentsOf: frame + Data([SessionGuardian.Message.disarm.rawValue]))
+                let receipts = try SessionGuardian.waitForDisarm(
+                    from: channel.fileHandleForReading.fileDescriptor, deadlines: &old
+                ) { true }
+                XCTAssertEqual(receipts.count, expired ? 0 : 1)
+                XCTAssertEqual(old.renewBefore, expired ? until : next.renewBefore)
+                if !expired {
+                    XCTAssertLessThanOrEqual(receipts.minimum, 3)
+                    XCTAssertGreaterThanOrEqual(receipts.longestDelivery, 0.6)
+                }
+            }
+        }
+    }
+
     func testGuardianPipeCarriesTwoDeadlinesAndRejectsTruncation() throws {
         try ServiceActor.sync {
             typealias Deadlines = SessionProtection.Deadlines
@@ -491,7 +771,7 @@ final class RecoveryRenewalTests: XCTestCase {
             let next = Deadlines(renewBefore: now + 5, restoreBy: now + 5.25)
             let disarm = Data([SessionGuardian.Message.disarm.rawValue])
             let message = SessionGuardian.renewalMessage(next)
-            XCTAssertEqual(message.count, 17)
+            XCTAssertEqual(message.count, 33)
             XCTAssertEqual(try read(message + disarm, during: current), next)
             let excessive = SessionGuardian.renewalMessage(.init(renewBefore: now + 7, restoreBy: now + 7.25))
             XCTAssertThrowsError(try read(excessive + disarm, during: current))

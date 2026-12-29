@@ -110,6 +110,16 @@ enum RuntimeProbe {
             return
         }
         let client = try Client()
+        if mode == "observe" {
+            // One authenticated connection. Never issue a heartbeat or take ownership.
+            while let line = readLine() {
+                guard line == "status" else { throw ServiceError("Expected status") }
+                let sent = ContinuousTime.now()
+                let value = try client.send(.status)
+                try emit(["sent": sent, "received": ContinuousTime.now(), "snapshot": try encoded(value)])
+            }
+            return
+        }
         if mode == "status" || mode == "heartbeat" {
             let snapshot = try client.send(mode == "status" ? .status : .heartbeat)
             try emit(["ok": true, "snapshot": try encoded(snapshot)])
@@ -148,11 +158,63 @@ enum RuntimeProbe {
             try verifyCycles(client, idle: initialIdle)
             return
         }
-        if mode == "observation-stall" || mode == "renewal-latency" {
+        if [
+            "power-stall", "power-expiry", "power-queue-expiry", "control-stall", "power-veto", "watchdog-delivery",
+            "parallel-checks", "conflict-during-proof", "desktop-stall",
+            "parallel-proofs", "local-expiry", "pressure-stall",
+        ]
+        .contains(mode) {
+            let opened = try client.send(
+                .start(SessionOptions(autoCloseMinutes: .never, battery: BatteryPolicy(allowsBattery: true))))
+            let began = ContinuousTime.now()
+            var off: TimeInterval?
+            var reappeared = false
+            let power = SystemPower()
+            while ContinuousTime.now() - began < 7.3 {
+                guard let flag = power.readSleepDisabled() else { throw ServiceError("Unknown power setting") }
+                if !flag && off == nil { off = ContinuousTime.now() - began }
+                if flag && off != nil { reappeared = true }
+                Thread.sleep(forTimeInterval: 0.05)
+            }
+            let checked = try client.send(.heartbeat)
+            let elapsed = ContinuousTime.now() - began
+            let final = checked.isIdle ? checked : try client.send(.pause)
+            guard let before = opened.monitoring, let after = checked.monitoring, let stats = after.renewals,
+                let events = after.powerEvents
+            else { throw ServiceError("Missing power metrics") }
+            let initial = before.renewals?.count ?? 0
+            guard stats.count >= initial else { throw ServiceError("Engine restarted") }
+            let count = stats.count - initial
+            let observed = [
+                "sameEngine": before.instance == after.instance && before.ownershipWrites == after.ownershipWrites,
+                "sameActivation": checked.sessionGeneration == opened.sessionGeneration && checked.keepAwakeApplied,
+                "renewalsContinued": count >= 2 && stats.maxSendGap < Configuration.recoveryTimeout,
+                "confirmedIndependently": events.confirmations > 0 && events.expirations == 0,
+                "sameSessionStopped": checked.isIdle && checked.lastStop?.generation == opened.sessionGeneration,
+                "conflictVeto": checked.lastStop?.reason == .conflictingTool,
+                "thermalVeto": checked.lastStop?.reason == .thermal && checked.lastStop?.power.thermal == .critical,
+                "noExpiry": events.expirations == 0,
+                "proofExpired": checked.lastStop?.reason == .recoveryLost && count == 0,
+                "sampleAdvanced": stats.pressure == 0
+                    && stats.sampledPressure == DispatchSource.MemoryPressureEvent.critical.rawValue
+                    && (stats.expeditedCount ?? 0) >= 2,
+                "unknownPower": checked.lastStop?.reason == .systemStateUnknown && events.expirations == 1,
+                "lateReadDiscarded": off != nil && !reappeared && checked.power.sleepDisabled == false,
+            ]
+            try emit([
+                "observed": observed, "start_acknowledged": opened.keepAwakeApplied,
+                "seconds_from_request": elapsed, "renewals": count, "headroom": stats.minHeadroom,
+                "began": began, "first_off": off as Any? ?? NSNull(), "read_seconds": events.longestRead,
+                "queue_delay": events.maxQueueDelay ?? 0, "generation": opened.sessionGeneration ?? "",
+                "sleep_restored": final.isIdle && power.readSleepDisabled() == false,
+            ])
+            return
+        }
+        if ["observation-stall", "renewal-latency", "opening-spike"].contains(mode) {
             let start = try client.send(
                 .start(SessionOptions(autoCloseMinutes: .never, battery: BatteryPolicy(allowsBattery: true))))
             let began = ContinuousTime.now()
-            if mode == "renewal-latency" { Thread.sleep(forTimeInterval: 7.5) }
+            if mode != "observation-stall" { Thread.sleep(forTimeInterval: 7.5) }
             let check = try client.send(.heartbeat)
             let elapsed = ContinuousTime.now() - began
             let closed = try client.send(.pause)
@@ -166,6 +228,7 @@ enum RuntimeProbe {
                     && check.keepAwakeApplied && before.ownershipWrites == after.ownershipWrites,
                 "readerDelayed": elapsed >= 6.8 && elapsed < Configuration.engineRequestTimeout,
                 "expedited": expedited > 0,
+                "firstExpedited": stats.firstExpedited == true && before.renewals?.count == 0,
                 "renewalsContinued": stats.count >= (before.renewals?.count ?? 0) + 2 && stats.maxRoundTrip >= 2,
                 "withinDeadline": stats.minHeadroom > 0 && stats.maxSendGap < Configuration.recoveryTimeout,
             ]
@@ -173,6 +236,9 @@ enum RuntimeProbe {
                 "observed": observed, "start_acknowledged": start.keepAwakeApplied,
                 "seconds_from_request": elapsed, "renewals": stats.count, "headroom": stats.minHeadroom,
                 "expedited": expedited, "lateness": stats.maxSendLateness ?? 0,
+                "local_check": stats.maxLocalCheck ?? 0, "preparation": stats.maxPreparation ?? 0,
+                "verification": stats.maxVerification ?? 0,
+                "round_trip": stats.maxRoundTrip, "generation": start.sessionGeneration ?? "",
                 "sleep_restored": closed.isIdle && SystemPower().readSleepDisabled() == false,
             ])
             return
@@ -206,13 +272,14 @@ enum RuntimeProbe {
             return
         }
         if mode == "hold" || mode == "pause-fault" {
+            let requested = ContinuousTime.now()
             do {
                 let snapshot = try client.send(
                     .start(
                         SessionOptions(
                             autoCloseMinutes: .never,
                             battery: BatteryPolicy(allowsBattery: true))))
-                try emit(["ok": true, "snapshot": try encoded(snapshot)])
+                try emit(["ok": true, "requested": requested, "snapshot": try encoded(snapshot)])
             } catch { try emit(["ok": false, "error": error.localizedDescription]) }
             if mode == "pause-fault" {
                 Thread.sleep(forTimeInterval: 0.2)
@@ -227,7 +294,7 @@ enum RuntimeProbe {
                 for _ in 0..<180 {
                     let value = SystemPower().readSleepDisabled()
                     if value != previous {
-                        try? emit(["power": value as Any? ?? NSNull()])
+                        try? emit(["power": value as Any? ?? NSNull(), "at": ContinuousTime.now()])
                         previous = value
                     }
                     Thread.sleep(forTimeInterval: 0.1)

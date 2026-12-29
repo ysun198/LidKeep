@@ -2,6 +2,7 @@ import Foundation
 import IOKit
 import IOKit.ps
 import IOKit.pwr_mgt
+import LidKeepCore
 import Synchronization
 import notify
 
@@ -52,25 +53,81 @@ public final class PowerChangeObserver: Sendable {
         var rootPort: io_connect_t = 0
         var notifier: io_object_t = 0
         var clamshellNotifier: io_object_t = 0
-        var queued = false
     }
+
+    /// Capture the first unresolved event before entering the service queue.
+    /// A real closed-to-open edge is only a scheduling hint, never permission.
+    package struct Change: Sendable {
+        var first: TimeInterval
+        package var openedAt: TimeInterval?
+    }
+
+    package final class Signals: Sendable {
+        private struct State {
+            var pending: Change?
+            var closed = false
+        }
+        private let state = Mutex(State())
+        package init() {}
+
+        package func receive(at now: TimeInterval, closed: Bool? = nil) -> Bool {
+            state.withLock {
+                let enqueue = $0.pending == nil
+                if now < ($0.pending?.first ?? .infinity) {
+                    $0.pending = Change(first: now, openedAt: $0.pending?.openedAt)
+                }
+                if let closed {
+                    if $0.closed && !closed { $0.pending?.openedAt = now }
+                    $0.closed = closed
+                }
+                return enqueue
+            }
+        }
+
+        package func take() -> Change? {
+            state.withLock { state in
+                defer { state.pending = nil }
+                return state.pending
+            }
+        }
+
+        func expired(at now: TimeInterval) -> Bool {
+            state.withLock { $0.pending.map { now >= $0.first + Configuration.recoveryTimeout } ?? false }
+        }
+    }
+    // IOKit owns an opaque pointer, never the observer. Retain this weak
+    // target until the callback queue has drained after deregistration.
+    private final class Target: Sendable {
+        private struct Reference: Sendable { weak var observer: PowerChangeObserver? }
+        private let reference = Mutex(Reference())
+        var observer: PowerChangeObserver? {
+            get { reference.withLock { $0.observer } }
+            set { reference.withLock { $0.observer = newValue } }
+        }
+    }
+    private let target = Target()
+    private let notifications = DispatchQueue(label: "LidKeep.power-notifications", qos: .userInitiated)
     private let registrations = Mutex(Registrations())
     private let queue: DispatchQueue
     private let sleepGate: SleepGate
-    private let action: @Sendable () -> Void
+    private let signals: Signals
+    private let action: @Sendable (Change) -> Void
     private let reset: @Sendable () -> Void
-    private let lidChanged: (@MainActor @Sendable (Bool) -> Void)?
+    private let lidChanged: (@Sendable (Bool) -> Void)?
 
-    public init(
-        queue: DispatchQueue, sleepGate: SleepGate = SleepGate(), action: @escaping @Sendable () -> Void,
+    package init(
+        queue: DispatchQueue, sleepGate: SleepGate = SleepGate(), signals: Signals = Signals(),
+        action: @escaping @Sendable (Change) -> Void,
         reset: @escaping @Sendable () -> Void = {},
-        lidChanged: (@MainActor @Sendable (Bool) -> Void)? = nil
+        lidChanged: (@Sendable (Bool) -> Void)? = nil
     ) throws {
         self.queue = queue
         self.sleepGate = sleepGate
+        self.signals = signals
         self.action = action
         self.reset = reset
         self.lidChanged = lidChanged
+        target.observer = self
         try registrations.withLock { state in
             // Foundation requires accessing this property before registering.
             _ = ProcessInfo.processInfo.thermalState
@@ -78,7 +135,7 @@ public final class PowerChangeObserver: Sendable {
             // charge and supply changes. Own and cancel each registration directly.
             for name in [kIOPSNotifyTimeRemaining, "com.apple.system.powermanagement.prefschange"] {
                 var token: Int32 = -1
-                let status = notify_register_dispatch(name, &token, queue) { [weak self] _ in self?.changed() }
+                let status = notify_register_dispatch(name, &token, notifications) { [weak self] _ in self?.changed() }
                 guard status == NOTIFY_STATUS_OK else { throw ServiceError("无法接收电源变化。") }
                 state.notificationTokens.append(token)
             }
@@ -89,10 +146,12 @@ public final class PowerChangeObserver: Sendable {
             var powerPort: IONotificationPortRef?
             var notifier: io_object_t = 0
             let rootPort = IORegisterForSystemPower(
-                Unmanaged.passUnretained(self).toOpaque(), &powerPort,
+                Unmanaged.passUnretained(target).toOpaque(), &powerPort,
                 { context, _, message, argument in
                     guard let context else { return }
-                    let observer = Unmanaged<PowerChangeObserver>.fromOpaque(context).takeUnretainedValue()
+                    guard let observer = Unmanaged<Target>.fromOpaque(context).takeUnretainedValue().observer else {
+                        return
+                    }
                     switch message {
                     // IOMessage.h: iokit_common_msg(0x270/0x280/0x300).
                     // These function-like C macros are not imported by Swift.
@@ -113,7 +172,7 @@ public final class PowerChangeObserver: Sendable {
                         observer.queue.async {
                             observer.reset()
                             observer.sleepGate.resume(after: transition)
-                            observer.action()
+                            observer.changed()
                         }
                     default: break
                     }
@@ -121,12 +180,9 @@ public final class PowerChangeObserver: Sendable {
             state.rootPort = rootPort
             state.powerPort = powerPort
             state.notifier = notifier
-            guard rootPort != 0, let powerPort,
-                let runLoopSource = IONotificationPortGetRunLoopSource(powerPort)?.takeUnretainedValue()
-            else {
+            guard rootPort != 0, let powerPort else {
                 throw ServiceError("无法接收系统唤醒通知，未开启合盖运行。")
             }
-            CFRunLoopAddSource(CFRunLoopGetMain(), runLoopSource, .commonModes)
             let root = IOServiceGetMatchingService(kIOMainPortDefault, IOServiceMatching("IOPMrootDomain"))
             guard root != 0 else { throw ServiceError("无法接收合盖状态变化。") }
             defer { IOObjectRelease(root) }
@@ -136,35 +192,31 @@ public final class PowerChangeObserver: Sendable {
                 powerPort, root, kIOGeneralInterest,
                 { context, _, message, argument in
                     guard message == 0xe003_4100, let context else { return }
-                    let observer = Unmanaged<PowerChangeObserver>.fromOpaque(context).takeUnretainedValue()
-                    // This port is serviced on the main run loop. Preserve each physical edge before
-                    // coalescing general refreshes. Bit 1 can change without the lid moving.
-                    if let deliver = observer.lidChanged {
-                        let closed = PowerChangeObserver.clamshellClosed(bits: UInt(bitPattern: argument))
-                        MainActor.assumeIsolated { deliver(closed) }
+                    guard let observer = Unmanaged<Target>.fromOpaque(context).takeUnretainedValue().observer else {
+                        return
                     }
-                    observer.changed()
-                }, Unmanaged.passUnretained(self).toOpaque(), &clamshellNotifier)
+                    // Physical edges must reach the lock coordinator before coalescing.
+                    let now = ContinuousTime.now()
+                    let closed = PowerChangeObserver.clamshellClosed(bits: UInt(bitPattern: argument))
+                    observer.lidChanged?(closed)
+                    observer.changed(at: now, closed: closed)
+                }, Unmanaged.passUnretained(target).toOpaque(), &clamshellNotifier)
             state.clamshellNotifier = clamshellNotifier
             guard interestResult == kIOReturnSuccess else {
                 throw ServiceError("无法接收合盖状态变化。")
             }
+            // Do not deliver the sleep gate on the possibly blocked service or UI queue.
+            IONotificationPortSetDispatchQueue(powerPort, notifications)
         }
     }
 
     static func clamshellClosed(bits: UInt) -> Bool { bits & 1 != 0 }
 
-    private func changed() {
-        let shouldQueue = registrations.withLock { state in
-            guard !state.queued else { return false }
-            state.queued = true
-            return true
-        }
-        guard shouldQueue else { return }
+    private func changed(at now: TimeInterval = ContinuousTime.now(), closed: Bool? = nil) {
+        guard signals.receive(at: now, closed: closed) else { return }
         queue.async { [weak self] in
-            guard let self else { return }
-            self.registrations.withLock { $0.queued = false }
-            self.action()
+            guard let self, let change = self.signals.take() else { return }
+            self.action(change)
         }
     }
 
@@ -182,10 +234,9 @@ public final class PowerChangeObserver: Sendable {
         if state.clamshellNotifier != 0 { IOObjectRelease(state.clamshellNotifier) }
         if state.rootPort != 0 { IOServiceClose(state.rootPort) }
         if let port = state.powerPort {
-            if let source = IONotificationPortGetRunLoopSource(port)?.takeUnretainedValue() {
-                CFRunLoopRemoveSource(CFRunLoopGetMain(), source, .commonModes)
-            }
+            IONotificationPortSetDispatchQueue(port, nil)
             IONotificationPortDestroy(port)
+            notifications.async { [target] in withExtendedLifetime(target) {} }
         }
     }
 }

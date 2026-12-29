@@ -4,6 +4,13 @@ import XCTest
 
 @testable import LidKeepSystem
 
+extension PowerSnapshotCache {
+    @discardableResult
+    func accept(_ value: PowerSample, sampledAt: TimeInterval) -> Bool {
+        accept(PowerObservation(started: sampledAt, sample: value, consoleUID: getuid(), control: .unsettled))
+    }
+}
+
 extension EngineController {
     @ServiceActor
     func execute(
@@ -90,7 +97,7 @@ final class FakeSessionGuard: SessionGuarding {
     func confirmReady(_ completion: @escaping @ServiceActor @Sendable (Result<Void, Error>) -> Void) {
         if let deliverReady { deliverReady(completion) } else { completion(Result { try beforeReady?() }) }
     }
-    func renew(_ deadlines: SessionProtection.Deadlines) throws {
+    func renew(_ deadlines: SessionProtection.Deadlines, request: TimeInterval?) throws {
         if failRenew { throw ServiceError("simulated guardian renewal failure") }
         renewals.append(deadlines.restoreBy)
     }
@@ -166,6 +173,7 @@ final class Harness {
         clock: (() -> TimeInterval)? = nil, continuousClock: (() -> TimeInterval)? = nil,
         folderID: UUID = UUID(),
         independentRecoveryPower: Bool = false,
+        clientIsCurrent: @escaping (String, UInt32) -> Bool = { _, _ in true },
         powerAllowsControl: @escaping () -> Bool = { true },
         stopWriter: @escaping (ProcessIdentity) throws -> Void = StalledEngineRecovery.stopWriter
     ) throws {
@@ -186,7 +194,7 @@ final class Harness {
         let guardians = self.guardians
         engine = EngineController(
             store: store, power: power, bootID: "boot-A", clock: clock,
-            continuousClock: continuousClock, clientIsCurrent: { _, _ in true },
+            continuousClock: continuousClock, clientIsCurrent: clientIsCurrent, clientIsAttached: { _, _ in true },
             recoveryPulse: { health.pulse },
             recoveryConnected: { health.connected },
             prepareStart: { _, reply in

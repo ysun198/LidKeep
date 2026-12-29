@@ -2,18 +2,16 @@
 # SPDX-License-Identifier: GPL-3.0-only
 
 """Exercise real Sparkle and the app's update adapter inside disposable bundles."""
-from concurrent.futures import ThreadPoolExecutor
-import ctypes
+import json
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import os
 from pathlib import Path
 import plistlib
 import shutil
-import signal
 import subprocess
 import sys
 import tempfile
-from threading import Event, Thread
+from threading import Thread
 import time
 import unittest
 import uuid
@@ -23,7 +21,7 @@ ROOT = Path(__file__).resolve().parents[2]
 sys.path[:0] = [str(ROOT / 'packaging'), str(ROOT / 'script')]
 import generate_update_feed as feed
 from app_bundle import sparkle_framework
-from sign_sparkle_framework import sign_sparkle_framework, strip_sparkle_sdk
+from sign_sparkle_framework import current_version, sign_sparkle_framework, strip_sparkle_sdk
 from validation import file_sha256
 
 
@@ -39,7 +37,6 @@ class Appcast(BaseHTTPRequestHandler):
         self.send_header('Content-Length', str(len(data)))
         self.end_headers()
         if self.path.endswith('.zip'):
-            self.server.downloading.set()
             if self.server.delay:
                 time.sleep(self.server.delay)
             if self.server.truncate:
@@ -70,47 +67,17 @@ def contents(bundle):
     return {p.relative_to(bundle): file_sha256(p) for p in bundle.rglob('*') if p.is_file()}
 
 
-def stall_helper(app, request, probe):
-    # Only the child from this disposable bundle is eligible. Never signal
-    # other Sparkle installations, including those with the same process name.
-    executable = (app / 'Contents/Frameworks/Sparkle.framework/Versions/B/Autoupdate').resolve(strict=True)
-    if not executable.is_relative_to(app.resolve()) or not app.parent.parent.name.startswith('local.lidkeepcheck.'):
-        raise AssertionError('Expected a disposable Sparkle helper')
-    libproc = ctypes.CDLL('/usr/lib/libproc.dylib')
-    path = ctypes.create_string_buffer(4096)
-    target = os.fsencode(executable)
-
-    def matches(pid):
-        return libproc.proc_pidpath(pid, path, len(path)) > 0 and path.value == target
-
-    if not request.wait(20):
-        raise AssertionError('No fixture ZIP request')
-    pids = (ctypes.c_int * 4096)()
-    deadline = time.monotonic() + 12
-    while not probe.done() and time.monotonic() < deadline:
-        # PROC_UID_ONLY from <sys/proc_info.h>. Use libproc so that observing
-        # the short launch interval does not start a stream of subprocesses.
-        size = libproc.proc_listpids(4, os.getuid(), pids, ctypes.sizeof(pids))
-        pid = next((n for n in pids[:size // ctypes.sizeof(ctypes.c_int)] if n > 1 and matches(n)), None)
-        if pid and matches(pid):
-            break
-        time.sleep(0.01)
-    else:
-        raise AssertionError('Fixture did not launch its own Autoupdate')
-    try:
-        os.kill(pid, signal.SIGSTOP)
-        # Wait for Sparkle's own failure callback, without imposing an
-        # application-side timeout or modifying the signed framework.
-        result = probe.result(timeout=30)
-    finally:
-        if matches(pid):
-            os.kill(pid, signal.SIGCONT)
-    deadline = time.monotonic() + 15
-    while matches(pid):
-        if time.monotonic() >= deadline:
-            raise AssertionError('Fixture helper did not exit after resuming')
-        time.sleep(0.05)
-    return result
+def instrument_installer(framework, directory):
+    # Polling a running helper can miss Sparkle's first message. Only the
+    # disposable, ad hoc fixture holds the installer at its entry point.
+    executable = current_version(framework) / 'Autoupdate'
+    installer = executable.with_name('FixtureAutoupdate')
+    executable.rename(installer)
+    markers = {'STALL': directory / 'stall', 'WAITING': directory / 'waiting', 'INSTALLER': installer}
+    defines = [f'-D{name}={json.dumps(str(value))}' for name, value in markers.items()]
+    subprocess.run(['xcrun', 'clang', '-Wall', '-Werror', *defines, Path(__file__).with_name('FixtureInstaller.c'),
+                    '-o', executable], check=True)
+    sign_sparkle_framework(framework, '-', False)
 
 
 class SparkleTests(unittest.TestCase):
@@ -124,6 +91,8 @@ class SparkleTests(unittest.TestCase):
         subprocess.run(['xcrun', 'swiftc', '-parse-as-library', '-swift-version', '6', '-warnings-as-errors',
                         '-F', framework.parent, '-Xlinker', '-rpath', '-Xlinker', '@executable_path/../Frameworks',
                         '-Xlinker', '-rpath', '-Xlinker', framework.parent,
+                        ROOT / 'Sources/LidKeepSystem/Power/ContinuousTime.swift',
+                        ROOT / 'Sources/LidKeepApp/App/ApplicationHandoff.swift',
                         ROOT / 'Sources/LidKeepApp/App/ApplicationLaunch.swift',
                         ROOT / 'Sources/LidKeepApp/Models/PreferenceStore.swift',
                         ROOT / 'Sources/LidKeepApp/Updates/LidKeepUpdater.swift',
@@ -135,14 +104,13 @@ class SparkleTests(unittest.TestCase):
         cls.names = []
         cls.addClassCleanup(clear_probes, cls.names)
         policy = plistlib.loads((ROOT / 'Resources/Info.plist').read_bytes())
-        cls.policy = {k: v for k, v in policy.items() if k.startswith('SU') and k != 'SUDefaultsDomain'}
+        cls.policy = {k: v for k, v in policy.items() if (k.startswith('SU') and k != 'SUDefaultsDomain') or k.startswith('LS')}
 
     def setUp(self):
         self.server = ThreadingHTTPServer(('127.0.0.1', 0), Appcast)
         self.server.files = {}
         self.server.requests = []
         self.server.truncate = False
-        self.server.downloading = Event()
         self.server.delay = 0
         self.addCleanup(self.server.server_close)
         Thread(target=self.server.serve_forever, kwargs={'poll_interval': 0.05}, daemon=True).start()
@@ -176,20 +144,23 @@ class SparkleTests(unittest.TestCase):
         self.names.append(name)
         return name
 
-    def bundle(self, name, version, install):
+    def bundle(self, name, version, install, *, stall=False):
         app = self.root / name / version / 'FeedProbe.app'
         contents = app / 'Contents'
         (contents / 'MacOS').mkdir(parents=True)
         shutil.copy2(self.binary, contents / 'MacOS' / self.binary.name)
         config = dict(self.policy, CFBundleExecutable=self.binary.name, CFBundleName='FeedProbe', CFBundleIdentifier=name,
                       CFBundleVersion=version, CFBundleShortVersionString=version + '.0', CFBundlePackageType='APPL',
-                      LSMinimumSystemVersion='15.0', LSUIElement=True, SUPublicEDKey=self.key,
+                      SUPublicEDKey=self.key,
                       SUFeedURL=self.endpoint + '/appcast.xml', SUEnableAutomaticChecks=False)
         if not install:
             config['SUAutomaticallyUpdate'] = False
         (contents / 'Info.plist').write_bytes(plistlib.dumps(config))
         if install:
-            subprocess.run(['/usr/bin/ditto', self.runtime, contents / 'Frameworks/Sparkle.framework'], check=True)
+            framework = contents / 'Frameworks/Sparkle.framework'
+            subprocess.run(['/usr/bin/ditto', self.runtime, framework], check=True)
+            if stall:
+                instrument_installer(framework, app.parent)
             subprocess.run(['/usr/bin/codesign', '--force', '-s', '-', '--timestamp=none', app], check=True)
         return app
 
@@ -217,11 +188,31 @@ class SparkleTests(unittest.TestCase):
 
     def test_install_launch_then_reopen_and_ordinary_cold_open(self):
         app = self.bundle(self.new_id(), '1', True)
-        subprocess.run(['/usr/bin/open', '-g', '-n', app, '--args', '--background'], check=True, timeout=10)
+        pid = self.run_probe(app, 'handoff')
+        self.assertTrue(pid.isdigit())
         self.assert_quiet_until_reopen(app, '后台启动')
         subprocess.run(['/usr/bin/open', '-n', app], check=True, timeout=10)
         self.assertEqual(self.launch_event(app)[0], '主动打开 show')
         print('\nSPARKLE_PROBE launch_routing', flush=True)
+
+    def test_single_instance_handoff(self):
+        name = self.new_id()
+        apps = [self.bundle(name, version, True) for version in ('1', '2')]
+        previous = None
+        for step in range(100):
+            app = apps[step % 2]
+            pid = self.run_probe(app, 'handoff')
+            self.assertNotEqual(pid, previous)
+            self.assertEqual(self.launch_event(app), ['后台启动 quiet', pid])
+            if step == 0:
+                other = apps[1] / 'Contents/MacOS' / self.binary.name
+                blocked = subprocess.run([other, 'occupied'], timeout=5, capture_output=True)
+                self.assertEqual(blocked.returncode, 1)
+                self.assertFalse((app.parent / 'launch.txt').exists())
+            subprocess.run(['/usr/bin/open', app], check=True, timeout=10)
+            self.assertEqual(self.launch_event(app), ['reopen', pid])
+            previous = pid
+        print('\nSPARKLE_PROBE single_instance_handoff', flush=True)
 
     def test_signed_swap_relaunches_quietly_until_reopened(self):
         app, replacement = self.prepare_update()
@@ -245,9 +236,9 @@ class SparkleTests(unittest.TestCase):
         self.assertEqual(self.server.requests, ['/appcast.xml'] * 4)
         print('\nSPARKLE_PROBE signed_feed', flush=True)
 
-    def prepare_update(self, channel='fixture', invalid_signature=False):
+    def prepare_update(self, channel='fixture', invalid_signature=False, *, stall=False):
         name = self.new_id()
-        app = self.bundle(name, '1', True)
+        app = self.bundle(name, '1', True, stall=stall)
         replacement = self.bundle(name, '2', True)
         self.archive.unlink(missing_ok=True)
         subprocess.run(['/usr/bin/ditto', '-c', '-k', '--sequesterRsrc', '--keepParent', replacement, self.archive],
@@ -289,12 +280,19 @@ class SparkleTests(unittest.TestCase):
         self.assert_intact(app, previous)
 
     def test_helper_timeout_preserves_the_app_and_allows_manual_retry(self):
-        app, replacement = self.prepare_update()
+        app, replacement = self.prepare_update(stall=True)
         previous = contents(app)
-        with ThreadPoolExecutor(max_workers=1) as pool:
-            probe = pool.submit(self.run_probe, app, 'install')
-            result = stall_helper(app, self.server.downloading, probe)
-        self.assertEqual(result, '未能准备更新')
+        stall, waiting = app.parent / 'stall', app.parent / 'waiting'
+        stall.touch()
+        try:
+            self.assertEqual(self.run_probe(app, 'install'), '未能准备更新')
+            self.assertTrue(waiting.exists(), 'The installer did not stay blocked until the failure callback')
+        finally:
+            stall.unlink(missing_ok=True)
+        deadline = time.monotonic() + 5
+        while waiting.exists() and time.monotonic() < deadline:
+            time.sleep(.05)
+        self.assertFalse(waiting.exists(), 'Fixture installer failed to retire')
         self.assert_intact(app, previous)
         self.server.requests.clear()
         self.assertEqual(self.run_probe(app, 'install'), 'ready 2')

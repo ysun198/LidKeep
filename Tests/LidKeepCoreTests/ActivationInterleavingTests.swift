@@ -913,6 +913,31 @@ final class ActivationInterleavingTests: XCTestCase {
         }
     }
 
+    func testLastOwnerCheckMustStillSpendTheOriginalGrant() throws {
+        try ServiceActor.sync {
+            for delay in [4.999, 5.0, 5.349, 8.0] {
+                var now = 100.0
+                let h = try Harness(clock: { now }, continuousClock: { now })
+                let store = h.store
+                let command = EngineCommand.start(
+                    SessionOptions(autoCloseMinutes: .never, battery: BatteryPolicy(allowsBattery: false)))
+                let request = try EngineRequest(command, target: XCTUnwrap(h.engine.controlTarget), issuedAt: now)
+                var replies = 0
+                h.engine.execute(
+                    request, sessionID: "app-A", uid: h.uid, now: now, consoleUID: h.consoleUser,
+                    isCurrent: {
+                        if case .possibleWrite = store.evidence() { now = 100 + delay }
+                        return true
+                    }, reply: { _ in replies += 1 })
+                XCTAssertEqual(replies, 1)
+                XCTAssertEqual(now, 100 + delay)
+                XCTAssertEqual(h.power.mutations, delay < 5 ? [true] : [], "delay=\(delay)")
+                XCTAssertEqual(try h.owned() != nil, delay < 5)
+                XCTAssertEqual(h.power.sleepRequests, 0)
+            }
+        }
+    }
+
     func testKnownUnsubmittedIntentDoesNotClearAnExternalWrite() throws {
         try ServiceActor.sync {
             let h = try Harness()

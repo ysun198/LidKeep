@@ -124,7 +124,7 @@ xcrun notarytool history --keychain-profile "$LIDKEEP_NOTARY_PROFILE"
 
 - [本地提交](../packaging/release_files.py)分两批。第一批是 App 公证输入，第二批是更新 ZIP 和签名 PKG。每批在同一文件系统准备好文件、校验值和候选记录，再将整个目录移入 `.<构建文件名>.pending`。通过硬链接逐个放到原有路径，最后写入 `.build.json`。文件名可见不代表整批就绪。
 - 进程在提交中退出时，重新执行原来的 `package` 或 `notarize` 命令。程序先核对当前输入、原始记录、文件内容与已建立的硬链接，再补齐缺项。第二批还要确认第一批的公证回执。遇到同名异物、记录不符或内容变化时保留现场。已经记录的安装包丢失后，应按摘要恢复原件或更换构建号。
-- 本机更新源的清单和 ZIP 在同一目录生成。第一次提交要求目的路径空缺，后续通过 macOS 的目录交换同时切换新旧路径。文件系统不支持时保留原目录并停止。[Apple 对目录交换与排他创建的定义](https://github.com/apple-oss-distributions/xnu/blob/main/bsd/man/man2/rename.2#L129-L146)
+- 本机只在 `dist/releases` 保留正式 ZIP。[生成清单](../packaging/generate_update_feed.py)时校验发行文件，使用 `dist/update-feed` 下的临时目录签名和验证，最后原子替换 `appcast.xml`。清单生成失败时仍保留上一份清单。
 - 这些检查针对本地进程退出。未验证突然断电后的磁盘持久性。远端公证只有在本机保存了提交 ID 后才可按 ID 续接。若提交途中断线且没有回执，应先核实 Apple 端的提交历史，以免重复提交。
 
 [公证续接](../packaging/notarization.py)按发行记录中的原始摘要确认提交对象。回执中的公证输入必须匹配。仅接受原始文件，或该回执确认通过并已记录的装订后 PKG。若原子替换安装包后还没写完校验文件就中断，可根据同一回执从原校验值恢复。单独替换校验文件不能授权另一份包。发行目录及本地回执应由可信的构建环境保管。

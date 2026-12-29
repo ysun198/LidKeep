@@ -24,16 +24,17 @@ enum LidLockResult: String, Sendable {
 /// A physical close outlives individual XPC attachments. Only a new close starts a new budget.
 /// The mutex protects transitions only. No OS call, wait or callback holds it.
 private final class LidClose: Sendable {
-    enum Phase { case ready, submitted, locked, idleRequested, finished }
+    enum Phase { case checkingLid, ready, submitted, locked, idleRequested, finished }
     let session: String
     let start = ContinuousTime.now()
     let lockDeadline: TimeInterval
     let displayDeadline: TimeInterval
-    private let state = Mutex(Phase.ready)
+    private let state: Mutex<Phase>
     var phase: Phase { state.withLock { $0 } }
     var verified: Bool { state.withLock { $0 == .locked || $0 == .idleRequested } }
 
-    init(session: String, lockBudget: TimeInterval) {
+    init(session: String, lockBudget: TimeInterval, confirmed: Bool) {
+        state = Mutex(confirmed ? .ready : .checkingLid)
         self.session = session
         lockDeadline = start + lockBudget
         displayDeadline = lockDeadline + 2
@@ -45,7 +46,8 @@ private final class LidClose: Sendable {
         try state.withLock {
             try Task.checkCancellation()
             switch ($0, next) {
-            case (.ready, .submitted), (.ready, .locked), (.submitted, .locked), (.locked, .idleRequested):
+            case (.checkingLid, .ready), (.ready, .submitted), (.ready, .locked), (.submitted, .locked),
+                (.locked, .idleRequested):
                 $0 = next
             default: throw CancellationError()
             }
@@ -53,6 +55,18 @@ private final class LidClose: Sendable {
     }
 
     func finish() { state.withLock { $0 = .finished } }
+}
+
+/// A snapshot can prompt a physical check but cannot by itself cause a lock.
+/// A slow check must not occupy either the AppKit/XPC caller or the lock worker.
+private actor LidSensor {
+    private nonisolated let queue = DispatchSerialQueue(label: Configuration.appID + ".lid", qos: .userInitiated)
+    nonisolated var unownedExecutor: UnownedSerialExecutor { queue.asUnownedSerialExecutor() }
+
+    func read(_ desktop: any LidLockDesktop) throws -> Bool? {
+        try Task.checkCancellation()
+        return desktop.lidClosed()
+    }
 }
 
 /// The display lane can stall in WindowServer without delaying a subsequent lock.
@@ -136,129 +150,233 @@ private actor DisplayIdle {
 
 private typealias LidWait = @Sendable (Duration) async throws -> Void
 
-@MainActor
-final class LidLockController {
+/// Event intake, the native workers and the deadline all run without the UI.
+/// Only state transitions occur under this lock. Results go back to AppKit.
+final class LidLockController: Sendable {
+    typealias Revoke = @Sendable (String) -> Void
+    // MainActor establishes the authorized link while the UI is ready.
+    // A power transition can then arm or disarm the same stream directly
+    // from XPC, even while AppKit is not processing events.
+    private struct Subscription {
+        let engine: ServiceChannel.Link
+        let recovery: ServiceChannel.Link?
+        let instance: String
+        var revision: UInt64
+    }
+
+    private enum Access: Equatable {
+        case off
+        case waiting(String)
+        case running(String)
+
+        init(_ generation: String?, applied: Bool) {
+            guard let generation else {
+                self = .off
+                return
+            }
+            self = applied ? .running(generation) : .waiting(generation)
+        }
+
+        var generation: String? {
+            switch self {
+            case .off: nil
+            case .waiting(let id), .running(let id): id
+            }
+        }
+    }
+
+    private struct State {
+        var subscription: Subscription?
+        var revocation: LidRevocation?
+        var access = Access.off
+        var revoke: Revoke?
+        var disconnected = false
+        var closed: Bool?
+        var close: LidClose?
+        var deadline: Task<Void, Error>?
+        var pending: Task<Void, Never>?
+
+        mutating func suspend() {
+            pending?.cancel()
+            pending = nil
+        }
+
+        mutating func discard() {
+            close?.finish()
+            close = nil
+            suspend()
+            deadline?.cancel()
+            deadline = nil
+        }
+    }
+    private let state = Mutex(State())
     private let desktop: any LidLockDesktop
+    private let sensor = LidSensor()
     private let locker = SessionLocker()
     private let display = DisplayIdle()
     private let wait: LidWait
     private let lockBudget: TimeInterval
-    private var session: String?
-    private var disconnected = false
-    private var closed = false
-    private var close: LidClose?
-    private var deadline: Task<Void, Error>?
-    private(set) var pending: Task<Void, Never>?
-    var onResult: ((String, LidLockResult) -> Void)?
-    var available: Bool { desktop.available }
+    let available: Bool
+    @MainActor var onResult: ((String, LidLockResult) -> Void)?
+    var pending: Task<Void, Never>? { state.withLock { $0.pending } }
 
     init(
         desktop: any LidLockDesktop, lockBudget: TimeInterval = 3,
         wait: @escaping @Sendable (Duration) async throws -> Void = { try await Task.sleep(for: $0) }
     ) {
         self.desktop = desktop
+        available = desktop.available
         self.wait = wait
         self.lockBudget = lockBudget
     }
 
-    deinit {
-        deadline?.cancel()
-        pending?.cancel()
-    }
+    deinit { state.withLock { $0.discard() } }
 
-    /// Retain the last protected generation and any physical edges during an outage.
-    /// There is no authority to issue a request again until a live snapshot arrives.
     func disconnect() {
-        disconnected = true
-        pending?.cancel()
-        pending = nil
+        state.withLock {
+            $0.subscription = nil
+            $0.disconnected = true
+            $0.suspend()
+        }
     }
 
-    /// A snapshot can straddle an edge. Use it only to prompt a live read.
-    func synchronize(session next: String?, reportedClosed: Bool?) {
-        let changed = disconnected || session != next
-        disconnected = false
-        if changed {
-            session = next
-            pending?.cancel()
-            pending = nil
+    @MainActor func bind(_ snapshot: EngineSnapshot, engine: ServiceChannel.Link, recovery: ServiceChannel.Link?) {
+        guard let order = snapshot.monitoring else { return }
+        let subscription = Subscription(
+            engine: engine, recovery: recovery, instance: order.instance, revision: order.revision)
+        receive(snapshot, on: engine.id, binding: subscription)
+    }
+
+    func receive(_ snapshot: EngineSnapshot, on id: UUID) { receive(snapshot, on: id, binding: nil) }
+
+    private func receive(_ snapshot: EngineSnapshot, on id: UUID, binding: Subscription?) {
+        guard let order = snapshot.monitoring else { return }
+        let access = Access(snapshot.sessionGeneration, applied: snapshot.runningGeneration != nil)
+        update(access, reportedClosed: snapshot.power.lidClosed) { state in
+            guard var stream = binding ?? state.subscription, stream.engine.id == id, stream.instance == order.instance
+            else { return false }
+            if let current = state.subscription, current.engine.id == id {
+                guard current.instance == order.instance, order.revision >= current.revision else { return false }
+                if order.revision == current.revision, stream.recovery?.id == current.recovery?.id { return false }
+            }
+            stream.revision = order.revision
+            state.subscription = stream
+            state.revocation = LidRevocation.bind(
+                state.revocation, generation: access.generation, engine: stream.engine, recovery: stream.recovery)
+            state.revoke = { [revocation = state.revocation] in revocation?.stop($0) }
+            return true
         }
-        guard let next, available else {
-            // Waiting for AC can temporarily disarm an otherwise unchanged session.
-            // Do not replay a completed close when it becomes eligible again.
-            discard(rememberVerified: true)
-            return
+    }
+
+    @discardableResult
+    func stop(_ generation: String) -> Task<EngineSnapshot, Error>? {
+        state.withLock { $0.revocation }?.stop(generation)
+    }
+
+    @MainActor func synchronize(
+        session: String?, applied: Bool = true, reportedClosed: Bool?, revoke: Revoke? = nil
+    ) {
+        update(Access(session, applied: applied), reportedClosed: reportedClosed) { state in
+            state.subscription = nil
+            state.revocation?.retire()
+            state.revocation = nil
+            state.revoke = revoke
+            return true
         }
-        if let close, close.session != next { discard() }
-        if changed || reportedClosed != closed, let current = desktop.lidClosed() {
-            lidChanged(closed: current)
+    }
+
+    /// A revision orders snapshots, never physical edges. Only changing the
+    /// generation or receiving another physical close can retire a submission.
+    private func update(
+        _ access: Access, reportedClosed: Bool?, authorize: (inout State) -> Bool
+    ) {
+        state.withLock { s in
+            guard authorize(&s) else { return }
+            if s.access.generation != access.generation {
+                s.discard()
+                s.closed = nil
+            }
+            s.access = access
+            s.disconnected = false
+            guard case .running = access else {
+                s.suspend()
+                return
+            }
+            // The physical signal may have arrived while waiting for AC.
+            // Start its budget immediately. Only missing evidence needs I/O.
+            resume(&s, checkLid: s.closed == nil || reportedClosed == true)
         }
-        if changed { resume() }
     }
 
     func lidChanged(closed: Bool) {
-        if closed && !self.closed { discard() }
-        self.closed = closed
-        if closed {
-            resume()
-        } else if let close, close.verified {
-            finish(close, .opened)
-        }
-    }
-
-    private func discard(rememberVerified: Bool = false) {
-        if let close {
-            let retain = rememberVerified && (close.verified || close.phase == .finished)
-            close.finish()
-            if !retain { self.close = nil }
-        }
-        pending?.cancel()
-        pending = nil
-        deadline?.cancel()
-        deadline = nil
-    }
-
-    private func resume() {
-        guard let session, pending == nil, available else { return }
-        if close == nil, closed {
-            let attempt = LidClose(session: session, lockBudget: lockBudget)
-            close = attempt
-            watch(attempt)
-        }
-        guard !disconnected, let close, close.phase != .finished else { return }
-        pending = Task(priority: .userInitiated) { [weak self, locker, display, desktop, wait] in
-            do {
-                if let failure = try await locker.secure(close, desktop: desktop, wait: wait) {
-                    try Task.checkCancellation()
-                    self?.finish(close, failure)
-                    return
-                }
-                try Task.checkCancellation()
-                guard self?.closed == true else {
-                    self?.finish(close, .opened)
-                    return
-                }
-                let result = try await display.settle(close, desktop: desktop, wait: wait)
-                try Task.checkCancellation()
-                self?.finish(close, result)
-            } catch {
-                guard !Task.isCancelled else { return }
-                self?.finish(close, close.verified ? .displayUnknown : .unconfirmed)
+        state.withLock { s in
+            guard s.access != .off else { return }
+            if s.close?.phase == .checkingLid || (closed && s.closed != true) { s.discard() }
+            s.closed = closed
+            if closed {
+                resume(&s)
+            } else if let close = s.close, close.verified {
+                conclude(close, .opened, in: &s)
             }
         }
     }
 
-    private func watch(_ close: LidClose) {
-        deadline = Task { [weak self] in
+    private func resume(_ s: inout State, checkLid: Bool = false) {
+        guard case .running(let session) = s.access, s.pending == nil, available else { return }
+        if s.close == nil, s.closed == true || checkLid {
+            let attempt = LidClose(session: session, lockBudget: lockBudget, confirmed: s.closed == true)
+            s.close = attempt
+            s.deadline = watch(attempt)
+        }
+        guard !s.disconnected, let close = s.close, close.phase != .finished else { return }
+        s.pending = Task.detached(priority: .userInitiated) { [weak self, sensor, locker, display, desktop, wait] in
+            let result: LidLockResult
+            do {
+                if close.phase == .checkingLid {
+                    let closed = try await sensor.read(desktop)
+                    guard try self?.confirm(closed, for: close) == true else { return }
+                }
+                if let failure = try await locker.secure(close, desktop: desktop, wait: wait) {
+                    result = failure
+                } else if self?.state.withLock({ $0.closed }) != true {
+                    result = .opened
+                } else {
+                    try Task.checkCancellation()
+                    result = try await display.settle(close, desktop: desktop, wait: wait)
+                }
+            } catch {
+                result = close.verified ? .displayUnknown : .unconfirmed
+            }
+            await self?.finish(close, result)
+        }
+    }
+
+    private func confirm(_ closed: Bool?, for attempt: LidClose) throws -> Bool {
+        try state.withLock { s in
+            guard s.close === attempt else { return false }
+            try Task.checkCancellation()
+            guard let closed else { throw CancellationError() }
+            s.closed = closed
+            guard closed else {
+                s.discard()
+                return false
+            }
+            try attempt.advance(to: .ready)
+            return true
+        }
+    }
+
+    private func watch(_ close: LidClose) -> Task<Void, Error> {
+        Task.detached(priority: .userInitiated) { [weak self] in
             for end in [close.lockDeadline, close.displayDeadline] {
                 let remaining = end - ContinuousTime.now()
                 if remaining > 0 { try await Task.sleep(for: .seconds(remaining), clock: .continuous) }
                 try Task.checkCancellation()
                 switch close.phase {
-                case .ready, .submitted: self?.finish(close, .unconfirmed)
+                case .checkingLid, .ready, .submitted: await self?.finish(close, .unconfirmed)
                 case .locked, .idleRequested:
                     if end == close.lockDeadline { continue }
-                    self?.finish(close, .displayUnknown)
+                    await self?.finish(close, .displayUnknown)
                 case .finished: break
                 }
                 return
@@ -266,19 +384,38 @@ final class LidLockController {
         }
     }
 
-    private func finish(_ attempt: LidClose, _ result: LidLockResult) {
-        guard close === attempt, attempt.phase != .finished else { return }
-        attempt.finish()
-        pending?.cancel()
-        pending = nil
-        deadline?.cancel()
-        deadline = nil
-        let elapsed = Int((ContinuousTime.now() - attempt.start) * 1000)
-        if result.warning != nil {
-            lockLog.error("close result=\(result.rawValue, privacy: .public) elapsedMs=\(elapsed)")
-        } else {
-            lockLog.info("close result=\(result.rawValue, privacy: .public) elapsedMs=\(elapsed)")
+    private func finish(_ attempt: LidClose, _ result: LidLockResult) async {
+        let delivery = state.withLock { s -> Task<Void, Never>? in
+            guard !Task.isCancelled, s.close === attempt, attempt.phase != .finished else { return nil }
+            conclude(attempt, result, in: &s)
+            return s.pending
         }
-        onResult?(attempt.session, result)
+        await delivery?.value
+    }
+
+    private func conclude(_ attempt: LidClose, _ result: LidLockResult, in s: inout State) {
+        attempt.finish()
+        s.suspend()
+        s.deadline?.cancel()
+        s.deadline = nil
+        s.pending = Task.detached(priority: .userInitiated) { [weak self, revoke = s.revoke] in
+            if result.requiresPause { revoke?(attempt.session) }
+            let elapsed = Int((ContinuousTime.now() - attempt.start) * 1000)
+            if result.warning != nil {
+                lockLog.error("close result=\(result.rawValue, privacy: .public) elapsedMs=\(elapsed)")
+            } else {
+                lockLog.info("close result=\(result.rawValue, privacy: .public) elapsedMs=\(elapsed)")
+            }
+            await self?.deliver(attempt, result)
+        }
+    }
+
+    @MainActor private func deliver(_ attempt: LidClose, _ result: LidLockResult) {
+        let current = state.withLock { s in
+            guard s.close === attempt else { return false }
+            s.pending = nil
+            return true
+        }
+        if current { onResult?(attempt.session, result) }
     }
 }

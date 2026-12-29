@@ -92,6 +92,14 @@ public final class InstallationObserver: Sendable {
         if !matchesInstallation { invalidate() }
     }
 
+    /// Registration and commit still verify the installation synchronously.
+    /// Periodic maintenance must not serialize health replies behind lstat.
+    @ServiceActor private lazy var checks = ServiceReadLane("installation")
+
+    @ServiceActor package func requestCheck() {
+        _ = checks.submit({ [weak self] in self?.check() }, complete: { _ in })
+    }
+
     private func invalidate() {
         let changedOnce = state.withLock { state in
             guard state.isValid else { return false }

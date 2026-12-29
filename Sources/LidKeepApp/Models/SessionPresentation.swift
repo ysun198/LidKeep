@@ -19,7 +19,8 @@ enum SessionPresentation: Equatable {
             switch snapshot.reason {
             case .waitForAC where !snapshot.power.onAC && !session.battery.allowsBattery:
                 self = .waitingForAC
-            case .run where snapshot.keepAwakeApplied: self = .running(remainingSeconds: snapshot.remainingSeconds)
+            case .run where snapshot.runningGeneration != nil:
+                self = .running(remainingSeconds: snapshot.remainingSeconds)
             default: self = .transitioning
             }
         }

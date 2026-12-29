@@ -67,7 +67,7 @@ public final class EngineController {
     }
     private var state: State = .idle()
     private var acceptingSessions = true
-    public var didFinishPreparation: (@ServiceActor () -> Void)?
+    public var didFinishPreparation: (@ServiceActor (Result<EngineSnapshot, Error>) -> Void)?
 
     private struct RequestContext {
         let deadline: ControlDeadline
@@ -75,8 +75,10 @@ public final class EngineController {
         let consoleUID: @ServiceActor () -> UInt32?
         let reply: Reply
 
-        @ServiceActor func valid(at now: TimeInterval) -> Bool {
-            isCurrent() && deadline.isOpen(at: now)
+        // Resolving a request can wait on the OS. Spend that time before
+        // comparing the deadline, just as we do for the proof in decision().
+        @ServiceActor func valid(at now: @autoclosure () -> TimeInterval) -> Bool {
+            isCurrent() && deadline.isOpen(at: now())
         }
     }
 
@@ -106,8 +108,8 @@ public final class EngineController {
             }
         }
 
-        @ServiceActor func valid(at now: TimeInterval) -> Bool {
-            request?.valid(at: now) ?? deadline.isOpen(at: now)
+        @ServiceActor func valid(at now: @autoclosure () -> TimeInterval) -> Bool {
+            request?.valid(at: now()) ?? deadline.isOpen(at: now())
         }
 
         @ServiceActor func consoleUID() -> UInt32? {
@@ -256,7 +258,14 @@ public final class EngineController {
             clock: { ProcessInfo.processInfo.systemUptime }, continuousClock: ContinuousTime.now,
             clientIsCurrent: clientIsCurrent, clientIsAttached: clientIsAttached,
             recoveryPulse: { health.pulse }, recoveryConnected: { health.isConnected },
-            prepareStart: { health.prepareForStart(while: $0, $1) },
+            prepareStart: { current, reply in
+                // Reserve the opening before yielding to the slow reader. A
+                // concurrent pause can cancel it, another owner cannot steal it.
+                power.preflight { ready in
+                    guard ready, current() else { return reply(false) }
+                    health.prepareForStart(while: current, reply)
+                }
+            },
             revokeRecovery: { health.revoke($0, reason: $1) },
             armRecovery: { health.arm($0, reply: $1) })
     }
@@ -320,8 +329,7 @@ public final class EngineController {
             guard uid == consoleUID(), clientIsCurrent(sessionID, uid) else {
                 throw ServiceError("当前用户会话已改变。")
             }
-            let continuousNow = controlTime(fallback: now)
-            guard request.isOpen(at: continuousNow), power.allowsControl, isCurrent() else {
+            guard isCurrent(), power.allowsControl, request.isOpen(at: controlTime(fallback: now)) else {
                 throw ServiceError("操作未完成，请稍后重试。")
             }
             if request.command.changesSession {
@@ -334,8 +342,7 @@ public final class EngineController {
             }
             switch request.command {
             case .status:
-                try tick(now: now, consoleUID: consoleUID())
-                reply(.success(try status(now: now)))
+                reply(.success(try reconciledStatus(now: now, consoleUID: consoleUID())))
             case .heartbeat:
                 reply(.success(try heartbeat(sessionID: sessionID, now: now, consoleUID: consoleUID())))
             case .pause:
@@ -407,8 +414,9 @@ public final class EngineController {
             throw ServiceError("操作未完成，请稍后重试。")
         }
         let snapshot: EngineSnapshot? = try withControlLock(timeout: lockBudget(for: context.deadline, fallback: now)) {
+            let current = context.isCurrent()
             let (now, continuousNow) = readClocks(fallback: now)
-            guard context.valid(at: continuousNow) else {
+            guard current, power.allowsControl, context.deadline.isOpen(at: continuousNow) else {
                 return try snapshotLocked(now: now)
             }
             // Only automatic acquisition can yield to an already admitted user edit.
@@ -461,16 +469,29 @@ public final class EngineController {
     /// session. Carry the exact contract and duty across the read, never a
     /// mutable lease reference. An observation is not a Recovery proof.
     package struct ActiveRead: Sendable {
-        fileprivate let duty: RootStore.SwitchDuty
+        fileprivate let duty: RootStore.SwitchDuty?
         fileprivate let contract: EngineLease
         fileprivate let received: TimeInterval
 
-        package func matches(_ store: RootStore) -> Bool { store.observesWrite(duty) }
+        package func matches(_ store: RootStore) -> Bool { store.observeSwitch().confirms(duty) }
     }
 
     package func beginActiveRead(now: TimeInterval) -> ActiveRead? {
-        guard case .active(let session, let activation) = state else { return nil }
-        return ActiveRead(duty: activation.switchDuty, contract: session.lease, received: now)
+        guard let contract = renewableLease else { return nil }
+        return ActiveRead(duty: appliedActivation?.switchDuty, contract: contract, received: now)
+    }
+
+    package func isCurrent(_ read: ActiveRead) -> Bool {
+        renewableLease?.authorizes(read.contract) == true && appliedActivation?.switchDuty == read.duty
+    }
+
+    package func supersedingStatus(
+        for read: ActiveRead, observation: PowerObservation, lastStop: SessionStop?, now: TimeInterval
+    ) throws -> EngineSnapshot? {
+        guard observation.confirms(read.duty) else { return nil }
+        return try finishActiveRead(
+            read, heartbeatFrom: nil, consoleUID: observation.consoleUID, sample: observation.sample,
+            lastStop: lastStop, now: now)
     }
 
     /// Pure observation except for the authenticated owner's pulse. In
@@ -480,27 +501,32 @@ public final class EngineController {
         _ read: ActiveRead, heartbeatFrom owner: String?, consoleUID: UInt32?, sample: PowerSample,
         lastStop: SessionStop?, now: TimeInterval
     ) throws -> EngineSnapshot? {
-        guard case .active(let session, let activation) = state, activation.switchDuty == read.duty,
-            session.lease.authorizes(read.contract), sample.sleepDisabled == true
+        let applied = read.duty != nil
+        guard isCurrent(read), var active = renewableLease, sample.sleepDisabled == applied
         else { return nil }
-        var active = session.lease
         let (now, elapsed) = readClocks(fallback: now)
         guard read.received <= now,
             decision(
                 for: active, previous: nil, sample: sample, now: now, continuousNow: elapsed,
-                consoleUID: consoleUID, verifiedIdentity: true) == .run
+                consoleUID: consoleUID) == (applied ? .run : .waitForAC)
         else { return nil }
         if owner == active.sessionID, read.received > active.clientPulse {
             active.clientPulse = read.received
             try updateLease(active)
         }
-        return snapshot(now: now, sample: sample, owned: true, applied: true, stop: lastStop)
+        return snapshot(now: now, sample: sample, owned: applied, applied: applied, stop: lastStop)
     }
 
     public func heartbeat(sessionID: String, now: TimeInterval, consoleUID: UInt32?) throws -> EngineSnapshot {
+        try reconciledStatus(now: now, consoleUID: consoleUID, heartbeatFrom: sessionID)
+    }
+
+    package func reconciledStatus(
+        now: TimeInterval, consoleUID: UInt32?, heartbeatFrom sessionID: String? = nil
+    ) throws -> EngineSnapshot {
         let snapshot = try withControlLock {
             let now = self.clock?() ?? now
-            if let active = lease, active.sessionID == sessionID,
+            if let sessionID, let active = lease, active.sessionID == sessionID,
                 LeaseRules.isFresh(active.clientPulse, now: now, timeout: Configuration.clientTimeout),
                 LeaseRules.isFresh(active.enginePulse, now: now, timeout: Configuration.engineTimeout)
             {
@@ -516,6 +542,29 @@ public final class EngineController {
         return try status(now: now)
     }
 
+    /// A stable observation needs neither the transaction lock nor another
+    /// read. It cannot advance any pulse. A veto retires this lease before I/O.
+    package func observePower(_ event: PowerObservation, now: TimeInterval, lastStop: SessionStop?) throws
+        -> EngineSnapshot?
+    {
+        guard let active = lease else { return nil }
+        let (awake, elapsed) = readClocks(fallback: now)
+        let plan = decision(
+            for: active, previous: priorLease, sample: event.sample, now: awake, continuousNow: elapsed,
+            consoleUID: event.consoleUID)
+        if let cause = plan.stopReason {
+            let reason: StopReason = event.sample.lidClosed == nil ? .systemStateUnknown : cause
+            return try pause(sessionID: nil, now: awake, reason: reason)
+        }
+
+        let duty = appliedActivation?.switchDuty
+        if !isPreparing, plan.keepAwake == (duty != nil), event.confirms(duty) {
+            return snapshot(now: awake, sample: event.sample, owned: duty != nil, applied: duty != nil, stop: lastStop)
+        }
+        // Only a transition or conflicting evidence needs the locked path.
+        return try reconciledStatus(now: awake, consoleUID: event.consoleUID)
+    }
+
     public func tick(now: TimeInterval, consoleUID: UInt32?) throws {
         try withControlLock {
             try reconcileLocked(now: now, consoleUID: consoleUID)
@@ -523,10 +572,10 @@ public final class EngineController {
         launchPreparation()
     }
 
-    private func renewSessionProtection(underLock: Bool = false) throws {
+    private func renewSessionProtection(underLock: Bool = false, request: TimeInterval? = nil) throws {
         guard let activation = appliedActivation, let active = lease else { return }
         do {
-            try renewWatchdog(activation.guardian, for: active, now: clock?() ?? active.enginePulse)
+            try renewWatchdog(activation.guardian, for: active, now: clock?() ?? active.enginePulse, request: request)
         } catch {
             let failure = error
             logger.error("Protection lost stage=watchdog error=\(error.localizedDescription, privacy: .public)")
@@ -539,7 +588,9 @@ public final class EngineController {
         }
     }
 
-    private func renewWatchdog(_ guardian: SessionGuarding, for active: EngineLease, now: TimeInterval) throws {
+    private func renewWatchdog(
+        _ guardian: SessionGuarding, for active: EngineLease, now: TimeInterval, request: TimeInterval? = nil
+    ) throws {
         // Read continuous time first. Preemption between the two samples
         // may shorten the watchdog's budget, never lengthen it.
         let elapsed = continuousClock?() ?? now
@@ -551,30 +602,29 @@ public final class EngineController {
         try guardian.renew(
             .init(
                 lease: active, awakeNow: awake, continuousNow: elapsed,
-                recoveryDeadline: proof.uptime + Configuration.recoveryTimeout))
+                recoveryDeadline: proof.uptime + Configuration.recoveryTimeout), request: request)
     }
 
     /// A health reply is another policy event. Use the same decision as a
     /// transaction, including the old contract during edits. The production
     /// power source serves this read from its event-driven telemetry cache.
     @discardableResult
-    public func advanceLiveness(now: TimeInterval, consoleUID: UInt32?) throws -> Bool {
+    public func advanceLiveness(now: TimeInterval, consoleUID: UInt32?, request: TimeInterval? = nil) throws -> Bool {
         guard var active = lease else { return false }
         let sample = power.sample()
+        let cancelled = preparation.map { !preparationIsCurrent($0) } ?? false
         let (now, elapsed) = readClocks(fallback: now)
         let plan = decision(
             for: active, previous: priorLease, sample: sample,
-            now: now, continuousNow: elapsed, consoleUID: consoleUID, verifiedIdentity: true)
-        if plan.endsSession || (plan == .waitForAC && appliedActivation != nil)
-            || preparation.map({ !preparationIsCurrent($0, at: elapsed) }) == true
-        {
+            now: now, continuousNow: elapsed, consoleUID: consoleUID)
+        if cancelled || plan.endsSession || (plan == .waitForAC && appliedActivation != nil) {
             try tick(now: now, consoleUID: consoleUID)
             return true
         }
         guard !isPreparing else { return false }
         active.enginePulse = now
         try updateLease(active)
-        try renewSessionProtection()
+        try renewSessionProtection(request: request)
         return false
     }
 
@@ -656,7 +706,7 @@ public final class EngineController {
             let proof = recoveryPulse()
             let age = proof.map { now - $0.uptime } ?? -1
             logger.error(
-                "Protection ended cause=\(reason.rawValue, privacy: .public) connected=\(self.recoveryConnected()) proofAge=\(age, privacy: .public) clientAge=\(now - revoked.clientPulse, privacy: .public) engineAge=\(now - revoked.enginePulse, privacy: .public)"
+                "lease-end generation=\(revoked.generation, privacy: .public) source=engine at=\(ContinuousTime.now(), privacy: .public) cause=\(reason.rawValue, privacy: .public) connected=\(self.recoveryConnected()) proofAge=\(age, privacy: .public) clientAge=\(now - revoked.clientPulse, privacy: .public) engineAge=\(now - revoked.enginePulse, privacy: .public)"
             )
         }
         if let generation { revokeRecovery(generation, reason) }
@@ -686,9 +736,11 @@ public final class EngineController {
         let duty = restorationDuty
         defer { persistStopLocked() }
         do {
+            // fault-point: engine.restoring
             try restoration.finish(duty.switchDuty)
             // From here, only the watchdog acknowledgement can remain outstanding.
             state = .restoring(RestorationDuty(switchDuty: nil, guardian: duty.guardian))
+            // fault-point: engine.restored
             try duty.guardian?.disarm()
             state = .idle()
             if let cause { throw cause }
@@ -723,13 +775,19 @@ public final class EngineController {
         }
     }
 
+    /// A fresh console / installation check may block. Complete it before
+    /// sampling deadlines. Asynchronous readers bring their own verified UID.
+    private func verifiedConsole(_ uid: UInt32?, for lease: EngineLease) -> UInt32? {
+        clientIsCurrent(lease.sessionID, lease.ownerUID) ? uid : nil
+    }
+
+    /// No filesystem or console lookup is allowed after taking the clocks.
     private func decision(
         for active: EngineLease, previous: EngineLease?, sample: PowerSample, now: TimeInterval,
-        continuousNow: TimeInterval, consoleUID: UInt32?, verifiedIdentity: Bool = false
+        continuousNow: TimeInterval, consoleUID: UInt32?
     ) -> KeepDecision {
         if !power.allowsControl { return .end(.systemSleep) }
-        let attached = verifiedIdentity ? clientIsAttached : clientIsCurrent
-        if !attached(active.sessionID, active.ownerUID) { return .end(.clientLost) }
+        if !clientIsAttached(active.sessionID, active.ownerUID) { return .end(.clientLost) }
         let pulse = recoveryPulse()
         if let revocation = pulse?.revocation, revocation.generation == active.generation {
             return .end(revocation.reason)
@@ -742,6 +800,41 @@ public final class EngineController {
             for: active, previous: previous, retainingOverride: appliedActivation != nil,
             bootID: bootID, now: now, continuousNow: continuousNow,
             ownerUID: consoleUID, sample: sample, recoveryAlive: healthy)
+    }
+
+    /// A durable return outranks memory. Settle it before comparing the
+    /// live policy, so a later AC event can only use a fresh reservation.
+    private func settleJournal(_ journal: RootStore.SwitchJournal?, generation: String) throws -> StopReason? {
+        if journal?.stage == .switchReturned {
+            return store.stopReason(for: generation) ?? .waiting
+        }
+        let marker = journal?.duty
+        if marker != restorationDuty.switchDuty, let duty = restorationDuty.switchDuty,
+            case .completed(let release) = store.evidence(for: duty)
+        {
+            switch release {
+            case .waitingForAC:
+                if preparation == nil || appliedActivation != nil { try releaseForWaitingLocked() }
+            case .ended:
+                return store.stopReason(for: generation) ?? .recoveryLost
+            }
+        }
+        return nil
+    }
+
+    private func checked(
+        _ policy: KeepDecision, for active: EngineLease, marker: RootStore.SwitchDuty?, disabled: Bool?
+    ) -> KeepDecision {
+        if policy.endsSession { return policy }
+        if let marker, marker.generation != active.generation { return .end(.clientLost) }
+        if let applied = appliedActivation {
+            guard preparation != nil || marker == applied.switchDuty else { return .end(.waiting) }
+            return policy.checkingOverride(disabled)
+        }
+        if policy == .waitForAC, marker == nil, disabled != false {
+            return .end(disabled == true ? .externalSetting : .systemStateUnknown)
+        }
+        return policy
     }
 
     private func reconcilePolicyLocked(
@@ -761,41 +854,22 @@ public final class EngineController {
         }
         let sample = power.sampleWithCurrentSleepSetting()
         let journal = try store.switchJournal()
-        if journal?.stage == .switchReturned {
-            try endSessionLocked(reason: store.stopReason(for: active.generation) ?? .waiting)
-            return
+        if let stop = try settleJournal(journal, generation: active.generation) {
+            return try endSessionLocked(reason: stop)
         }
         let marker = journal?.duty
-        if marker != restorationDuty.switchDuty, let duty = restorationDuty.switchDuty,
-            case .completed(let release) = store.evidence(for: duty)
-        {
-            switch release {
-            case .waitingForAC:
-                if preparation == nil || appliedActivation != nil { try releaseForWaitingLocked() }
-            case .ended:
-                try endSessionLocked(reason: store.stopReason(for: active.generation) ?? .recoveryLost)
-                return
-            }
-        }
         // Reads and settlement can outlast a lease. The edit first arrives
         // as a request, then lives in Preparation until its reply is settled.
-        let (now, continuousNow) = readClocks(fallback: now)
-        var plan = decision(
-            for: active, previous: request?.previous ?? priorLease, sample: sample,
-            now: now, continuousNow: continuousNow, consoleUID: consoleUID)
-        if let preparation, !preparationIsCurrent(preparation, at: continuousNow) {
+        let owner = verifiedConsole(consoleUID, for: active)
+        if let work = preparation, !work.context.valid(at: controlTime(fallback: now)) {
             try endSessionLocked(reason: .paused)
             return
         }
-        if !plan.endsSession, let applied = appliedActivation, preparation == nil, marker != applied.switchDuty {
-            plan = .end(.waiting)
-        } else if let marker, marker.generation != active.generation {
-            plan = .end(.clientLost)
-        } else if appliedActivation != nil {
-            plan = plan.checkingOverride(sample.sleepDisabled)
-        } else if plan == .waitForAC, marker == nil, sample.sleepDisabled != false {
-            plan = .end(sample.sleepDisabled == true ? .externalSetting : .systemStateUnknown)
-        }
+        let (now, continuousNow) = readClocks(fallback: now)
+        let policy = decision(
+            for: active, previous: request?.previous ?? priorLease, sample: sample,
+            now: now, continuousNow: continuousNow, consoleUID: owner)
+        let plan = checked(policy, for: active, marker: marker, disabled: sample.sleepDisabled)
         if case .end(let cause) = plan {
             try endSessionLocked(reason: cause)
             return
@@ -834,7 +908,14 @@ public final class EngineController {
             try endSessionLocked(reason: .recoveryLost)
             return
         }
+        try reserveLocked(active, proof: proof, context: context, now: now, continuousNow: continuousNow)
+    }
+
+    private func reserveLocked(
+        _ active: EngineLease, proof: RecoveryPulse, context: Trigger, now: TimeInterval, continuousNow: TimeInterval
+    ) throws {
         let activationID = try store.claim(active, deadline: context.deadline)
+        // fault-point: engine.claimed
         // The reservation may have blocked. Translate the existing proof from
         // fresh, conservatively ordered clocks. Never mint time at launch.
         let elapsed = controlTime(fallback: now)
@@ -850,7 +931,7 @@ public final class EngineController {
         continuousNow: TimeInterval
     ) throws {
         guard let session else { return }
-        guard power.allowsControl, context.valid(at: continuousNow) else {
+        guard power.allowsControl, context.valid(at: continuousClock?() ?? continuousNow) else {
             throw ServiceError("操作未完成，请稍后重试。")
         }
         state = .preparing(
@@ -859,10 +940,10 @@ public final class EngineController {
         )
     }
 
-    private func preparationIsCurrent(_ work: Preparation, at now: TimeInterval? = nil) -> Bool {
+    private func preparationIsCurrent(_ work: Preparation) -> Bool {
         let active = work.admission.lease
-        return power.allowsControl && work.context.valid(at: now ?? continuousClock?() ?? work.continuousAt)
-            && clientIsCurrent(active.sessionID, active.ownerUID)
+        return clientIsCurrent(active.sessionID, active.ownerUID)
+            && work.context.valid(at: continuousClock?() ?? work.continuousAt) && power.allowsControl
     }
 
     private func lockBudget(for deadline: ControlDeadline, fallback: TimeInterval) -> TimeInterval {
@@ -896,6 +977,7 @@ public final class EngineController {
                     else { return }
                     do {
                         try result.get()
+                        // fault-point: engine.guardian-ready
                         self.requestAuthorization(work, for: .acquiring(activation))
                     } catch { self.finishPreparation(work, .failure(error)) }
                 }
@@ -942,7 +1024,7 @@ public final class EngineController {
             // Lock acquisition can fail before the commit. Leave restoration with the same duty.
             if lease != nil { beginRestoration(reason: .waiting) }
         }
-        if let reply = work.context.request?.reply { reply(outcome) } else { didFinishPreparation?() }
+        if let reply = work.context.request?.reply { reply(outcome) } else { didFinishPreparation?(outcome) }
     }
 
     private struct PolicyChanged: Error { let decision: KeepDecision }
@@ -954,6 +1036,7 @@ public final class EngineController {
 
         let duty = work.phase.duty.switchDuty
         let evidence = store.evidence(for: duty)
+        // fault-point: engine.authorized
         switch evidence {
         case .completed(.ended), .switchReturned:
             try endSessionLocked(reason: store.stopReason(for: active.generation) ?? .waiting)
@@ -991,6 +1074,7 @@ public final class EngineController {
             do {
                 try power.enableKeepAwake {
                     try store.beginWrite(duty)
+                    // fault-point: engine.before-write
                     do {
                         try requireActivation(work, lease: active, guardian: guardian, at: .beforeWrite)
                     } catch {
@@ -1018,6 +1102,7 @@ public final class EngineController {
         reason = .run
         state = .active(session, activation)
         try renewSessionProtection(underLock: true)
+        // fault-point: engine.applied
         if case .acquiring = target { store.discardSupersededReceipts() }
     }
 
@@ -1027,12 +1112,13 @@ public final class EngineController {
         KeepDecision, PowerSample, TimeInterval
     ) {
         let sample = power.refreshSample()
-        let uid = work.context.consoleUID()
+        let uid = verifiedConsole(work.context.consoleUID(), for: lease)
+        let current = work.context.request?.isCurrent() ?? true
         let (now, elapsed) = readClocks(fallback: work.requestedAt)
         let plan = decision(
             for: lease, previous: work.context.previous, sample: sample,
             now: now, continuousNow: elapsed, consoleUID: uid)
-        if !plan.endsSession && (!preparationIsCurrent(work) || !recoveryConnected()) {
+        if !plan.endsSession && (!current || !work.context.deadline.isOpen(at: elapsed) || !recoveryConnected()) {
             throw ServiceError("操作未完成，请稍后重试。")
         }
         return (plan, sample, now)

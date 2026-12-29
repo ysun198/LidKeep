@@ -18,12 +18,31 @@ public final class RecoveryHealthClient {
         let connected = Atomic(true)
     }
     private let transport = Mutex(Transport())
-    private struct Probe: Sendable {
-        let id = UUID()
+    /// One request, two independent answers. A denial is terminal. A positive
+    /// answer is private to this request until the other side has also passed.
+    @ServiceActor
+    private final class Probe {
+        struct Reply {
+            let pulse: RecoveryPulse
+            let received: TimeInterval
+            let dequeued: TimeInterval
+        }
         let issuedAt = ContinuousTime.now()
         let sentAt = ProcessInfo.processInfo.systemUptime
         let renewal: RecoveryRenewal?
         let expedited: Bool
+        let timerDelay: TimeInterval
+        var submission: TimeInterval = 0
+        var identity: ServiceReadLane.Timing?
+        var reply: Reply?
+
+        init(renewal: RecoveryRenewal?, expedited: Bool, timerDelay: TimeInterval) {
+            self.renewal = renewal
+            self.expedited = expedited
+            self.timerDelay = timerDelay
+        }
+
+        var preparation: TimeInterval { renewal.map { sentAt - $0.lease.enginePulse } ?? 0 }
 
         var gap: TimeInterval {
             renewal.map { sentAt - $0.previousUptime } ?? 0
@@ -49,7 +68,8 @@ public final class RecoveryHealthClient {
     }
     private var pendingArm: Arm?
     private var revokedSession: SessionRevocation?
-    package var didUpdate: (@ServiceActor (EngineLease?) -> Void)?
+    /// Returns whether the current Engine actually applied this proof.
+    package var didUpdate: (@ServiceActor (EngineLease?, TimeInterval) -> Bool)?
     public private(set) var pulse: RecoveryPulse?
     public private(set) var requestCount: UInt64 = 0
     package private(set) var diagnostics = RenewalDiagnostics()
@@ -57,13 +77,31 @@ public final class RecoveryHealthClient {
     private var expedited: Bool { pulse.map { cadence.expedited(at: $0.uptime) } ?? false }
 
     package func memoryPressureChanged(_ event: DispatchSource.MemoryPressureEvent) {
+        if !event.intersection([.warning, .critical]).isEmpty {
+            cadence.expedite(from: ProcessInfo.processInfo.systemUptime)
+        }
         guard diagnostics.pressure != event.rawValue else { return }
         diagnostics.pressure = event.rawValue
-        cadence.memoryConstrained = !event.intersection([.warning, .critical]).isEmpty
         logger.notice(
             "Memory pressure mask=\(event.rawValue, privacy: .public) pending=\(self.pending != nil) renewals=\(self.diagnostics.count, privacy: .public)"
         )
     }
+
+    package func samplePressure(_ level: UInt?, at observed: TimeInterval) {
+        guard let level,
+            LeaseRules.isFresh(
+                observed, now: ProcessInfo.processInfo.systemUptime, timeout: Configuration.recoveryTimeout)
+        else { return }
+        let mask = DispatchSource.MemoryPressureEvent(rawValue: level)
+        guard mask == .normal || mask == .warning || mask == .critical else { return }
+        if mask != .normal { cadence.expedite(from: observed) }
+        guard diagnostics.sampledPressure != level else { return }
+        diagnostics.sampledPressure = level
+        logger.notice(
+            "System pressure mask=\(level, privacy: .public) notification=\(self.diagnostics.pressure, privacy: .public)"
+        )
+    }
+
     public var isConnected: Bool { transport.withLock { $0.lifetime?.connected.load(ordering: .acquiring) == true } }
 
     public convenience init(team: String) throws {
@@ -82,16 +120,40 @@ public final class RecoveryHealthClient {
 
     package func checkReadiness(_ completion: @escaping @ServiceActor (Bool) -> Void) {
         completions.append(completion)
-        poll(nil)
+        if let probe = begin(nil) { send(probe) }
     }
 
-    package func renew(_ lease: EngineLease) {
+    package func lidOpened(at timestamp: TimeInterval) {
+        // Convert the captured continuous timestamp only within this awake interval.
+        let awake = ProcessInfo.processInfo.systemUptime
+        let age = ContinuousTime.now() - timestamp
+        guard age >= 0, age < Configuration.recoveryTimeout else { return }
+        cadence.expedite(from: awake - age)
+    }
+
+    package func renew(
+        _ lease: EngineLease, at start: TimeInterval, timerDelay: TimeInterval,
+        verify: (
+            _ request: TimeInterval, _ finish: @escaping @ServiceActor @Sendable (Bool, ServiceReadLane.Timing) -> Void
+        ) -> Void
+    ) {
+        // Send evidence of this attempt, never advance the live lease or the
+        // watchdog while either side is checking it.
         guard pending == nil else { return }
+        var lease = lease
+        lease.enginePulse = start
         guard isConnected, let renewal = RecoveryRenewal(lease: lease, proof: pulse) else {
             invalidate("missing-proof")
             return
         }
-        poll(renewal)
+        guard let probe = begin(renewal, timerDelay: timerDelay) else { return }
+        verify(probe.issuedAt) { [weak self] permitted, timing in
+            guard let self, self.pending === probe else { return }
+            guard permitted else { return self.invalidate("local-identity") }
+            probe.identity = timing
+            self.complete(probe)
+        }
+        send(probe)
     }
 
     /// A new start needs a fresh no-lease barrier after prior revocations.
@@ -119,27 +181,33 @@ public final class RecoveryHealthClient {
             pulse: pulse, lastAttempt: lastAttempt, now: now, expedited: expedited)
     }
 
-    private func poll(_ renewal: RecoveryRenewal?) {
-        guard pending == nil else { return }
+    private func begin(_ renewal: RecoveryRenewal?, timerDelay: TimeInterval = 0) -> Probe? {
+        guard pending == nil else { return nil }
+        let probe = Probe(renewal: renewal, expedited: renewal != nil && expedited, timerDelay: timerDelay)
+        lastAttempt = probe.sentAt
+        pending = probe
+        probeTimeout.schedule(at: .now() + max(0, min(Configuration.recoveryRequestTimeout, probe.remaining)))
+        return probe
+    }
+
+    private func send(_ probe: Probe) {
+        guard pending === probe else { return }
+        let renewal = probe.renewal
         let payload: Data?
         do { payload = try renewal.map(encoder.encode) } catch {
             invalidate("encoding")
             return
         }
-        let probe = Probe(renewal: renewal, expedited: renewal != nil && expedited)
-        if let renewal, !renewal.isOpen(at: probe.sentAt, instanceID: renewal.instanceID) {
+        if let renewal, !renewal.isOpen(at: ProcessInfo.processInfo.systemUptime, instanceID: renewal.instanceID) {
             invalidate("expired-before-send")
             return
         }
-        lastAttempt = probe.sentAt
-        pending = probe
         requestCount &+= 1
-        probeTimeout.schedule(at: .now() + max(0, min(Configuration.recoveryRequestTimeout, probe.remaining)))
         let revoked = revokedSession
         let sent = withConnection(creating: renewal == nil) { connection in
             guard
                 let proxy = connection.remoteObjectProxyWithErrorHandler({ @Sendable [weak self] _ in
-                    ServiceActor.enqueue { [weak self] in if self?.pending?.id == probe.id { self?.invalidate("rpc") } }
+                    ServiceActor.enqueue { [weak self] in if self?.pending === probe { self?.invalidate("rpc") } }
                 }) as? RecoveryHealthProtocol
             else { return false }
             proxy.probe(
@@ -156,6 +224,7 @@ public final class RecoveryHealthClient {
             }
             return true
         }
+        probe.submission = ContinuousTime.now() - probe.issuedAt
         if !sent { invalidate("transport") }
     }
 
@@ -189,7 +258,7 @@ public final class RecoveryHealthClient {
         _ probe: Probe, received: TimeInterval, bootID: String, instanceID: String,
         generation: String?, reason: String?, allowed: Bool
     ) {
-        guard pending?.id == probe.id else { return }
+        guard pending === probe else { return }
         let dequeued = ContinuousTime.now()
         let revocation: SessionRevocation?
         do {
@@ -210,49 +279,77 @@ public final class RecoveryHealthClient {
                 return
             }
         }
-        // Compare with the *old* proof before replacing it. A queued timer,
-        // a late send or the watchdog's teardown margin cannot reopen it.
-        guard probe.remaining > 0 else {
-            rejectExpired(probe)
-            return
-        }
-        if !bootID.isEmpty {
-            pulse = RecoveryPulse(
-                bootID: bootID, uptime: probe.sentAt, desktopAllowsControl: allowed,
-                revocation: revocation, instanceID: instanceID)
-        } else if let revocation, var previous = pulse, previous.instanceID == instanceID {
-            previous.revocation = revocation
-            previous.desktopAllowsControl = allowed
-            pulse = previous
+        let result = RecoveryPulse(
+            bootID: bootID, uptime: probe.sentAt, desktopAllowsControl: allowed,
+            revocation: revocation, instanceID: instanceID)
+        probe.reply = .init(pulse: result, received: received, dequeued: dequeued)
+        complete(probe)
+    }
+
+    private func complete(_ probe: Probe) {
+        guard let reply = probe.reply else { return }
+        let result = reply.pulse
+        let accepted = !result.bootID.isEmpty
+        let valid =
+            accepted && result.desktopAllowsControl
+            && (result.revocation == nil || result.revocation?.generation != probe.renewal?.lease.generation)
+        if valid, probe.renewal != nil, probe.identity == nil { return }
+        // Both delivery orders have to beat the OLD proof, including time
+        // spent waiting for the other side and for this actor to run.
+        guard isConnected else { return invalidate("disconnected") }
+        guard probe.remaining > 0 else { return rejectExpired(probe) }
+        let joined = ContinuousTime.now()
+        if accepted {
+            pulse = result
+        } else if let revocation = result.revocation, pulse?.instanceID == result.instanceID {
+            pulse?.revocation = revocation
+            pulse?.desktopAllowsControl = result.desktopAllowsControl
         }
         clearProbe()
-        // Feed latency back before either callback can schedule the next check.
-        // Include the Engine identity lane and the wait on the control queue.
-        let elapsed = received - probe.issuedAt
-        let queued = dequeued - received
-        let valid = !bootID.isEmpty && allowed && (generation == nil || generation != probe.renewal?.lease.generation)
+        let verification = joined - probe.issuedAt
         if valid {
-            cadence.observe(
-                at: ProcessInfo.processInfo.systemUptime, lateness: probe.lateness, roundTrip: elapsed + queued)
+            cadence.observe(at: ProcessInfo.processInfo.systemUptime, lateness: probe.lateness, roundTrip: verification)
         }
-        finish(!bootID.isEmpty)
-        didUpdate?(probe.renewal?.lease)
-        let processing = ContinuousTime.now() - dequeued
+        finish(accepted)
+        let applied = didUpdate?(probe.renewal?.lease, probe.issuedAt) == true
+        record(
+            probe, reply: reply, valid: valid, applied: applied, verification: verification,
+            processing: ContinuousTime.now() - joined)
+    }
+
+    private func record(
+        _ probe: Probe, reply: Probe.Reply, valid: Bool, applied: Bool,
+        verification: TimeInterval, processing: TimeInterval
+    ) {
+        let elapsed = reply.received - probe.issuedAt
+        let queued = reply.dequeued - reply.received
         let remaining = probe.remaining
-        if probe.renewal != nil, valid {
+        if probe.renewal != nil, valid, applied {
+            if diagnostics.count == 0 { diagnostics.firstExpedited = probe.expedited }
             diagnostics.count &+= 1
             diagnostics.expeditedCount = (diagnostics.expeditedCount ?? 0) &+ (probe.expedited ? 1 : 0)
             diagnostics.maxSendLateness = max(diagnostics.maxSendLateness ?? 0, probe.lateness)
+            diagnostics.maxTimerDelay = max(diagnostics.maxTimerDelay ?? 0, probe.timerDelay)
+            diagnostics.maxPreparation = max(diagnostics.maxPreparation ?? 0, probe.preparation)
+            diagnostics.maxLocalCheck = max(diagnostics.maxLocalCheck ?? 0, probe.identity?.total ?? 0)
+            diagnostics.maxVerification = max(diagnostics.maxVerification ?? 0, verification)
             diagnostics.maxSendGap = max(diagnostics.maxSendGap, probe.gap)
             diagnostics.maxRoundTrip = max(diagnostics.maxRoundTrip, elapsed)
             diagnostics.maxQueueDelay = max(diagnostics.maxQueueDelay, queued)
             diagnostics.maxProcessing = max(diagnostics.maxProcessing, processing)
             diagnostics.minHeadroom = min(diagnostics.minHeadroom, remaining)
         }
-        if max(elapsed + queued + processing, probe.lateness) >= RenewalCadence.slow || !valid {
+        if max(verification + processing, probe.lateness) >= RenewalCadence.slow || !valid
+            || (probe.renewal != nil && !applied)
+        {
             logger.notice(
-                "Health result sent=\(probe.issuedAt, privacy: .public) gap=\(probe.gap, privacy: .public) late=\(probe.lateness, privacy: .public) expedited=\(probe.expedited) roundTrip=\(elapsed, privacy: .public) queue=\(queued, privacy: .public) apply=\(processing, privacy: .public) headroom=\(remaining, privacy: .public) allowed=\(allowed) pressure=\(self.diagnostics.pressure, privacy: .public)"
+                "Health result sent=\(probe.issuedAt, privacy: .public) gap=\(probe.gap, privacy: .public) late=\(probe.lateness, privacy: .public) timer=\(probe.timerDelay, privacy: .public) prepare=\(probe.preparation, privacy: .public) submit=\(probe.submission, privacy: .public) expedited=\(probe.expedited) roundTrip=\(elapsed, privacy: .public) queue=\(queued, privacy: .public) join=\(verification, privacy: .public) apply=\(processing, privacy: .public) headroom=\(remaining, privacy: .public) allowed=\(reply.pulse.desktopAllowsControl) applied=\(applied) pressure=\(self.diagnostics.pressure, privacy: .public)"
             )
+            if let timing = probe.identity {
+                logger.notice(
+                    "Identity sent=\(probe.issuedAt, privacy: .public) dispatch=\(timing.dispatch, privacy: .public) elapsed=\(timing.elapsed, privacy: .public) cpu=\(timing.cpu, privacy: .public) queue=\(timing.queue, privacy: .public)"
+                )
+            }
         }
     }
 
@@ -413,7 +510,7 @@ public final class RecoveryHealthClient {
             finishArm(arm.id, with: .failure(ServiceError("保护服务连接已结束。")))
         }
         finish(false)
-        didUpdate?(nil)
+        _ = didUpdate?(nil, issued)
     }
 
     deinit {

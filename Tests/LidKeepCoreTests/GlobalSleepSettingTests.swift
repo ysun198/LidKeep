@@ -57,7 +57,7 @@ private final class RecordingGuardian: SessionGuarding {
     func confirmReady(_ completion: @escaping @ServiceActor @Sendable (Result<Void, Error>) -> Void) {
         completion(.success(()))
     }
-    func renew(_ deadlines: SessionProtection.Deadlines) throws {}
+    func renew(_ deadlines: SessionProtection.Deadlines, request: TimeInterval?) throws {}
     func disarm() throws { isRunning = false }
 }
 
@@ -183,7 +183,7 @@ final class LidSleepRequestTests: XCTestCase {
                         h.power.value.lidClosed = true
                         try h.enable()
                         let claim = LidSleepAssertions.inspect([77: [["AssertType": kind, "AppliesOnLidClose": true]]])
-                        XCTAssertEqual(h.recovery.checkControlAccess(.available) { claim }, .blocked)
+                        XCTAssertEqual(h.recovery.checkControlAccess(.available, assertions: claim), .blocked)
                         let current: LidSleepAssertions = stillActive ? claim : .observed([])
                         var events: [Event] = []
                         h.power.beforeSleepRequest = {

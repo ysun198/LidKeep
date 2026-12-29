@@ -56,6 +56,9 @@ final class FeedProbe: NSObject, SPUUpdaterDelegate, NSApplicationDelegate {
             let address = Bundle.main.infoDictionary?["SUFeedURL"] as? String,
             let url = URL(string: address), url.host == "127.0.0.1"
         else { exit(2) }
+        if mode == "handoff" || mode == "occupied" {
+            ApplicationHandoff.run(background: true, timeout: mode == "occupied" ? 0.4 : 10)
+        }
         let probe = FeedProbe()
         let app = NSApplication.shared
         if mode == nil || mode == "--background" {

@@ -6,6 +6,33 @@ import XCTest
 
 @MainActor
 final class DesktopCompatibilityTests: XCTestCase {
+    func testWriterCanVetoWhileDaemonReadIsSuspendedAndBeforeItReturns() async {
+        let release = DispatchSemaphore(value: 0)
+        let (arrival, sender) = AsyncStream.makeStream(of: Void.self)
+        var running = false
+        let pending = Task { @MainActor in
+            await DesktopCompatibility.allowsControl(
+                appRunning: { running },
+                daemonRunning: {
+                    XCTAssertFalse(Thread.isMainThread)
+                    sender.yield()
+                    sender.finish()
+                    return release.wait(timeout: .now() + 5) != .success
+                })
+        }
+        for await _ in arrival { running = true }
+        let allowed = await DesktopCompatibility.allowsControl(
+            appRunning: { running },
+            daemonRunning: {
+                XCTFail("A known writer cannot wait for a daemon scan")
+                return false
+            })
+        release.signal()
+        XCTAssertFalse(allowed)
+        let previous = await pending.value
+        XCTAssertFalse(previous)
+    }
+
     func testDesktopAdmissionSkipsOnlyAcknowledgedUnchangedReportsOnOneLink() throws {
         var reports = DesktopAdmission()
         let first = UUID()

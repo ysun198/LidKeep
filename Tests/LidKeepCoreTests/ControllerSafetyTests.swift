@@ -540,6 +540,32 @@ final class ControllerSafetyTests: XCTestCase {
         }
     }
 
+    func testOwnerReadUsesUpProofEvenWhileWaitingForAC() throws {
+        try ServiceActor.sync {
+            for plugged in [false, true] {
+                for delay in [4.999, 5.0, 5.349] {
+                    var now = 100.0
+                    var afterRead = now
+                    let h = try Harness(
+                        clock: { now }, continuousClock: { now },
+                        clientIsCurrent: { _, _ in
+                            now = afterRead
+                            return true
+                        })
+                    h.power.value.onAC = plugged
+                    _ = try h.enable()
+                    afterRead += delay
+                    XCTAssertNoThrow(try h.engine.tick(now: now, consoleUID: h.uid))
+                    XCTAssertEqual(now, afterRead)
+                    let result = try h.engine.status(now: now)
+                    XCTAssertEqual(result.isIdle, delay >= 5)
+                    if delay >= 5 { XCTAssertEqual(result.lastStop?.reason, .recoveryLost) }
+                    XCTAssertEqual(h.power.mutations, plugged ? (delay >= 5 ? [true, false] : [true]) : [])
+                }
+            }
+        }
+    }
+
     func testControlReadsCannotCarryTheOldDeadlineIntoAHeartbeatOrEdit() throws {
         enum Entry: CaseIterable { case tick, heartbeat, beforeEdit, proposedEdit }
         try ServiceActor.sync {

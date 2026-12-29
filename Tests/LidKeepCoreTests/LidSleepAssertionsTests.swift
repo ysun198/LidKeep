@@ -1,11 +1,35 @@
 import Foundation
 import IOKit.pwr_mgt
 import LidKeepCore
+import LightweightCodeRequirements
 import XCTest
 
 @testable import LidKeepSystem
 
 final class LidSleepAssertionsTests: XCTestCase {
+    func testSystemExemptionChecksBothPlatformAndExactRunningIdentity() throws {
+        let child = Process()
+        child.executableURL = URL(fileURLWithPath: "/bin/sleep")
+        child.arguments = ["30"]
+        try child.run()
+        defer {
+            if child.isRunning { child.terminate() }
+            child.waitUntilExit()
+        }
+        let pid = child.processIdentifier
+        let sleep = try ProcessCodeRequirement.allOf {
+            ValidationCategory(.platform)
+            SigningIdentifier("com.apple.sleep")
+        }
+        XCTAssertTrue(SystemIdentity.matchesRunningCode(pid: pid, requirement: sleep))
+        XCTAssertFalse(SystemIdentity.matchesRunningCode(pid: getpid(), requirement: sleep))
+        XCTAssertFalse(SystemIdentity.matchesRunningCode(pid: -1, requirement: sleep))
+        let chime: [String: Any] = [
+            "AssertType": "DisplayWake", "AssertName": "com.apple.chimeOnAttach", "AppliesOnLidClose": true,
+        ]
+        XCTAssertEqual(LidSleepAssertions.inspect([NSNumber(value: pid): [chime]]), .observed([pid]))
+    }
+
     func testOnlyActiveLidModifiersOnEffectiveAssertionClassesBlock() {
         let kinds = [
             "UserIsActive", "DisplayWake", "PreventSystemSleep", "PreventUserIdleSystemSleep",
@@ -73,10 +97,8 @@ final class LidSleepAssertionsTests: XCTestCase {
             ]
             let recovery = h.recovery
             h.health.beforeArm = {
-                XCTAssertEqual(
-                    recovery.checkControlAccess(.available) {
-                        LidSleepAssertions.inspect([77: [chime]], isPowerChime: { $0 == 77 })
-                    }, .available)
+                let assertions = LidSleepAssertions.inspect([77: [chime]], isPowerChime: { $0 == 77 })
+                XCTAssertEqual(recovery.checkControlAccess(.available, assertions: assertions), .available)
             }
             h.power.value.onAC = true
             try h.engine.tick(now: 101, consoleUID: h.uid)
@@ -92,33 +114,36 @@ final class LidSleepAssertionsTests: XCTestCase {
                 (LidSleepAssertions.observed([41]), StopReason.conflictingTool), (.unavailable, .systemStateUnknown),
             ] {
                 let h = try Harness()
-                XCTAssertEqual(
-                    h.recovery.checkControlAccess(.absent) {
-                        XCTFail()
-                        return claim
-                    }, .absent)
-                XCTAssertEqual(
-                    h.recovery.checkControlAccess(.blocked) {
-                        XCTFail()
-                        return claim
-                    }, .blocked)
-                XCTAssertEqual(h.recovery.checkControlAccess(.available) { claim }, .blocked)
+                XCTAssertEqual(h.recovery.checkControlAccess(.absent, assertions: claim), .absent)
+                XCTAssertEqual(h.recovery.checkControlAccess(.blocked, assertions: claim), .blocked)
+                XCTAssertEqual(h.recovery.checkControlAccess(.available, assertions: claim), .blocked)
                 XCTAssertTrue(h.power.mutations.isEmpty)
                 try h.enable()
                 let original = try XCTUnwrap(h.recovery.activeLease)
-                XCTAssertEqual(h.recovery.checkControlAccess(.available) { claim }, .blocked)
+                XCTAssertEqual(h.recovery.checkControlAccess(.available, assertions: claim), .blocked)
                 XCTAssertNil(h.recovery.activeLease)
                 XCTAssertEqual(h.recovery.revocation?.generation, original.generation)
                 XCTAssertEqual(h.recovery.revocation?.reason, reason)
                 try h.pulse(101)
                 try h.engine.tick(now: 101, consoleUID: h.uid)
                 XCTAssertNil(try h.owned())
-                XCTAssertEqual(h.recovery.checkControlAccess(.available) { .observed([]) }, .available)
+                XCTAssertEqual(h.recovery.checkControlAccess(.available, assertions: .observed([])), .available)
                 XCTAssertThrowsError(
                     try h.arm(original, at: 101))
                 XCTAssertNil(h.engine.activeLease)
                 XCTAssertEqual(h.power.mutations.filter { $0 }, [true])
             }
+        }
+    }
+
+    func testNativeTableRejectsMalformedStructureEvenAlongsideAValidOwner() {
+        let active: NSDictionary = ["AppliesOnLidClose": true, "AssertType": "DisplayWake"]
+        for entry: NSDictionary in [
+            ["wrong": [active]], [77: "wrong"], [77: ["wrong"]], [77: [[77: "wrong"]]],
+        ] {
+            let table = NSMutableDictionary(dictionary: entry)
+            table[81] = [active]
+            XCTAssertEqual(LidSleepAssertions.inspect(table), .unavailable)
         }
     }
 

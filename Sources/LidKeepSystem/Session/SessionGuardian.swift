@@ -7,7 +7,7 @@ import OSLog
 protocol SessionGuarding: AnyObject {
     var isRunning: Bool { get }
     func confirmReady(_ completion: @escaping @ServiceActor @Sendable (Result<Void, Error>) -> Void)
-    func renew(_ deadlines: SessionProtection.Deadlines) throws
+    func renew(_ deadlines: SessionProtection.Deadlines, request: TimeInterval?) throws
     /// The activation's restoration must be confirmed before cancelling this duty.
     func disarm() throws
 }
@@ -41,6 +41,7 @@ public final class SessionGuardian: SessionGuarding {
     private static let logger = Logger(subsystem: Configuration.appID, category: "session-guardian")
     private static let startUnavailable = "保护服务尚未准备好，请稍后重试。"
     private static let maximumPermitSize = 2048
+    // fault-point: watchdog.fields
     private let task = Process()
     private let commands = Pipe()
     private let replies = Pipe()
@@ -54,6 +55,7 @@ public final class SessionGuardian: SessionGuarding {
         deadlines = permit.deadlines
         signal(SIGPIPE, SIG_IGN)
         task.executableURL = Bundle.main.executableURL
+        // fault-point: watchdog.spawn
         task.arguments = ["--session-guardian"]
         task.standardInput = commands
         task.standardOutput = replies
@@ -145,16 +147,16 @@ public final class SessionGuardian: SessionGuarding {
         return deadline
     }
 
-    func renew(_ proposal: SessionProtection.Deadlines) throws {
-        let now = ContinuousTime.now()
+    func renew(_ proposal: SessionProtection.Deadlines, request: TimeInterval?) throws {
         let running = isRunning
+        let now = ContinuousTime.now()
         guard running, let next = deadlines.accepting(proposal, at: now) else {
             Self.logger.error(
                 "Watchdog renewal rejected running=\(running) oldRemaining=\(self.deadlines.renewBefore - now, privacy: .public) proposed=\(proposal.renewBefore - now, privacy: .public)"
             )
             throw ServiceError("独立保护已结束。")
         }
-        let data = Self.renewalMessage(next)
+        let data = Self.renewalMessage(next, request: request, submitted: now)
         let written = data.withUnsafeBytes {
             Darwin.write(commands.fileHandleForWriting.fileDescriptor, $0.baseAddress, $0.count)
         }
@@ -172,25 +174,29 @@ public final class SessionGuardian: SessionGuarding {
     }
 
     // One atomic pipe write per renewal. Disarm still needs only a byte.
-    static func renewalMessage(_ deadlines: SessionProtection.Deadlines) -> Data {
+    static func renewalMessage(
+        _ deadlines: SessionProtection.Deadlines, request: TimeInterval? = nil,
+        submitted: TimeInterval = ContinuousTime.now()
+    ) -> Data {
         var data = Data([Message.renew.rawValue])
-        for deadline in [deadlines.renewBefore, deadlines.restoreBy] {
-            withUnsafeBytes(of: deadline.bitPattern.littleEndian) { data.append(contentsOf: $0) }
+        for value in [deadlines.renewBefore, deadlines.restoreBy, request ?? 0, submitted] {
+            withUnsafeBytes(of: value.bitPattern.littleEndian) { data.append(contentsOf: $0) }
         }
         return data
     }
 
-    private static func readRenewal(from fd: Int32) -> SessionProtection.Deadlines? {
-        var words = (UInt64(0), UInt64(0))
+    private static func readRenewal(from fd: Int32) -> (
+        deadlines: SessionProtection.Deadlines, request: TimeInterval, submitted: TimeInterval
+    )? {
+        var words = (UInt64(0), UInt64(0), UInt64(0), UInt64(0))
         let complete = withUnsafeMutableBytes(of: &words) { bytes in
             var count: Int
             repeat { count = read(fd, bytes.baseAddress, bytes.count) } while count < 0 && errno == EINTR
             return count == bytes.count
         }
         guard complete else { return nil }
-        return .init(
-            renewBefore: Double(bitPattern: UInt64(littleEndian: words.0)),
-            restoreBy: Double(bitPattern: UInt64(littleEndian: words.1)))
+        func decode(_ value: UInt64) -> Double { Double(bitPattern: UInt64(littleEndian: value)) }
+        return (.init(renewBefore: decode(words.0), restoreBy: decode(words.1)), decode(words.2), decode(words.3))
     }
 
     func disarm() throws {
@@ -249,31 +255,65 @@ public final class SessionGuardian: SessionGuarding {
 
     deinit { try? commands.fileHandleForWriting.close() }
 
+    /// Measured by the child, never fed back into permission or expiry.
+    /// No acknowledgement, extra reader, or dependency on a responsive parent.
+    @ServiceActor struct Receipts {
+        private(set) var count: UInt64 = 0
+        private(set) var minimum = TimeInterval.infinity
+        private(set) var longestDelivery: TimeInterval = 0
+
+        mutating func accept(
+            request: TimeInterval, submitted: TimeInterval, received: TimeInterval, until: TimeInterval
+        ) {
+            guard request > 0 else { return }  // The same proof may be rechecked during a transaction.
+            let delivery = received - submitted
+            let remaining = until - received
+            count &+= 1
+            let low = remaining < minimum
+            minimum = min(minimum, remaining)
+            longestDelivery = max(longestDelivery, delivery)
+            let count = self.count
+            if low || delivery >= RenewalCadence.slow || remaining < Configuration.recoveryRequestTimeout {
+                logger.notice(
+                    "Watchdog accepted sent=\(request, privacy: .public) received=\(received, privacy: .public) delivery=\(delivery, privacy: .public) headroom=\(remaining, privacy: .public) count=\(count, privacy: .public)"
+                )
+            }
+        }
+    }
+
     /// Only an independently confirmed disarm can return normally. The caller
     /// retains the restoration duty on timeout, malformed data or pipe closure.
+    @discardableResult
     static func waitForDisarm(
         from fd: Int32, deadlines: inout SessionProtection.Deadlines, mayDisarm: () -> Bool
-    ) throws {
+    ) throws -> Receipts {
+        var receipts = Receipts()
         while true {
             let byte = try readByte(from: fd, before: deadlines.restoreBy)
             switch Message(rawValue: byte) {
             case .disarm:
                 guard mayDisarm() else { throw ChannelFailure.unsafeDisarm }
-                return
+                return receipts
             case .renew:
-                guard let next = readRenewal(from: fd) else { throw ChannelFailure.invalidRenewal }
+                guard let frame = readRenewal(from: fd) else { throw ChannelFailure.invalidRenewal }
+                // fault-point: watchdog.receiving
                 let received = ContinuousTime.now()
                 // Late renewals cannot extend the window. A disarm already
                 // in the pipe can still confirm cleanup during grace.
                 if received >= deadlines.renewBefore {
                     let overdue = received - deadlines.renewBefore
-                    logger.error("Late watchdog delivery overdue=\(overdue, privacy: .public)")
+                    logger.error(
+                        "Late watchdog delivery sent=\(frame.request, privacy: .public) overdue=\(overdue, privacy: .public)"
+                    )
                     continue
                 }
-                guard let renewed = deadlines.accepting(next, at: received) else {
+                guard let renewed = deadlines.accepting(frame.deadlines, at: received) else {
                     throw ChannelFailure.invalidRenewal
                 }
+                let previous = deadlines.renewBefore
                 deadlines = renewed
+                // fault-point: watchdog.accepted
+                receipts.accept(request: frame.request, submitted: frame.submitted, received: received, until: previous)
             case .ready, nil: throw ChannelFailure.unexpectedReply(byte)
             }
         }
@@ -322,6 +362,7 @@ public final class SessionGuardian: SessionGuarding {
             if length < 0 { throw ChannelFailure.systemCall("read permit", errno) }
             guard length > 0 else { throw ChannelFailure.closed }
             let permit = try JSONDecoder().decode(SessionProtection.self, from: Data(data.prefix(length)))
+            // fault-point: watchdog.decoded
             guard permit.engine.pid == parent,
                 try SystemIdentity.matchesRunningCode(identity: permit.engine, identifier: Configuration.engineID),
                 permit.bootID == (try SystemIdentity.bootID())
@@ -341,6 +382,7 @@ public final class SessionGuardian: SessionGuarding {
             guard getppid() == parent, case .reserved = store.evidence(for: duty) else {
                 throw ServiceError("watchdog reservation no longer current")
             }
+            // fault-point: watchdog.binding
             guard ContinuousTime.now() < bindBy else { throw ChannelFailure.timeout }
             var ready = Message.ready.rawValue
             guard write(STDOUT_FILENO, &ready, 1) == 1 else {
@@ -348,14 +390,19 @@ public final class SessionGuardian: SessionGuarding {
             }
             let power: any SleepRestoring = SystemPower()
             do {
-                try waitForDisarm(from: STDIN_FILENO, deadlines: &deadlines) {
+                let receipts = try waitForDisarm(from: STDIN_FILENO, deadlines: &deadlines) {
                     !store.evidence(for: duty).requiresRestoration || power.readSleepDisabled() == false
+                }
+                if receipts.count > 0 {
+                    logger.notice(
+                        "Watchdog disarmed generation=\(permit.generation, privacy: .public) count=\(receipts.count, privacy: .public) minimum=\(receipts.minimum, privacy: .public) longestDelivery=\(receipts.longestDelivery, privacy: .public)"
+                    )
                 }
                 exit(0)
             } catch {
                 let now = ContinuousTime.now()
                 logger.notice(
-                    "Watchdog takeover: \(error.localizedDescription, privacy: .public) renewOverdue=\(now - deadlines.renewBefore, privacy: .public) restoreOverdue=\(now - deadlines.restoreBy, privacy: .public)"
+                    "lease-end generation=\(permit.generation, privacy: .public) source=watchdog at=\(now, privacy: .public) renewBefore=\(deadlines.renewBefore, privacy: .public) restoreBy=\(deadlines.restoreBy, privacy: .public) cause=\(error.localizedDescription, privacy: .public)"
                 )
             }
             // The receipt closes this activation even if the disarm message
@@ -376,6 +423,7 @@ public final class SessionGuardian: SessionGuarding {
                 }
             }
             if store.evidence(for: duty).requiresRestoration {
+                store.noteWatchdogTakeover(permit.generation)
                 restoreUntilConfirmed(
                     SleepRestoration(store: store, power: power, bootID: permit.bootID), duty: duty,
                     firstFailure: { error in

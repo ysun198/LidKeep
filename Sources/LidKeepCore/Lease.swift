@@ -126,19 +126,20 @@ package struct RecoveryRenewal: Codable, Sendable {
 /// the OS did not deliver a memory pressure notification to this daemon.
 package struct RenewalCadence {
     package static let slow: TimeInterval = 0.25
-    package var memoryConstrained = false
     private var earlyUntil: TimeInterval = 0
 
     package init() {}
 
     package func expedited(at anchor: TimeInterval) -> Bool {
-        memoryConstrained || anchor < earlyUntil
+        anchor < earlyUntil
+    }
+
+    package mutating func expedite(from now: TimeInterval) {
+        earlyUntil = max(earlyUntil, now + Configuration.recoveryTimeout)
     }
 
     package mutating func observe(at now: TimeInterval, lateness: TimeInterval, roundTrip: TimeInterval) {
-        if max(lateness, roundTrip) >= Self.slow {
-            earlyUntil = now + Configuration.recoveryTimeout
-        }
+        if max(lateness, roundTrip) >= Self.slow { expedite(from: now) }
     }
 }
 
@@ -161,7 +162,9 @@ public enum LeaseRules {
     }
 
     public static func isFresh(_ pulse: TimeInterval, now: TimeInterval, timeout: TimeInterval) -> Bool {
-        pulse.isFinite && now.isFinite && pulse >= 0 && now >= 0 && pulse <= now + 0.5 && now - pulse < timeout
+        // Both endpoints read the same kernel clock. A future sample cannot
+        // be a completed observation and must never add time to the grant.
+        pulse >= 0 && pulse <= now && now.isFinite && now - pulse < timeout
     }
 
     public static func recoveryAlive(_ pulse: RecoveryPulse?, bootID: String, now: TimeInterval) -> Bool {

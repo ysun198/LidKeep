@@ -4,7 +4,7 @@
 
 """Build and run the standalone LidKeep bundle."""
 import argparse
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 import ctypes
 import fcntl
 import hashlib
@@ -22,6 +22,7 @@ import sys
 import tempfile
 import time
 import uuid
+from atomic_directory import install_directory
 from bundle_layout import (
     APP, APP_ICON, APP_ID, ARCHITECTURE, DAEMON_EXECUTABLES, EXECUTABLES, INSTALLED_APP, MANAGED_KEY,
     IS_COMMUNITY, LEGAL_FILES, PROJECT, RESOURCE_BUNDLES, SIGNING_TEAM_ID, daemon_files, embedded_daemon, sparkle_artifact,
@@ -45,8 +46,14 @@ def owned_pids(executable=EXECUTABLE):
     matches = []
     for pid in map(int, result.stdout.split()):
         buffer = ctypes.create_string_buffer(4096)
-        if LIBPROC.proc_pidpath(pid, buffer, len(buffer)) > 0 and os.fsdecode(buffer.value) == str(executable):
-            matches.append(pid)
+        if LIBPROC.proc_pidpath(pid, buffer, len(buffer)) <= 0 or os.fsdecode(buffer.value) != str(executable):
+            continue
+        if executable.name == 'LidKeep':
+            # A status reader or installer command runs the same Mach-O as the GUI.
+            args = subprocess.run(['/bin/ps', '-ww', '-p', str(pid), '-o', 'args='], capture_output=True, text=True)
+            if args.returncode or args.stdout.strip() not in (str(executable), str(executable) + ' --background'):
+                continue
+        matches.append(pid)
     return matches
 
 
@@ -61,7 +68,10 @@ def stop(executable=EXECUTABLE):
 
 
 def service_job(prefix, role):
-    return subprocess.run(["/bin/launchctl", "print", f"system/{prefix}.{role}"], capture_output=True, text=True)
+    result = subprocess.run(["/bin/launchctl", "print", f"system/{prefix}.{role}"], capture_output=True, text=True)
+    if result.returncode not in (0, 113):
+        raise RuntimeError(f'Cannot determine whether {prefix}.{role} is registered.')
+    return result
 
 
 def sparkle_framework(project):
@@ -137,17 +147,46 @@ def discard_development_backup(backup):
     return True
 
 
-def replace_bundle(stage, pending_manifest):
-    """Stop exact App paths, finish recovery, then replace the fixed artifacts."""
-    managed = installer_services()
-    info = plistlib.loads((stage / 'Contents/Info.plist').read_bytes())
-    if bool(managed) != bool(info.get(MANAGED_KEY)):
-        raise SystemExit('Service installation changed during the build; the previous App was preserved.')
+@contextmanager
+def prepared_mirror(stage, managed):
+    """Prepare both copies before stopping anything. Keep launchd's path on its own volume."""
+    if not managed:
+        yield None
+        return
+    directory = Path(tempfile.mkdtemp(prefix='.LidKeep-Run-', dir=INSTALLED_APP.parent))
+    mirrored = directory / INSTALLED_APP.name
+    try:
+        command(['/usr/bin/ditto', stage, mirrored])
+        verify_publisher(mirrored, APP_ID, deep=True)
+        yield mirrored
+    finally:
+        # After a swap this is the original installation, possibly owned by root.
+        if mirrored.exists() and not discard_development_backup(mirrored):
+            trash = Path.home() / '.Trash'
+            try:
+                trash.mkdir(exist_ok=True)
+                backup = trash / ('LidKeep-before-Run-' + uuid.uuid4().hex + '.app')
+                install_directory(mirrored, backup)
+                print('Previous App preserved in Trash: ' + str(backup), flush=True)
+            except OSError:
+                print('Could not remove previous App: ' + str(mirrored), file=sys.stderr)
+        if not mirrored.exists():
+            directory.rmdir()
+
+
+def stop_previous_build(managed):
+    if managed and not INSTALLED_APP.exists():
+        raise SystemExit('Missing managed App; reinstall the PKG first.')
     if INSTALLED_APP.exists():
         installed_info = plistlib.loads((INSTALLED_APP / 'Contents/Info.plist').read_bytes())
         if installed_info.get('CFBundleIdentifier') != APP_ID or INSTALLED_APP.is_symlink():
             raise SystemExit('Unexpected installed App; refusing to stop its services.')
         verify_publisher(INSTALLED_APP, APP_ID, deep=True)
+    if APP.exists():
+        if APP.is_symlink() or plistlib.loads((APP / 'Contents/Info.plist').read_bytes())['CFBundleIdentifier'] != APP_ID:
+            raise SystemExit('Unexpected existing App; refusing replacement.')
+        if not managed:
+            verify_publisher(APP, APP_ID, deep=True)
     stop()
     if INSTALLED_APP.exists():
         installed_executable = INSTALLED_APP / 'Contents/MacOS/LidKeep'
@@ -160,54 +199,35 @@ def replace_bundle(stage, pending_manifest):
                 if time.monotonic() > deadline:
                     raise SystemExit('A client still holds LidKeep services; the current App was preserved.')
                 time.sleep(0.1)
-    previous = stage.parent / 'previous.app'
-    if APP.exists():
-        if APP.is_symlink() or plistlib.loads((APP / 'Contents/Info.plist').read_bytes())['CFBundleIdentifier'] != APP_ID:
-            raise SystemExit('Unexpected existing App; refusing replacement.')
-        if not managed:
-            for role in DAEMON_EXECUTABLES:
-                job = service_job(APP_ID, role)
-                if job.returncode == 0 and ('parent bundle identifier = ' + APP_ID) not in job.stdout:
-                    raise SystemExit('Unexpected background-service owner.')
-            command([EXECUTABLE, '--stop-services'], timeout=50)
-            deadline = time.monotonic() + 10
-            while any(service_job(APP_ID, role).returncode == 0 for role in DAEMON_EXECUTABLES):
-                if time.monotonic() > deadline:
-                    raise SystemExit('Background services did not stop; the existing App was preserved.')
-                time.sleep(0.1)
-        APP.rename(previous)
-    installed_backup = None
-    try:
-        if managed:
-            # The installed, signature-constrained jobs keep their fixed Program paths.
-            # Developer Run mirrors this same build instead of installing a second backend.
-            with tempfile.TemporaryDirectory(prefix='.LidKeep-Run-', dir=INSTALLED_APP.parent) as directory:
-                mirrored = Path(directory) / 'LidKeep.app'
-                command(['/usr/bin/ditto', stage, mirrored])
-                command(['/usr/bin/codesign', '--verify', '--deep', '--strict', mirrored])
-                details = command(['/usr/bin/codesign', '-dv', '--verbose=4', mirrored],
-                                  capture_output=True, text=True).stderr
-                if 'TeamIdentifier=' + managed not in details.splitlines():
-                    raise SystemExit('Build signer does not match the installed service constraints.')
-                trash = Path.home() / '.Trash'
-                trash.mkdir(exist_ok=True)
-                installed_backup = trash / ('LidKeep-before-Run-' + uuid.uuid4().hex + '.app')
-                INSTALLED_APP.rename(installed_backup)
-                mirrored.rename(INSTALLED_APP)
-        stage.rename(APP)
+    if APP.exists() and not managed:
+        for role in DAEMON_EXECUTABLES:
+            job = service_job(APP_ID, role)
+            if job.returncode == 0 and ('parent bundle identifier = ' + APP_ID) not in job.stdout:
+                raise SystemExit('Unexpected background-service owner.')
+        command([EXECUTABLE, '--stop-services'], timeout=50)
+        deadline = time.monotonic() + 10
+        while any(service_job(APP_ID, role).returncode == 0 for role in DAEMON_EXECUTABLES):
+            if time.monotonic() > deadline:
+                raise SystemExit('Background services did not stop; the existing App was preserved.')
+            time.sleep(0.1)
+
+
+def replace_bundle(stage, pending_manifest):
+    """Each public path always contains a complete App. Commit the manifest last."""
+    managed = installer_services()
+    info = plistlib.loads((stage / 'Contents/Info.plist').read_bytes())
+    if bool(managed) != bool(info.get(MANAGED_KEY)):
+        raise SystemExit('Service installation changed during the build; the previous App was preserved.')
+    with prepared_mirror(stage, managed) as mirror, ExitStack() as rollback:
+        stop_previous_build(managed)
+        replacing = APP.exists()
+        install_directory(stage, APP, replace=replacing)
+        rollback.callback(install_directory, APP, stage, replace=replacing)
+        if mirror:
+            install_directory(mirror, INSTALLED_APP, replace=True)
+            rollback.callback(install_directory, INSTALLED_APP, mirror, replace=True)
         pending_manifest.replace(APP.parent / 'current-build.json')
-    except BaseException:
-        if APP.exists():
-            APP.rename(stage)
-        if previous.exists():
-            previous.rename(APP)
-        if installed_backup and installed_backup.exists():
-            if INSTALLED_APP.exists():
-                shutil.rmtree(INSTALLED_APP)
-            installed_backup.rename(INSTALLED_APP)
-        raise
-    if installed_backup is not None and not discard_development_backup(installed_backup):
-        print('Previous App preserved in Trash: ' + str(installed_backup), flush=True)
+        rollback.pop_all()
 
 
 def source_hashes(project=PROJECT):
@@ -312,6 +332,26 @@ def verify_executables(app, manifest):
     for name, digest in expected.items():
         if file_sha256(app / 'Contents/MacOS' / name) != digest:
             raise ValueError('Build executable changed: ' + name)
+
+
+def runtime_executable(manifest=None):
+    if manifest is None:
+        manifest = read_receipt(APP.parent / 'current-build.json')
+    return (INSTALLED_APP if manifest['installer_managed'] else APP) / 'Contents/MacOS/LidKeep'
+
+
+def launch(*, background):
+    manifest = read_receipt(APP.parent / 'current-build.json')
+    executable = runtime_executable(manifest)
+    app = executable.parents[2]
+    verify_publisher(app, APP_ID, deep=True)
+    verify_executables(app, manifest)
+    result = command([executable, '--launch-background' if background else '--launch'],
+                     capture_output=True, text=True, timeout=35)
+    pid = int(result.stdout.strip())
+    if pid <= 1 or owned_pids(executable) != [pid]:
+        raise RuntimeError('Launch did not yield the expected single GUI process.')
+    return pid
 
 
 def matches_running_build(snapshot, manifest):
@@ -482,19 +522,21 @@ def main():
         build(args.mode, args.debug_source or PROJECT, check_bundle=True)
         return
     if args.stop:
-        stop()
+        stop(runtime_executable())
         return
     if args.verify:
         manifest, _ = verified_build()
-        pids = owned_pids()
+        executable = runtime_executable(manifest)
+        verify_executables(executable.parents[2], manifest)
+        pids = owned_pids(executable)
         if len(pids) != 1:
             raise SystemExit("Expected one exact standalone App process.")
-        status = command([EXECUTABLE, "--status"], timeout=10, capture_output=True, text=True).stdout
+        status = command([executable, "--status"], timeout=10, capture_output=True, text=True).stdout
         try:
             snapshot = json.loads(status)
         except ValueError:
             raise SystemExit("Background services are not ready: " + status.strip())
-        if not matches_running_build(snapshot, manifest):
+        if not matches_running_build(snapshot, manifest) or owned_pids(executable) != pids:
             raise SystemExit("Background version or recovery readiness does not match this App.")
         print("LIDKEEP_RUNNING " + str(pids), flush=True)
         print(status, end="")
@@ -502,15 +544,10 @@ def main():
     build("debug" if args.debug or args.mode == "debug" else "release", args.debug_source or PROJECT)
     if args.build:
         return
-    command(["/usr/bin/open", "-n", APP])
-    deadline = time.monotonic() + 10
-    while not owned_pids():
-        if time.monotonic() > deadline:
-            raise SystemExit("The signed standalone App did not launch.")
-        time.sleep(0.1)
-    print("LIDKEEP_RUNNING " + str(owned_pids()), flush=True)
+    pid = launch(background=False)
+    print("LIDKEEP_RUNNING " + str([pid]), flush=True)
     if args.debug:
-        os.execvp("xcrun", ["xcrun", "lldb", "--attach-pid", str(owned_pids()[0])])
+        os.execvp("xcrun", ["xcrun", "lldb", "--attach-pid", str(pid)])
 
 
 if __name__ == "__main__":

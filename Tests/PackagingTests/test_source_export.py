@@ -51,8 +51,12 @@ class SourceExportTests(unittest.TestCase):
     def test_checkout_matches_the_source_manifest(self):
         if not (source.PROJECT / '.git').exists():
             return  # An extracted ZIP has no Git index.
-        names = subprocess.check_output(
-            ['git', 'ls-files', '-z'], cwd=source.PROJECT).decode().split('\0')[:-1]
+        # Check precisely this working copy, including new and removed files.
+        # Exporting a commit separately checks the exact Git tree and blobs.
+        paths = subprocess.check_output(
+            ['git', 'ls-files', '--cached', '--others', '--exclude-standard', '-z'],
+            cwd=source.PROJECT).decode().split('\0')[:-1]
+        names = [path for path in paths if (source.PROJECT / path).exists()]
         self.assertEqual(sorted(names), (source.PROJECT / source.MANIFEST).read_text().splitlines())
 
     def test_documents_resolve_inside_the_standalone_tree(self):

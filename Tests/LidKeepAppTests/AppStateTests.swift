@@ -7,6 +7,8 @@ import XCTest
 
 @MainActor
 private final class FakeEngine: EngineServing {
+    var safetyLink: ServiceChannel.Link? { nil }
+    var onControl: (@Sendable (UUID, EngineSnapshot) -> Void)?
     var onSnapshot: ((EngineSnapshot) -> Void)?
     var onDisconnect: (() -> Void)?
     var requests: [EngineRequest] = []
@@ -26,6 +28,7 @@ private final class FakeEngine: EngineServing {
 
 @MainActor
 private final class FakeRegistration: ServiceRegistering {
+    var safetyLink: ServiceChannel.Link? { nil }
     var onDisconnect: (() -> Void)?
     var current = ServiceRegistration.State(
         installed: true, needsApproval: false, hasServices: true, loginEnabled: false, applicationAttached: true)
@@ -141,6 +144,21 @@ private final class FakeAppPower: ApplicationPowerSource {
 
 @MainActor
 final class AppStateTests: XCTestCase {
+    /// Wait for an observed transition, independent of the number of scheduler
+    /// turns. A missing callback must fail its test without hanging the suite.
+    private func waitUntil(
+        _ condition: () -> Bool, file: StaticString = #filePath, line: UInt = #line
+    ) async throws {
+        let end = ContinuousClock.now + .seconds(6)
+        while !condition() {
+            guard ContinuousClock.now < end else {
+                XCTFail("Missing asynchronous checkpoint", file: file, line: line)
+                throw CancellationError()
+            }
+            try await Task.sleep(for: .milliseconds(1))
+        }
+    }
+
     private func makeFixture(firstLaunch: Bool = false) -> Fixture {
         _ = NSApplication.shared  // A menu test must also work when run by itself.
         let fixture = Fixture(firstLaunch: firstLaunch)
@@ -159,12 +177,29 @@ final class AppStateTests: XCTestCase {
         }
         do {
             try await LidKeepApplication.verifyInstallation(
-                client: f.engine, power: f.power, now: { clock }, sleep: { clock += $0 },
+                client: f.engine, power: f.power, deadline: clock + 30, now: { clock }, sleep: { clock += $0 },
                 guiRunning: { clock >= 120 })
             XCTFail("A stalled service cannot confirm readiness")
         } catch is ServiceError {}
         XCTAssertEqual(f.engine.commands, [.status, .status])
         XCTAssertEqual(f.engine.requests.map { $0.deadline.expiresAt }, [128, 130])
+    }
+
+    func testInstallationCannotAcceptStatusFromARetiredLaunch() async {
+        let f = makeFixture()
+        var running = true
+        var clock: TimeInterval = 1
+        f.engine.respond = { _ in
+            running = false
+            return snapshot()
+        }
+        do {
+            try await LidKeepApplication.verifyInstallation(
+                client: f.engine, power: f.power, deadline: 2, now: { clock }, sleep: { clock += $0 },
+                guiRunning: { running })
+            XCTFail("A healthy daemon cannot stand in for a GUI that exited")
+        } catch {}
+        XCTAssertEqual(f.engine.commands, [.status])
     }
 
     func testInstallerNeedsAnIdleRestoredSnapshotBeforeTheDeadline() async throws {
@@ -178,7 +213,8 @@ final class AppStateTests: XCTestCase {
             }
             do {
                 try await LidKeepApplication.verifyInstallation(
-                    client: f.engine, power: f.power, now: { clock }, sleep: { clock += $0 }, guiRunning: { true })
+                    client: f.engine, power: f.power, deadline: clock + 30, now: { clock }, sleep: { clock += $0 },
+                    guiRunning: { true })
                 XCTAssertFalse(late)
             } catch is ServiceError { XCTAssertTrue(late) }
             XCTAssertEqual(f.engine.commands, [.status, .status])
@@ -422,6 +458,15 @@ final class AppStateTests: XCTestCase {
         let f = makeFixture()
         let state = await f.ready()
         let desktop = TestLidDesktop()
+        // Hold the worker before submission. MainActor ordering cannot delay it.
+        let entered = LockTestSignal()
+        let release = DispatchSemaphore(value: 0)
+        desktop.data.withLock {
+            $0.onConsoleRead = {
+                entered.signal()
+                _ = release.wait(timeout: .now() + 5)
+            }
+        }
         let lock = LidLockController(desktop: desktop, wait: { _ in })
         state.attachLidLock(lock)
         desktop.data.withLock { $0.closed = true }
@@ -431,7 +476,9 @@ final class AppStateTests: XCTestCase {
         f.engine.onSnapshot?(snapshot(.automatic, reason: .run, owned: true))
         let job = lock.pending
         XCTAssertNotNil(job)
+        await entered.wait()
         f.engine.onSnapshot?(snapshot(reason: .end(.thermal)))
+        release.signal()
         await job?.value
         XCTAssertNil(lock.pending)
         XCTAssertEqual(desktop.state.locks, 0)
@@ -1814,7 +1861,7 @@ final class AppStateTests: XCTestCase {
             return try await withCheckedThrowingContinuation { pending = $0 }
         }
         XCTAssertTrue(state.setEnabled(true))
-        for _ in 0..<200 where pending == nil { await Task.yield() }
+        try await waitUntil { pending != nil }
         let reply = try XCTUnwrap(pending)
         f.registration.detachApplication()
         f.registration.onDisconnect?()
@@ -1823,7 +1870,7 @@ final class AppStateTests: XCTestCase {
         XCTAssertEqual(f.registration.registerCount, 1)
         reply.resume(returning: snapshot(.timed, reason: .run, owned: true))
         await state.actionTask?.value
-        for _ in 0..<200 where !state.canAcceptCommands { await Task.yield() }
+        try await waitUntil { state.canAcceptCommands }
         XCTAssertEqual(f.registration.registerCount, 2)
         XCTAssertTrue(state.canAcceptCommands)
         XCTAssertFalse(state.enabled)
@@ -1832,7 +1879,7 @@ final class AppStateTests: XCTestCase {
         _ = await state.beginQuit()?.value
     }
 
-    func testCancelledRestartReconcilesAnAttachmentLostDuringReservation() async {
+    func testCancelledRestartReconcilesAnAttachmentLostDuringReservation() async throws {
         let f = makeFixture()
         let state = f.state
         state.start()
@@ -1845,7 +1892,7 @@ final class AppStateTests: XCTestCase {
         XCTAssertFalse(state.canAcceptCommands)
         XCTAssertEqual(f.registration.registerCount, 1)
         state.releaseUpdateRestart()
-        for _ in 0..<200 where !state.canAcceptCommands { await Task.yield() }
+        try await waitUntil { state.canAcceptCommands }
         XCTAssertEqual(f.registration.registerCount, 2)
         XCTAssertEqual(state.phase, .ready)
         XCTAssertTrue(state.canAcceptCommands)
@@ -1859,13 +1906,13 @@ final class AppStateTests: XCTestCase {
         var replies: [CheckedContinuation<EngineSnapshot, Error>] = []
         f.engine.respond = { _ in try await withCheckedThrowingContinuation { replies.append($0) } }
         let obsolete = Task { await state.refresh() }
-        for _ in 0..<200 where replies.isEmpty { await Task.yield() }
+        try await waitUntil { !replies.isEmpty }
         let old = try XCTUnwrap(replies.first)
         f.registration.detachApplication()
         f.registration.onDisconnect?()
         state.prepare()
         let current = try XCTUnwrap(state.actionTask)
-        for _ in 0..<200 where replies.count < 2 { await Task.yield() }
+        try await waitUntil { replies.count >= 2 }
         XCTAssertEqual(replies.count, 2)
         if replies.count == 2 {
             let fresh = snapshot()
@@ -1892,11 +1939,11 @@ final class AppStateTests: XCTestCase {
             }
         }
         let old = Task { await read() }
-        for _ in 0..<200 where replies.isEmpty { await Task.yield() }
+        try await waitUntil { !replies.isEmpty }
         let oldReply = try XCTUnwrap(replies.first)
         work.disconnected()
         let current = Task { await read() }
-        for _ in 0..<200 where replies.count < 2 { await Task.yield() }
+        try await waitUntil { replies.count >= 2 }
         let newReply = try XCTUnwrap(replies.dropFirst().first)
         for _ in 0..<512 {
             await work.refresh(checkRegistration: true) { _ in XCTFail("Overlapping refresh") }
@@ -1925,7 +1972,7 @@ final class AppStateTests: XCTestCase {
         XCTAssertEqual(f.engine.commands, [.status, .pause])
     }
 
-    func testRepeatedLossDuringAutomaticRegistrationHasOneRetryBudget() async {
+    func testRepeatedLossDuringAutomaticRegistrationHasOneRetryBudget() async throws {
         let f = makeFixture()
         let state = f.state
         var reports = 0
@@ -1938,7 +1985,7 @@ final class AppStateTests: XCTestCase {
         }
         state.start()
         await state.actionTask?.value
-        for _ in 0..<500 where state.phase == .connecting { await Task.yield() }
+        try await waitUntil { state.phase != .connecting }
         XCTAssertEqual(state.phase, .unregistered)
         XCTAssertEqual(reports, 6)
         XCTAssertEqual(f.registration.registerCount, 6)
@@ -1960,16 +2007,16 @@ final class AppStateTests: XCTestCase {
             if runs == 1 { await withCheckedContinuation { hold = $0 } }
         }
         for _ in 0..<512 { work.desktopChanged(perform: action) }
-        for _ in 0..<200 where hold == nil { await Task.yield() }
+        try await waitUntil { hold != nil }
         let waiting = try XCTUnwrap(hold)
         XCTAssertEqual(runs, 1)
         for _ in 0..<512 { work.desktopChanged(perform: action) }
         waiting.resume()
-        for _ in 0..<100 { await Task.yield() }
+        try await waitUntil { runs >= 2 }
         XCTAssertEqual(runs, 2)
     }
 
-    func testReconnectChecksTheNewAttachmentAfterAnOldRefreshFinishes() async {
+    func testReconnectChecksTheNewAttachmentAfterAnOldRefreshFinishes() async throws {
         let f = makeFixture()
         let state = await f.ready()
         var oldReply: CheckedContinuation<EngineSnapshot, Error>?
@@ -1979,7 +2026,7 @@ final class AppStateTests: XCTestCase {
             return try await withCheckedThrowingContinuation { oldReply = $0 }
         }
         let oldRefresh = Task { await state.refresh() }
-        while oldReply == nil { await Task.yield() }
+        try await waitUntil { oldReply != nil }
         f.registration.detachApplication()
         f.registration.onDisconnect?()
         state.prepare()
@@ -2065,7 +2112,7 @@ final class AppStateTests: XCTestCase {
             } else {
                 read = Task { await state.refresh() }
             }
-            for _ in 0..<200 where pending == nil { await Task.yield() }
+            try await waitUntil { pending != nil }
             let reply = try XCTUnwrap(pending)
             f.engine.respond = nil
             state.installationUnavailable()
@@ -2132,7 +2179,7 @@ final class AppStateTests: XCTestCase {
         XCTAssertTrue(f.engine.commands.isEmpty)
     }
 
-    func testLifetimeDisconnectInvalidatesAnOutstandingRefreshAndShortcut() async {
+    func testLifetimeDisconnectInvalidatesAnOutstandingRefreshAndShortcut() async throws {
         let f = makeFixture()
         let awake = snapshot(.timed, reason: .run, owned: true)
         let state = await f.ready(awake)
@@ -2140,7 +2187,7 @@ final class AppStateTests: XCTestCase {
         var pending: CheckedContinuation<EngineSnapshot, Error>?
         f.engine.respond = { _ in try await withCheckedThrowingContinuation { pending = $0 } }
         let refresh = Task { await state.refresh() }
-        while pending == nil { await Task.yield() }
+        try await waitUntil { pending != nil }
         f.registration.onDisconnect?()
         pending?.resume(returning: awake)
         await refresh.value
@@ -2151,7 +2198,7 @@ final class AppStateTests: XCTestCase {
         XCTAssertEqual(press?(), false)
     }
 
-    func testDisconnectInvalidatesQueuedStartAndInFlightPreferenceCommit() async {
+    func testDisconnectInvalidatesQueuedStartAndInFlightPreferenceCommit() async throws {
         for beforeSend in [true, false] {
             let f = makeFixture()
             let awake = snapshot(.timed, reason: .run, owned: true)
@@ -2165,7 +2212,7 @@ final class AppStateTests: XCTestCase {
                 XCTAssertTrue(state.setEnabled(true))
             } else {
                 state.configureCountdown(minutes: 75, enabled: true)
-                while pending == nil { await Task.yield() }
+                try await waitUntil { pending != nil }
             }
             f.registration.detachApplication()
             f.registration.onDisconnect?()
@@ -2189,13 +2236,13 @@ final class AppStateTests: XCTestCase {
         XCTAssertEqual(state.message, "操作未完成，请稍后重试。")
     }
 
-    func testRetryBurstFinishesWithARetryAction() async {
+    func testRetryBurstFinishesWithARetryAction() async throws {
         let f = makeFixture()
         let state = f.state
         f.engine.respond = { _ in throw ServiceError("offline") }
         state.start()
         await state.actionTask?.value
-        for _ in 0..<200 where state.phase == .connecting { await Task.yield() }
+        try await waitUntil { state.phase != .connecting }
         XCTAssertEqual(state.phase, .unregistered)
         XCTAssertEqual(f.engine.commands.count, 6)
         f.engine.respond = nil
@@ -2205,7 +2252,7 @@ final class AppStateTests: XCTestCase {
         _ = await state.beginQuit()?.value ?? false
     }
 
-    func testLateHeartbeatCannotOverwriteCompletedPause() async {
+    func testLateHeartbeatCannotOverwriteCompletedPause() async throws {
         let f = makeFixture()
         let awake = snapshot(.timed, reason: .run, owned: true)
         let state = await f.ready(awake)
@@ -2215,7 +2262,7 @@ final class AppStateTests: XCTestCase {
             return snapshot()
         }
         let refresh = Task { await state.refresh() }
-        while pending == nil { await Task.yield() }
+        try await waitUntil { pending != nil }
         let offGesture = state.prepareToggle()
         XCTAssertTrue(offGesture?() == true)
         await state.actionTask?.value

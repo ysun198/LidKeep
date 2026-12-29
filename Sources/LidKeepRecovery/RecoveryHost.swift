@@ -1,19 +1,21 @@
-import Darwin
+// SPDX-License-Identifier: GPL-3.0-only
+
 import Foundation
 import LidKeepCore
 import LidKeepSystem
 import OSLog
 
 @ServiceActor
-private final class RecoveryHost {
+package final class RecoveryHost: ServiceHost {
+    package nonisolated static let identifier = Configuration.recoveryID
+
     let runtime: RecoveryRuntime
     let listener: VerifiedListener
     let applicationListener: VerifiedListener
     let notifications: PowerChangeObserver?
-    var signals: [DispatchSourceSignal] = []
     private let logger = Logger(subsystem: Configuration.appID, category: "recovery")
 
-    init() throws {
+    package init() throws {
         let team = Configuration.signingTeamID
         let store = try RootStore()
         runtime = RecoveryRuntime(store: store, bootID: try SystemIdentity.bootID(), team: team)
@@ -27,8 +29,8 @@ private final class RecoveryHost {
         }
         do {
             notifications = try PowerChangeObserver(
-                queue: ServiceActor.queue, sleepGate: runtime.sleepGate,
-                action: { ServiceActor.assumeIsolated { runtime.synchronize() } },
+                queue: ServiceActor.queue, sleepGate: runtime.sleepGate, signals: runtime.power.signals,
+                action: { change in ServiceActor.assumeIsolated { runtime.observePower(change) } },
                 reset: { ServiceActor.assumeIsolated { runtime.resetForPowerTransition() } })
             runtime.refreshPower()
             runtime.observesPower = true
@@ -53,32 +55,7 @@ private final class RecoveryHost {
         runtime.applicationListener = applicationListener
         listener.start()
         applicationListener.start()
-        for sig in [SIGTERM, SIGINT] {
-            signal(sig, SIG_IGN)
-            let source = DispatchSource.makeSignalSource(signal: sig, queue: ServiceActor.queue)
-            source.setEventHandler {
-                ServiceActor.assumeIsolated {
-                    runtime.shutDown()
-                    exit(0)
-                }
-            }
-            source.resume()
-            signals.append(source)
-        }
-        logger.notice("Independent recovery ready; actor isolation and no idle polling.")
     }
-}
 
-let logger = Logger(subsystem: Configuration.appID, category: "recovery")
-guard geteuid() == 0 else {
-    fputs("LidKeepRecovery must be started as an installed root service.\n", stderr)
-    exit(1)
-}
-do {
-    try SystemIdentity.requirePublisher(identifier: Configuration.recoveryID)
-    let host = try ServiceActor.sync { try RecoveryHost() }
-    withExtendedLifetime(host) { CFRunLoopRun() }
-} catch {
-    logger.error("Recovery refused startup: \(error.localizedDescription, privacy: .public)")
-    exit(1)
+    package func shutDown() throws { runtime.shutDown() }
 }

@@ -56,9 +56,9 @@ public final class VerifiedListener: NSObject, NSXPCListenerDelegate {
         if isConnected(session) { observers.insert(session) }
     }
 
-    public func publish(_ data: Data) {
+    package func publish(_ data: Data, consoleUID: UInt32?) {
         let targets = observers.compactMap { isConnected($0) ? connections[$0]?.peer : nil }
-        for target in targets where !consoleOnly || target.effectiveUserIdentifier == SystemIdentity.consoleUID() {
+        for target in targets where !consoleOnly || target.effectiveUserIdentifier == consoleUID {
             (target.remoteObjectProxyWithErrorHandler({ @Sendable _ in }) as? EngineEventsProtocol)?.updated(data)
         }
     }
@@ -66,17 +66,19 @@ public final class VerifiedListener: NSObject, NSXPCListenerDelegate {
     public nonisolated func listener(_ listener: NSXPCListener, shouldAcceptNewConnection connection: NSXPCConnection)
         -> Bool
     {
+        // Query the console on the listener's callback queue. Commands still
+        // verify their own caller at use, including changes after acceptance.
+        let uid = connection.effectiveUserIdentifier
+        guard requiredUID == nil || uid == requiredUID else { return false }
+        guard !consoleOnly || (uid != 0 && uid == SystemIdentity.consoleUID()) else { return false }
         // Foundation lends this not-yet-activated connection to its delegate.
         // Complete the transfer synchronously; the native callback never uses
         // it afterwards. Keep this SDK ownership bridge local to acceptance.
         nonisolated(unsafe) let incoming = connection
-        return ServiceActor.sync { accept(incoming) }
+        return ServiceActor.sync { accept(incoming, uid: uid) }
     }
 
-    private func accept(_ connection: NSXPCConnection) -> Bool {
-        let uid = connection.effectiveUserIdentifier
-        guard requiredUID == nil || uid == requiredUID else { return false }
-        guard !consoleOnly || (uid != 0 && uid == SystemIdentity.consoleUID()) else { return false }
+    private func accept(_ connection: NSXPCConnection, uid: UInt32) -> Bool {
         let session = UUID().uuidString
         let lifetime = PeerLifetime()
         connection.exportedInterface = interface

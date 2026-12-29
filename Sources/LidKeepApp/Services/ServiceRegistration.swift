@@ -5,6 +5,7 @@ import ServiceManagement
 
 @MainActor
 protocol ServiceRegistering: AnyObject {
+    var safetyLink: ServiceChannel.Link? { get }
     var onDisconnect: (() -> Void)? { get set }
     func state() -> ServiceRegistration.State
     func register() async throws
@@ -39,6 +40,7 @@ struct DesktopAdmission {
 @MainActor
 final class ServiceRegistration: ServiceRegistering {
     private let channel = ServiceChannel()
+    var safetyLink: ServiceChannel.Link? { channel.ready }
     var onDisconnect: (() -> Void)? {
         get { channel.onDisconnect }
         set { channel.onDisconnect = newValue }
@@ -166,7 +168,11 @@ final class ServiceRegistration: ServiceRegistering {
 
     private func reportDesktop(on link: ServiceChannel.Link, timeout: TimeInterval) async throws {
         let connection = link.connection
-        let allowsControl = DesktopCompatibility.conflict() == nil
+        let before = desktop.revision
+        let allowsControl = await DesktopCompatibility.allowsControl()
+        guard channel.current?.id == link.id else { throw CancellationError() }
+        // A veto that overtook the read can only be cleared by a fresh scan.
+        if allowsControl && before != desktop.revision { return }
         guard let revision = desktop.begin(link: link.id, allowed: allowsControl) else { return }
         let accepted: Bool = try await withCheckedThrowingContinuation { continuation in
             let once = XPCReply<Bool>(continuation, timeout: timeout)

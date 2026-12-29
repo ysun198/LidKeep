@@ -110,6 +110,11 @@ public struct EngineSnapshot: Codable, Equatable, Sendable {
     public var remainingSeconds: Int? { SessionTiming.remainingSeconds(until: countdownDeadline, at: observedAt) }
     public var keepAwakeApplied: Bool { session?.applied == true && ownsSleepSetting && power.sleepDisabled == true }
 
+    /// A live override, independent of how the menu describes a transition.
+    package var runningGeneration: String? {
+        reason == .run && remainingSeconds != 0 && keepAwakeApplied ? sessionGeneration : nil
+    }
+
     /// Time passing and counters alone must not generate notifications.
     public func hasSameContent(as previous: Self?) -> Bool {
         guard var previous else { return false }
@@ -149,6 +154,7 @@ public struct MonitoringDiagnostics: Codable, Equatable, Sendable {
     public var active: Bool
     public var powerReads: UInt64
     public var controlReads: UInt64?
+    public var powerEvents: PowerEventDiagnostics?
     public var ownershipWrites: UInt64
     public var renewals: RenewalDiagnostics?
     public var guardianRequests: UInt64
@@ -167,12 +173,27 @@ public struct MonitoringDiagnostics: Codable, Equatable, Sendable {
     }
 }
 
+/// Includes late responses that were discarded, never an authorization input.
+public struct PowerEventDiagnostics: Codable, Equatable, Sendable {
+    public var longestRead: TimeInterval = 0
+    public var maxQueueDelay: TimeInterval?
+    public var confirmations: UInt64 = 0
+    public var expirations: UInt64 = 0
+    public init() {}
+}
+
 /// Per Engine instance. Time values are seconds. Only accepted active
 /// renewals contribute to these counters. Rejections go to the unified log.
 public struct RenewalDiagnostics: Codable, Equatable, Sendable {
     public var count: UInt64 = 0
     public var expeditedCount: UInt64?
+    public var firstExpedited: Bool?
     public var maxSendLateness: TimeInterval?
+    public var maxTimerDelay: TimeInterval?
+    public var maxPreparation: TimeInterval?
+    public var maxLocalCheck: TimeInterval?
+    public var maxVerification: TimeInterval?
+    public var sampledPressure: UInt?
     public var pressure: UInt = 0
     public var maxSendGap: TimeInterval = 0
     public var maxRoundTrip: TimeInterval = 0
@@ -189,6 +210,7 @@ public struct SessionStop: Codable, Equatable, Sendable {
     public var reason: StopReason
     public var timestamp: Date
     public var origin: String
+    public var observedReason: StopReason?
     public var power: PowerSample
 
     public init(generation: String, reason: StopReason, origin: String, power: PowerSample) {

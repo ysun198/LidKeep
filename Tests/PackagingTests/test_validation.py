@@ -81,8 +81,39 @@ class ValidationTests(unittest.TestCase):
         for name, events in gate.PROCESS_OBSERVATIONS.items():
             cases[name].update(start_acknowledged=name not in gate.PRE_ENABLE_EXITS, sleep_restored=True,
                                seconds_from_request=1, observed={event: True for event in events})
+        for name in gate.DEADLINE_CASES:
+            timing = dict(requested=50, proof=52, on=52.05, source='engine', decision=57.01, off=57.09)
+            if name != 'recovery-stop':
+                timing.update(source='watchdog', renew_before=57, restore_by=57.25, decision=57.26, off=57.35)
+            cases[name].update(seconds_from_request=7.5, timing=timing)
+        cases['power-stall'].update(seconds_from_request=7.3, read_seconds=6.8, renewals=3, headroom=2, first_off=None)
+        cases['power-expiry'].update(seconds_from_request=7.3, read_seconds=6.8, renewals=2, headroom=2, first_off=5.05)
+        cases['control-stall'].update(seconds_from_request=7.3, read_seconds=3.31, renewals=3, headroom=2, first_off=None)
+        cases['power-veto'].update(seconds_from_request=7.3, first_off=0.5)
         cases['observation-stall'].update(seconds_from_request=6.9, renewals=2, headroom=0.75)
-        cases['renewal-latency'].update(seconds_from_request=7.6, renewals=2, headroom=0.7, expedited=1, lateness=1.2)
+        cases['renewal-latency'].update(seconds_from_request=7.6, renewals=2, headroom=0.7, expedited=1, lateness=1.2,
+                                       preparation=1.12, round_trip=2.15, local_check=1.11, verification=2.16)
+        cases['power-queue-expiry'].update(seconds_from_request=7.3, read_seconds=5.51, renewals=2,
+                                           headroom=2, first_off=5.05, queue_delay=1.21)
+        cases['opening-spike'].update(seconds_from_request=7.6, renewals=3, headroom=1.8, expedited=2, preparation=.001, local_check=1.11, verification=2.16,
+                                      lateness=1.2, round_trip=2.15, watchdog=dict(count=3, minimum=1.79, delivery=0.01))
+        cases['watchdog-delivery'].update(seconds_from_request=7.3, renewals=3, headroom=2.99, first_off=None,
+                                          watchdog=dict(count=3, minimum=2.53, delivery=0.46))
+        for name in ('parallel-checks', 'desktop-stall', 'parallel-proofs', 'pressure-stall'):
+            cases[name].update(seconds_from_request=7.3, renewals=3, headroom=1.1, first_off=None,
+                               watchdog=dict(count=3, minimum=1.09, delivery=.01))
+        cases['parallel-checks']['events'] = {'recovery-identity-start': [2], 'recovery-identity-end': [3.81],
+                                               'renewal-claims-start': [2.01], 'renewal-claims-end': [3.82]}
+        cases['parallel-proofs']['events'] = {'engine-identity-start': [2], 'engine-identity-end': [4.21],
+                                              'recovery-identity-start': [2.01], 'recovery-identity-end': [3.83],
+                                              'accepted': [4.22, 4.31, 5.31]}
+        cases['pressure-stall']['events'] = {'pressure-hint-start': [3], 'pressure-hint-end': [6.31],
+                                             'accepted': [2.01, 4.1, 5.1]}
+        cases['local-expiry'].update(seconds_from_request=7.3, first_off=5.05, events={
+            'engine-identity-start': [2], 'engine-identity-end': [6.31], 'peer-replied': [2.01]})
+        cases['desktop-stall']['events'] = {'desktop-start': [0], 'desktop-end': [6.31], 'accepted': [2, 4, 6]}
+        cases['conflict-during-proof'].update(seconds_from_request=7.3, first_off=2.5, events={
+            'recovery-identity-start': [2], 'recovery-identity-end': [5.51], 'claim': [2.4]})
         cases['watchdog-pipe-close']['observed']['engineExited'] = False
         cases['watchdog-pipe-close']['engine_survived'] = True
         cases['watchdog-readiness'].update(engine_survived=True, attempts=[
@@ -188,6 +219,74 @@ class ValidationTests(unittest.TestCase):
         with patch.dict(cases['recovery-lock-stall'], seconds_from_request=11):
             self.assertFalse(gate.complete_case('recovery-lock-stall', cases['recovery-lock-stall']))
 
+    def testRuntimeRequiresActualOverlapAndOrdering(self):
+        cases = self.runtime['faults']['cases']
+        for name in gate.TIMED_FAULTS:
+            case = cases[name]
+            for key in case['events']:
+                for bad in ([], [float('nan')], [True], [-1], [8]):
+                    events = {**case['events'], key: bad}
+                    self.assertFalse(gate.complete_case(name, {**case, 'events': events}))
+        for name, changes in [('parallel-checks', {'renewal-claims-start': [3.6]}),
+                              ('parallel-proofs', {'accepted': [4.1, 5.1]}),
+                              ('parallel-proofs', {'engine-identity-start': [3.1]}),
+                              ('pressure-stall', {'accepted': [2, 5, 6.5]}),
+                              ('local-expiry', {'accepted': [2.5]}),
+                              ('local-expiry', {'peer-replied': [5.1]}),
+                              ('conflict-during-proof', {'claim': [2.6]}),
+                              ('desktop-stall', {'accepted': [0, 3, 3, 6.5]})]:
+            case = cases[name]
+            events = {**case['events'], **changes}
+            self.assertFalse(gate.complete_case(name, {**case, 'events': events}))
+        for off in (None, 1.9, 5.6):
+            candidate = {**cases['conflict-during-proof'], 'first_off': off}
+            self.assertFalse(gate.complete_case('conflict-during-proof', candidate))
+
+    def testPowerStallsNeedIndependentReadAndHardwareEvidence(self):
+        cases = self.runtime['faults']['cases']
+        for name in ('power-stall', 'power-expiry', 'power-queue-expiry', 'control-stall', 'power-veto'):
+            case = cases[name]
+            self.assertTrue(gate.complete_case(name, case))
+            self.assertFalse(gate.complete_case(name, {k: v for k, v in case.items() if k != 'first_off'}))
+            for key, bad in (('first_off', 5.9), ('seconds_from_request', 5)):
+                self.assertFalse(gate.complete_case(name, {**case, key: bad}))
+            if name != 'power-veto':
+                for key, bad in (('read_seconds', 3.29), ('renewals', 1), ('headroom', 0)):
+                    self.assertFalse(gate.complete_case(name, {**case, key: bad}))
+
+    def testQueuedPowerAndWatchdogProofsNeedIndependentTimestamps(self):
+        cases = self.runtime['faults']['cases']
+        queued = cases['power-queue-expiry']
+        for change in ({'queue_delay': None}, {'queue_delay': 0}, {'first_off': 6.2}):
+            self.assertFalse(gate.complete_case('power-queue-expiry', {**queued, **change}))
+        for name in ('opening-spike', 'watchdog-delivery'):
+            case = cases[name]
+            for bad in ({'count': 1}, {'minimum': 0}, {'delivery': float('nan')}):
+                receipt = {**case['watchdog'], **bad}
+                self.assertFalse(gate.complete_case(name, {**case, 'watchdog': receipt}))
+            self.assertFalse(gate.complete_case(name, {**case, 'watchdog': None}))
+        spike = cases['opening-spike']
+        self.assertFalse(gate.complete_case('opening-spike', {**spike, 'round_trip': .1}))
+        delivery = cases['watchdog-delivery']
+        for bad in ({'minimum': 2.98}, {'delivery': .1}):
+            receipt = {**delivery['watchdog'], **bad}
+            self.assertFalse(gate.complete_case('watchdog-delivery', {**delivery, 'watchdog': receipt}))
+
+    def testStallsCannotHideBehindStartupOrTheHarnessTimeout(self):
+        cases = self.runtime['faults']['cases']
+        for name in gate.DEADLINE_CASES:
+            case = cases[name]
+            self.assertTrue(gate.complete_case(name, case))
+            self.assertFalse(gate.complete_case(name, {**case, 'timing': None}))
+            for invalid in ({'off': 63.8}, {'off': 56.9}, {'decision': 58}, {'decision': 56.7},
+                            {'proof': None}, {'on': float('nan')}, {'on': True}, {'source': 'unknown'}):
+                with self.subTest(name=name, invalid=invalid):
+                    bad = {**case, 'seconds_from_request': 13.9, 'timing': {**case['timing'], **invalid}}
+                    self.assertFalse(gate.complete_case(name, bad))
+            if name != 'recovery-stop':
+                for invalid in ({'renew_before': 57.1}, {'restore_by': 57.5}, {'source': 'engine'}):
+                    self.assertFalse(gate.valid_stop_timing(name, {**case['timing'], **invalid}, 7.5))
+
     def testStalledObservationRequiresTimelyIndependentProofs(self):
         name = 'observation-stall'
         case = self.runtime['faults']['cases'][name]
@@ -218,7 +317,7 @@ class ValidationTests(unittest.TestCase):
     def testLateIdentityNeedsMeasuredEarlyRenewalAndPositiveHeadroom(self):
         name = 'renewal-latency'
         case = self.runtime['faults']['cases'][name]
-        for change in ({'lateness': 0.1}, {'expedited': 0}, {'renewals': 1}, {'headroom': 0}):
+        for change in ({'lateness': 0.1}, {'local_check': 0}, {'preparation': 0.1}, {'verification': 2}, {'expedited': 0}, {'renewals': 1}, {'headroom': 0}):
             self.assertFalse(gate.complete_case(name, {**case, **change}))
 
     def testOneHundredRepeatedHeartbeatsCannotSubstituteForTheEditSequence(self):

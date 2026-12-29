@@ -14,9 +14,9 @@ struct LockTestSignal: Sendable {
         event.continuation.finish()
     }
 
-    func wait(file: StaticString = #filePath, line: UInt = #line) async {
+    func wait(timeout: Duration = .seconds(6), file: StaticString = #filePath, line: UInt = #line) async {
         let deadline = Task {
-            try await Task.sleep(for: .seconds(6))
+            try await Task.sleep(for: timeout)
             event.continuation.finish()
         }
         defer { deadline.cancel() }
@@ -36,6 +36,7 @@ final class TestLidDesktop: LidLockDesktop {
         var idleSucceeds = true
         var locks = 0
         var onLock: (@Sendable (Int) -> Void)?
+        var onLidRead: (@Sendable () -> Void)?
         var onConsoleRead: (@Sendable () -> Void)?
         var idleRequests = 0
         var displayReads = 0
@@ -53,7 +54,8 @@ final class TestLidDesktop: LidLockDesktop {
     }
 
     func lidClosed() -> Bool? {
-        data.withLock {
+        state.onLidRead?()
+        return data.withLock {
             $0.lidReads += 1
             return $0.closed
         }
@@ -147,7 +149,9 @@ final class LidLockTests: XCTestCase {
             controller.lidChanged(closed: true)
             XCTAssertNil(controller.pending)
             controller.synchronize(session: "a", reportedClosed: true)
+            await controller.pending?.value
             XCTAssertNil(controller.pending)
+            XCTAssertEqual(desktop.state.locks, 0)
             desktop.data.withLock { $0.closed = true }
             controller.synchronize(session: "a", reportedClosed: true)
             await controller.pending?.value
@@ -189,7 +193,7 @@ final class LidLockTests: XCTestCase {
         controller.synchronize(session: "s", reportedClosed: true)
         await controller.pending?.value
         desktop.data.withLock { $0.console = .unlocked }
-        controller.synchronize(session: nil, reportedClosed: true)
+        controller.synchronize(session: "s", applied: false, reportedClosed: true)
         controller.synchronize(session: "s", reportedClosed: true)
         await controller.pending?.value
         XCTAssertEqual(desktop.state.locks, 1)
@@ -300,58 +304,119 @@ final class LidLockTests: XCTestCase {
         XCTAssertEqual(desktop.state.idleRequests, 0)
     }
 
-    func testBlockedOwnerReadExpiresIndependentlyAndCannotLockAfterTimeout() async {
-        let resume = DispatchSemaphore(value: 0)
+    func testLockAndRevocationDoNotNeedTheMainRunLoop() {
+        let requested = DispatchSemaphore(value: 0)
+        let revoked = DispatchSemaphore(value: 0)
         let desktop = TestLidDesktop()
         desktop.data.withLock {
-            $0.closed = true
-            $0.onConsoleRead = { _ = resume.wait(timeout: .now() + 4) }
+            $0.confirmLock = false
+            $0.onLock = { _ in requested.signal() }
         }
-        let controller = LidLockController(desktop: desktop, lockBudget: 0.2)
-        var results: [LidLockResult] = []
-        let completed = LockTestSignal()
-        controller.onResult = { _, result in
-            results.append(result)
-            completed.signal()
+        let controller = LidLockController(desktop: desktop, lockBudget: 0.35)
+        controller.synchronize(session: "a", reportedClosed: false) { id in
+            if id == "a" { revoked.signal() }
         }
-        controller.synchronize(session: "s", reportedClosed: true)
-        let pending = controller.pending
-        await completed.wait()
-        XCTAssertNil(controller.pending)
-        resume.signal()
-        await pending?.value
-        XCTAssertEqual(results, [.unconfirmed])
-        XCTAssertEqual(desktop.state.locks, 0)
+        desktop.data.withLock { $0.closed = true }
+        DispatchQueue.global().async { controller.lidChanged(closed: true) }
+        // Deliberately keep the main actor occupied through the entire deadline.
+        XCTAssertEqual(requested.wait(timeout: .now() + 2), .success)
+        XCTAssertEqual(revoked.wait(timeout: .now() + 2), .success)
+        XCTAssertEqual(desktop.state.locks, 1)
         XCTAssertEqual(desktop.state.idleRequests, 0)
     }
 
-    func testOutageCannotEraseDeadlineAfterSubmittingLock() async {
+    func testBlockedLidOrOwnerReadExpiresIndependentlyAndCannotLockAfterTimeout() async {
+        for blockSensor in [true, false] {
+            let resume = DispatchSemaphore(value: 0)
+            let desktop = TestLidDesktop()
+            let block: @Sendable () -> Void = { _ = resume.wait(timeout: .now() + 4) }
+            desktop.data.withLock {
+                $0.closed = true
+                if blockSensor { $0.onLidRead = block } else { $0.onConsoleRead = block }
+            }
+            let controller = LidLockController(desktop: desktop, lockBudget: 0.2)
+            var results: [LidLockResult] = []
+            let completed = LockTestSignal()
+            let revoked = LockTestSignal()
+            controller.onResult = { _, result in
+                results.append(result)
+                completed.signal()
+            }
+            controller.synchronize(session: "s", reportedClosed: true) { id in
+                XCTAssertEqual(id, "s")
+                revoked.signal()
+            }
+            let pending = controller.pending
+            await revoked.wait(timeout: .seconds(2))
+            await completed.wait()
+            XCTAssertNil(controller.pending)
+            resume.signal()
+            await pending?.value
+            XCTAssertEqual(results, [.unconfirmed])
+            XCTAssertEqual(desktop.state.locks, 0)
+            XCTAssertEqual(desktop.state.idleRequests, 0)
+        }
+    }
+
+    func testPhysicalCloseSupersedesStalledInitialProbe() async {
+        let entered = LockTestSignal()
+        let locked = LockTestSignal()
+        let resume = DispatchSemaphore(value: 0)
         let desktop = TestLidDesktop()
-        let submitted = LockTestSignal()
-        let finished = LockTestSignal()
         desktop.data.withLock {
-            $0.closed = true
-            $0.confirmLock = false
-            $0.onLock = { _ in submitted.signal() }
+            $0.onLidRead = {
+                entered.signal()
+                _ = resume.wait(timeout: .now() + 4)
+            }
+            $0.onLock = { _ in locked.signal() }
         }
-        let controller = LidLockController(desktop: desktop, lockBudget: 0.5) { _ in
-            try await Task.sleep(for: .seconds(10))
-        }
-        var results: [LidLockResult] = []
-        controller.onResult = { id, result in
-            XCTAssertEqual(id, "s")
-            results.append(result)
-            submitted.signal()
-            finished.signal()
-        }
-        controller.synchronize(session: "s", reportedClosed: true)
-        await submitted.wait()
-        controller.disconnect()
-        await finished.wait()
-        controller.synchronize(session: "s", reportedClosed: true)
+        let controller = LidLockController(desktop: desktop, wait: { _ in })
+        controller.synchronize(session: "a", reportedClosed: false)
+        let probe = controller.pending
+        await entered.wait()
+        desktop.data.withLock { $0.onLidRead = nil }
+        controller.lidChanged(closed: true)
+        controller.lidChanged(closed: false)
+        await locked.wait(timeout: .seconds(2))
+        resume.signal()
+        await probe?.value
         await controller.pending?.value
-        XCTAssertEqual(results, [.unconfirmed])
         XCTAssertEqual(desktop.state.locks, 1)
+        XCTAssertEqual(desktop.state.idleRequests, 0)
+    }
+
+    func testOutageOrUnplugCannotEraseDeadlineAfterSubmittingLock() async {
+        for unplug in [true, false] {
+            let desktop = TestLidDesktop()
+            let submitted = LockTestSignal()
+            let finished = LockTestSignal()
+            desktop.data.withLock {
+                $0.closed = true
+                $0.confirmLock = false
+                $0.onLock = { _ in submitted.signal() }
+            }
+            let controller = LidLockController(desktop: desktop, lockBudget: 0.5) { _ in
+                try await Task.sleep(for: .seconds(10))
+            }
+            var results: [LidLockResult] = []
+            controller.onResult = { id, result in
+                XCTAssertEqual(id, "s")
+                results.append(result)
+                finished.signal()
+            }
+            controller.synchronize(session: "s", reportedClosed: true)
+            await submitted.wait()
+            if unplug {
+                controller.synchronize(session: "s", applied: false, reportedClosed: true)
+            } else {
+                controller.disconnect()
+            }
+            await finished.wait()
+            controller.synchronize(session: "s", reportedClosed: true)
+            await controller.pending?.value
+            XCTAssertEqual(results, [.unconfirmed])
+            XCTAssertEqual(desktop.state.locks, 1)
+        }
     }
 
     func testReconnectAfterIdleRequestObservesOnly() async {
@@ -395,11 +460,22 @@ final class LidLockTests: XCTestCase {
 
     func testEndingSessionCancelsQueuedWork() async {
         let desktop = TestLidDesktop()
+        // Hold the worker before submission. MainActor ordering cannot delay it.
+        let entered = LockTestSignal()
+        let release = DispatchSemaphore(value: 0)
+        desktop.data.withLock {
+            $0.onConsoleRead = {
+                entered.signal()
+                _ = release.wait(timeout: .now() + 5)
+            }
+        }
         let controller = LidLockController(desktop: desktop, wait: { _ in })
         controller.synchronize(session: "a", reportedClosed: false)
         controller.lidChanged(closed: true)
         let job = controller.pending
+        await entered.wait()
         controller.synchronize(session: nil, reportedClosed: nil)
+        release.signal()
         await job?.value
         XCTAssertEqual(desktop.state.locks, 0)
         XCTAssertEqual(desktop.state.idleRequests, 0)

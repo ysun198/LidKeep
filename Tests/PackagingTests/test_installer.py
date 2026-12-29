@@ -424,8 +424,7 @@ class InstallerTests(unittest.TestCase):
         self.add_jobs()
         common = ['signature', *QUERIES, 'owner-501:admin', 'mode-775', LOADS[0], 'signature',
                   QUERIES[1], QUERIES[0], LOADS[1], 'signature', *QUERIES]
-        interactive = common + ['stub_open -g -n ' + APP + ' --args --background',
-                                BINARY + ' --verify-installation', 'stub_open ' + APP]
+        interactive = common + [BINARY + ' --prepare-installation', 'stub_open ' + APP]
         self.assertEqual(self.script('postinstall'), interactive)
         self.assertEqual(self.script('postinstall', COMMAND_LINE_INSTALL='1'), common)
         self.assertEqual(self.script('postinstall', CONSOLE='0'), ['signature', *QUERIES, 'group-admin'] + common[4:])

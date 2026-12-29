@@ -465,12 +465,16 @@ final class SecureStateTests: XCTestCase {
             let h = try Harness()
             try h.store.withLock {
                 let started = ProcessInfo.processInfo.systemUptime
-                XCTAssertThrowsError(try h.store.withLock(timeout: 0.05) {}) { error in
+                // The same instance rejects reentry immediately. A second open
+                // file description exercises the actual cross-worker wait.
+                XCTAssertThrowsError(try h.recoveryStore.withLock(timeout: 0.05) {}) { error in
                     XCTAssertTrue(error is StoreLockError)
                 }
-                XCTAssertLessThan(ProcessInfo.processInfo.systemUptime - started, 0.5)
+                let elapsed = ProcessInfo.processInfo.systemUptime - started
+                XCTAssertGreaterThanOrEqual(elapsed, 0.05)
+                XCTAssertLessThan(elapsed, 0.5)
             }
-            try h.store.withLock {}
+            try h.recoveryStore.withLock {}
         }
     }
 

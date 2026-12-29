@@ -26,7 +26,9 @@ final class GlobalSleepSetting {
 
     func apply(_ submit: () throws -> Void) throws {
         try submit()
+        // fault-point: setting.submitted
         try confirm(true, timeout: 0.2)
+        // fault-point: setting.confirmed
     }
 
     /// Only callers holding an owned restoration duty may invoke this operation.

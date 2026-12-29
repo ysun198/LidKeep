@@ -36,9 +36,20 @@ public enum LidKeepApplication {
         let arguments = Array(CommandLine.arguments.dropFirst())
         guard arguments.count <= 1 else { usage() }
         switch arguments.first {
-        case "--status", "--stop-services", "--uninstall-services",
-            "--verify-installation":
-            runMaintenanceCommand(arguments[0])
+        case "--status", "--stop-services", "--uninstall-services": runMaintenanceCommand(arguments[0])
+        case "--launch", "--launch-background":
+            ApplicationHandoff.run(background: arguments[0] == "--launch-background")
+        case "--prepare-installation":
+            ApplicationHandoff.run(background: true) { app, deadline in
+                guard ServiceRegistration().state().installed else {
+                    throw ServiceError("后台服务安装不完整，请重新安装 LidKeep。")
+                }
+                let client = EngineClient()
+                defer { client.invalidate() }
+                try await verifyInstallation(
+                    client: client, power: SystemPower(), deadline: deadline,
+                    guiRunning: { ApplicationHandoff.ownsLaunch(app) })
+            }
         case nil: runApplication(inBackground: false)
         case "--background": runApplication(inBackground: true)
         default: usage()
@@ -54,7 +65,7 @@ public enum LidKeepApplication {
 
     private static func usage() -> Never {
         fputs(
-            "Usage: LidKeep [--background|--status|--stop-services|--uninstall-services|--verify-installation]\n",
+            "Usage: LidKeep [--background|--status|--stop-services|--uninstall-services|--launch|--launch-background|--prepare-installation]\n",
             stderr)
         exit(2)
     }
@@ -63,11 +74,10 @@ public enum LidKeepApplication {
     // An unresponsive service must not get a new full timeout for each poll.
     @MainActor static func verifyInstallation(
         client: EngineServing, power: ApplicationPowerSource,
-        now: () -> TimeInterval = ContinuousTime.now,
+        deadline: TimeInterval, now: () -> TimeInterval = ContinuousTime.now,
         sleep: (TimeInterval) async throws -> Void = { try await Task.sleep(for: .seconds($0)) },
         guiRunning: () -> Bool
     ) async throws {
-        let deadline = now() + 30
         while now() < deadline {
             try Task.checkCancellation()
             if guiRunning() {
@@ -79,7 +89,7 @@ public enum LidKeepApplication {
                 if let snapshot = try? await client.send(request), snapshot.recoveryHealthy,
                     snapshot.isIdle, snapshot.lastError == nil,
                     (try? ServiceRemovalConfirmation.requireRestored(power, acknowledgement: snapshot)) != nil,
-                    now() < deadline
+                    guiRunning(), now() < deadline
                 {
                     return
                 }
@@ -97,18 +107,7 @@ public enum LidKeepApplication {
                 let registration = ServiceRegistration()
                 let services = registration.state()
                 let client = EngineClient()
-                if argument == "--verify-installation" {
-                    guard services.installed else {
-                        throw ServiceError("后台服务安装不完整，请重新安装 LidKeep。")
-                    }
-                    try await verifyInstallation(client: client, power: SystemPower()) {
-                        NSRunningApplication.runningApplications(withBundleIdentifier: Configuration.appID).contains {
-                            $0.processIdentifier != ProcessInfo.processInfo.processIdentifier
-                                && $0.bundleURL == Bundle.main.bundleURL && $0.isFinishedLaunching && !$0.isTerminated
-                        }
-                    }
-                    print("LidKeep is ready.")
-                } else if argument == "--status" {
+                if argument == "--status" {
                     if services.installed {
                         let status = try await client.send(.status)
                         let encoder = JSONEncoder()

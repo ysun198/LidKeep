@@ -35,10 +35,21 @@ let package = Package(
         .executableTarget(
             name: "LidKeep", dependencies: ["LidKeepFeature"], path: "Sources/LidKeepLauncher",
             linkerSettings: [.unsafeFlags(["-Xlinker", "-rpath", "-Xlinker", "@executable_path/../Frameworks"])]),
-        .executableTarget(name: "LidKeepEngine", dependencies: ["LidKeepCore", "LidKeepSystem"]),
-        .executableTarget(name: "LidKeepRecovery", dependencies: ["LidKeepCore", "LidKeepSystem"]),
+        .target(
+            name: "LidKeepEngineService", dependencies: ["LidKeepCore", "LidKeepSystem"], path: "Sources/LidKeepEngine"),
+        .target(
+            name: "LidKeepRecoveryService", dependencies: ["LidKeepCore", "LidKeepSystem"],
+            path: "Sources/LidKeepRecovery"),
+        .executableTarget(
+            name: "LidKeepEngine", dependencies: ["LidKeepEngineService", "LidKeepSystem"],
+            path: "Sources/LidKeepEngineLauncher"),
+        .executableTarget(
+            name: "LidKeepRecovery", dependencies: ["LidKeepRecoveryService", "LidKeepSystem"],
+            path: "Sources/LidKeepRecoveryLauncher"),
         .executableTarget(name: "LidKeepValidation", dependencies: ["LidKeepCore", "LidKeepSystem"]),
-        .testTarget(name: "LidKeepCoreTests", dependencies: ["LidKeepCore", "LidKeepSystem"]),
+        .testTarget(
+            name: "LidKeepCoreTests",
+            dependencies: ["LidKeepCore", "LidKeepSystem", "LidKeepEngineService", "LidKeepRecoveryService"]),
         .testTarget(
             name: "LidKeepAppTests",
             dependencies: [

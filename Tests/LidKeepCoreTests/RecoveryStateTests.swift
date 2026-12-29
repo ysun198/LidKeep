@@ -341,7 +341,7 @@ final class RecoveryStateTests: XCTestCase {
                 let old = try XCTUnwrap(h.recovery.activeLease)
 
                 let lostAccess = desktop.access(for: h.uid, connected: { $0 != "app" })
-                XCTAssertEqual(h.recovery.checkControlAccess(lostAccess), .absent)
+                XCTAssertEqual(h.recovery.checkDesktopAccess(lostAccess), .absent)
                 XCTAssertNil(h.recovery.activeLease)
                 XCTAssertEqual(h.recovery.revocation?.generation, old.generation)
                 XCTAssertEqual(h.recovery.revocation?.reason, .clientLost)
@@ -349,7 +349,7 @@ final class RecoveryStateTests: XCTestCase {
                 XCTAssertTrue(desktop.attach("new", uid: h.uid, consoleUID: h.uid, allowsControl: true, revision: 1))
                 XCTAssertEqual(desktop.disconnect("app"), .none)
                 XCTAssertEqual(
-                    h.recovery.checkControlAccess(desktop.access(for: h.uid), readAssertions: { .observed([]) }),
+                    h.recovery.checkControlAccess(desktop.access(for: h.uid), assertions: .observed([])),
                     .available)
                 XCTAssertThrowsError(try h.recovery.receiveHeartbeat(old, now: 101, consoleUID: h.uid))
                 XCTAssertThrowsError(try h.arm(old, at: 101))
@@ -702,7 +702,7 @@ final class RecoveryStateTests: XCTestCase {
             XCTAssertFalse(pending.keepAwakeApplied)
             XCTAssertEqual(try h.recoveryStore.switchJournal()?.stage, .switchReturned)
             XCTAssertThrowsError(try h.recovery.sweep(now: 101, consoleUID: h.uid))
-            XCTAssertNotNil(h.recovery.nextCheckDelay(now: 101, continuousNow: 101))
+            XCTAssertTrue(h.recovery.needsRetry)
             h.power.failSleepRequest = false
             h.power.value.sleepDisabled = nil
             XCTAssertThrowsError(try h.recovery.sweep(now: 102, consoleUID: h.uid))

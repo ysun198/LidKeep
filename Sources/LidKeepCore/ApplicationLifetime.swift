@@ -27,9 +27,12 @@ public struct ApplicationLifetime: Sendable {
     }
     public func access(for consoleUID: UInt32?, connected: (String) -> Bool = { _ in true }) -> Access {
         guard case .accepting(let clients) = state, let consoleUID else { return .absent }
-        let current = clients.filter { $0.value.uid == consoleUID && connected($0.key) }.values
-        guard !current.isEmpty else { return .absent }
-        return current.allSatisfy(\.allowsControl) ? .available : .blocked
+        var access = Access.absent
+        for (id, client) in clients where client.uid == consoleUID && connected(id) {
+            if !client.allowsControl { return .blocked }
+            access = .available
+        }
+        return access
     }
 
     public mutating func attach(_ id: String, uid: UInt32, consoleUID: UInt32?, allowsControl: Bool, revision: UInt64)

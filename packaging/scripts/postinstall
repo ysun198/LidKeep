@@ -47,7 +47,6 @@ if [ -z "${COMMAND_LINE_INSTALL:-}" ] && [ "$console_uid" -ne 0 ]; then
     as_user() {
         /bin/launchctl asuser "$console_uid" /usr/bin/sudo -H -u "#$console_uid" "$@"
     }
-    as_user /usr/bin/open -g -n "$app" --args --background
-    as_user "$app/Contents/MacOS/LidKeep" --verify-installation
+    as_user "$app/Contents/MacOS/LidKeep" --prepare-installation
     as_user /usr/bin/open "$app"
 fi

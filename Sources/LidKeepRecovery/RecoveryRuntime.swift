@@ -6,8 +6,8 @@ import OSLog
 @ServiceActor
 final class RecoveryRuntime {
     let queue = ServiceActor.queue
-    private let renewalReads = ServiceReadLane("recovery-identity")
-    private let power: PowerSnapshotCache
+    let accessReader = RecoveryAccessReader()
+    let power: PowerSnapshotCache
     let controller: RecoveryController
     let bootID: String
     nonisolated var sleepGate: PowerChangeObserver.SleepGate { power.sleepGate }
@@ -21,13 +21,22 @@ final class RecoveryRuntime {
     private var reconcileAt: TimeInterval?
     private let logger = Logger(subsystem: Configuration.appID, category: "recovery-monitoring")
     private lazy var scheduler = ActivityScheduler(
-        sample: { [weak self] in self?.synchronize() },
-        check: { [weak self] in self?.synchronize() })
+        sample: { [weak self] in self?.observePower() },
+        check: { [weak self] in self?.checkDeadline() })
 
     init(store: RootStore, bootID: String, team: String) {
         self.bootID = bootID
-        power = PowerSnapshotCache()
+        power = PowerSnapshotCache(store: store)
         controller = RecoveryController(store: store, power: power, bootID: bootID, team: team)
+        power.onObservation = { [weak self] event in
+            guard let self, controller.activeLease != nil else { return }
+            if controller.needsReconciliation(for: event, now: ProcessInfo.processInfo.systemUptime) {
+                synchronize()
+            } else {
+                observeActiveAccess(for: event.consoleUID)
+                changed()
+            }
+        }
     }
 
     func refreshPower() { power.refresh() }
@@ -47,62 +56,64 @@ final class RecoveryRuntime {
         scheduleOrphanRetirement(after: 30)
     }
 
-    func attachApplication(_ session: String, uid: UInt32, allowsControl: Bool, revision: UInt64) -> Bool {
+    func attachApplication(_ session: String, uid: UInt32, console: UInt32?, allowsControl: Bool, revision: UInt64)
+        -> Bool
+    {
+        guard installation?.isValid == true else { return false }
         // A new attachment can arrive before the old connection's queued cleanup.
-        if controller.activeLease != nil, desktopAccess == .absent { _ = checkControlAccess() }
-        guard installation?.matchesInstallation == true,
+        if controller.activeLease != nil, desktopAccess(for: console) == .absent { checkDesktop(.absent) }
+        guard
             applications.attach(
-                session, uid: uid, consoleUID: SystemIdentity.consoleUID(), allowsControl: allowsControl,
-                revision: revision)
+                session, uid: uid, consoleUID: console, allowsControl: allowsControl, revision: revision)
         else { return false }
-        if controller.activeLease != nil { _ = checkControlAccess() }
+        observeActiveAccess(for: console)
         orphanDeadline?.cancel()
         orphanDeadline = nil
         return true
     }
 
-    private var desktopAccess: ApplicationLifetime.Access {
-        guard installation?.matchesInstallation == true else { return .absent }
-        return applications.access(for: SystemIdentity.consoleUID()) { applicationListener?.isConnected($0) == true }
+    private var currentConsole: UInt32? {
+        installation?.matchesInstallation == true ? SystemIdentity.consoleUID() : nil
     }
 
-    /// Check native ownership at admission and renewal, including a claim from an already-running process.
-    /// Revoking work still leaves health queries and ordinary shutdown available.
-    func checkControlAccess() -> ApplicationLifetime.Access {
-        checkControlAccess(desktopAccess, assertions: LidSleepAssertions.current)
+    private func desktopAccess(for console: UInt32?) -> ApplicationLifetime.Access {
+        guard installation?.isValid == true else { return .absent }
+        return applications.access(for: console) { applicationListener?.isConnected($0) == true }
     }
 
-    /// Native queries may page in the assertion table, configd or the
-    /// installation. Keep the revocation and expiry paths executable while
-    /// they do so. No result is cached for a subsequent request.
-    struct Identity: Sendable {
-        let console: UInt32?
-        let assertions: LidSleepAssertions
-    }
-
-    func verifyRenewal(_ complete: @escaping @ServiceActor @Sendable (Identity) -> Void) -> Bool {
+    func verify(
+        _ request: RecoveryAccessReader.Request, issuedAt: TimeInterval,
+        complete: @escaping @ServiceActor @Sendable (RecoveryAccessReader.Snapshot?) -> Void
+    ) -> Bool {
         guard let installation else { return false }
-        return renewalReads.submit(
-            {
-                let assertions = LidSleepAssertions.current()
-                let uid = installation.matchesInstallation ? SystemIdentity.consoleUID() : nil
-                return Identity(console: uid, assertions: assertions)
-            }, complete: complete)
+        // fault-point: access.verify
+        return accessReader.verify(
+            request, issuedAt: issuedAt,
+            console: { installation.matchesInstallation ? SystemIdentity.consoleUID() : nil },
+            complete: complete)
     }
 
-    func checkControlAccess(_ identity: Identity) -> ApplicationLifetime.Access {
-        let uid = installation?.isValid == true ? identity.console : nil
-        let desktop = applications.access(for: uid) { applicationListener?.isConnected($0) == true }
-        return checkControlAccess(desktop) { identity.assertions }
-    }
-
-    private func checkControlAccess(
-        _ desktop: ApplicationLifetime.Access, assertions: () -> LidSleepAssertions
-    ) -> ApplicationLifetime.Access {
+    func checkControlAccess(_ identity: RecoveryAccessReader.Snapshot) -> ApplicationLifetime.Access {
+        let desktop = desktopAccess(for: identity.console)
         let hadLease = controller.activeLease != nil
-        let access = controller.checkControlAccess(desktop, readAssertions: assertions)
+        let access = controller.checkControlAccess(desktop, assertions: identity.assertions)
         if hadLease, controller.activeLease == nil { scheduleSynchronization(after: 0) }
         return access
+    }
+
+    private func checkDesktop(_ desktop: ApplicationLifetime.Access) {
+        if controller.checkDesktopAccess(desktop) != .available { scheduleSynchronization(after: 0) }
+    }
+
+    private func observeActiveAccess(for console: UInt32?) {
+        guard controller.activeLease != nil else { return }
+        checkDesktop(desktopAccess(for: console))
+        guard let expected = controller.activeLease else { return }
+        accessReader.observe { [weak self] reason in
+            guard let self, self.controller.activeLease?.authorizes(expected) == true else { return }
+            self.controller.revoke(expected.generation, reason: reason)
+            self.scheduleSynchronization(after: 0)
+        }
     }
 
     func applicationDisconnected(_ session: String) {
@@ -111,14 +122,14 @@ final class RecoveryRuntime {
         case .lastApplication: scheduleOrphanRetirement(after: 0.5)
         case .uninstall: retire(removingInstallation: true)
         }
-        if controller.activeLease != nil { _ = checkControlAccess() }
+        if controller.activeLease != nil { observeActiveAccess(for: currentConsole) }
     }
 
     func requestRemoval(from session: String) -> Bool {
         guard retirement.installerManaged, installation?.matchesInstallation == true,
             applications.requestRemoval(from: session, consoleUID: SystemIdentity.consoleUID())
         else { return false }
-        if controller.activeLease != nil { _ = checkControlAccess() }
+        checkDesktop(.absent)
         return true
     }
 
@@ -142,22 +153,23 @@ final class RecoveryRuntime {
         queue.asyncAfter(deadline: .now() + delay, execute: task)
     }
 
+    func observePower(_ change: PowerChangeObserver.Change? = nil) {
+        installation?.requestCheck()
+        guard controller.activeLease != nil else { return }
+        power.requestUpdate(change)
+    }
+
+    /// Explicit revocations, startup and transitions bypass the timer.
     func synchronize() {
-        installation?.check()
-        // Idle notifications need no telemetry or state-file reconciliation.
-        guard
-            applications.retirement != nil || reconcileAt != nil
-                || controller.nextCheckDelay(
-                    now: ProcessInfo.processInfo.systemUptime, continuousNow: ContinuousTime.now()) != nil
-        else { return }
+        guard applications.retirement != nil || controller.needsRetry || nextDelay() != nil else { return }
         reconcileAt = nil
-        refreshPower()
         do {
             if applications.retirement != nil {
                 try controller.retire()
             } else {
-                if controller.activeLease != nil { _ = controller.checkControlAccess(desktopAccess) }
-                try controller.sweep(now: ProcessInfo.processInfo.systemUptime, consoleUID: SystemIdentity.consoleUID())
+                let console = SystemIdentity.consoleUID()
+                observeActiveAccess(for: console)
+                try controller.sweep(now: ProcessInfo.processInfo.systemUptime, consoleUID: console)
             }
             if let reason = applications.retirement, let installation, !retirementInFlight {
                 retirementInFlight = true
@@ -188,7 +200,6 @@ final class RecoveryRuntime {
     }
 
     func resetForPowerTransition() {
-        refreshPower()
         do {
             try controller.restoreOwnedSetting(reason: .systemSleep)
         } catch { handle(error) }
@@ -202,7 +213,6 @@ final class RecoveryRuntime {
         // 20-second exit deadline.
         let deadline = ProcessInfo.processInfo.systemUptime + 10
         repeat {
-            refreshPower()
             do {
                 try controller.retire()
                 return
@@ -213,14 +223,25 @@ final class RecoveryRuntime {
         } while ProcessInfo.processInfo.systemUptime < deadline
     }
 
+    private func nextDelay() -> TimeInterval? {
+        let now = ProcessInfo.processInfo.systemUptime
+        let safety = controller.nextCheckDelay(now: now, continuousNow: ContinuousTime.now())
+        return [safety, reconcileAt.map { $0 - now }].compactMap { $0 }.min()
+    }
+
+    /// A renewal can supersede a queued wake. Only an actually due deadline
+    /// may enter the journal transaction from the timer.
+    func checkDeadline() {
+        if let delay = nextDelay(), delay <= 0 { synchronize() } else { changed() }
+    }
+
     func changed() {
         let anchor = DispatchTime.now()
-        let now = ProcessInfo.processInfo.systemUptime
-        let safetyDelay = controller.nextCheckDelay(now: now, continuousNow: ContinuousTime.now())
-        // Lock contention may request a later retry, but cannot postpone the
-        // independent safety deadline that must first stop a stalled writer.
-        let delay = [safetyDelay, reconcileAt.map { $0 - now }].compactMap { $0 }.min()
-        scheduler.update(active: controller.activeLease != nil, checkAfter: delay, measuredFrom: anchor)
+        if controller.needsRetry {
+            let retry = ProcessInfo.processInfo.systemUptime + Configuration.recoveryRetryInterval
+            reconcileAt = min(reconcileAt ?? .infinity, retry)
+        }
+        scheduler.update(active: controller.activeLease != nil, checkAfter: nextDelay(), measuredFrom: anchor)
     }
 
     private func handle(_ error: Error) {

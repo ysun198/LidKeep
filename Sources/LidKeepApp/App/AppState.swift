@@ -117,6 +117,7 @@ final class AppState: ObservableObject {
         lidLock?.onResult = nil
         lidLock?.synchronize(session: nil, reportedClosed: nil)
         lidLock = controller
+        client.onControl = { [weak controller] link, snapshot in controller?.receive(snapshot, on: link) }
         if controller == nil {
             lidLockUnavailable = "无法监听合盖，请重新打开 LidKeep"
         } else if controller?.available == false {
@@ -149,10 +150,14 @@ final class AppState: ObservableObject {
             lidLock?.disconnect()
             return
         }
-        let active = enabled && keepingAwake
-        lidLock?.synchronize(
-            session: active ? snapshot?.sessionGeneration : nil, reportedClosed: snapshot?.power.lidClosed)
-        if active, lidLockUnavailable != nil, let generation = snapshot?.sessionGeneration {
+        if enabled, let snapshot, let engine = client.safetyLink {
+            lidLock?.bind(snapshot, engine: engine, recovery: registration.safetyLink)
+        } else {
+            lidLock?.synchronize(
+                session: enabled ? snapshot?.sessionGeneration : nil, applied: snapshot?.runningGeneration != nil,
+                reportedClosed: snapshot?.power.lidClosed)
+        }
+        if enabled, keepingAwake, lidLockUnavailable != nil, let generation = snapshot?.sessionGeneration {
             stopUnprotectedSession(generation)
         }
     }
@@ -164,9 +169,7 @@ final class AppState: ObservableObject {
         guard safetyStop == nil else { return }
         actionRevision &+= 1
         let revision = actionRevision
-        let request = try? EngineRequest(
-            .pause, target: .session(generation), issuedAt: ContinuousTime.now(),
-            within: Configuration.recoveryRequestTimeout)
+        let inFlight = lidLock?.stop(generation)
         safetyStop = Task { [weak self] in
             guard let self else { return }
             defer {
@@ -181,9 +184,14 @@ final class AppState: ObservableObject {
                 return phase == .connecting || snapshot?.ownsSleepSetting == true
             }
             guard stillResponsible() else { return }
-            if let request, phase == .ready {
+            if phase == .ready {
                 do {
-                    let restored = try await client.send(request)
+                    let restored: EngineSnapshot
+                    if let inFlight {
+                        restored = try await inFlight.value
+                    } else {
+                        restored = try await client.send(LidRevocation.pause(generation))
+                    }
                     guard stillResponsible() else { return }
                     if revision == actionRevision, accept(restored), snapshot?.isIdle == true {
                         return
@@ -334,6 +342,7 @@ final class AppState: ObservableObject {
         {
             lidLockResult = nil
         }
+        // fault-point: desktop.applied
         if startsSession { onSessionStarted?() }
         return true
     }
@@ -384,8 +393,8 @@ final class AppState: ObservableObject {
         }
         if phase != .ready && phase != .connecting { observations.disconnect() }
         do {
-            // A desktop veto may outlive a transient assertion. Recheck on
-            // explicit refresh as well as active heartbeats. Idle has no timer.
+            // Recheck recurring writers on explicit refresh and active heartbeats.
+            // Recovery owns live assertion checks. Idle has no timer.
             try await registration.syncDesktopAdmission()
             guard revision == actionRevision, available else { return }
             let updated = try await client.send(enabled ? .heartbeat : .status)
@@ -745,6 +754,7 @@ final class AppState: ObservableObject {
                 lines.append("实际自动关闭：\(minutes == 0 ? "不自动关闭" : "\(minutes) 分钟")")
             }
             if let stop = snapshot.lastStop {
+                if let observed = stop.observedReason { lines.append("恢复时观察到：\(observed.rawValue)") }
                 lines += [
                     "最近关闭：\(stop.timestamp.formatted()) · \(stop.reason.rawValue) · \(stop.origin)",
                     "关闭时：充电器 \(stop.power.onAC)，电量 \(stop.power.batteryPercent.map(String.init) ?? "未知")%，热压力 \(stop.power.thermal.rawValue)",
@@ -755,7 +765,9 @@ final class AppState: ObservableObject {
             "自动关闭：\(options.autoClose.title)", "停止电量：≤ \(options.batteryStopPercent)%",
             "未连接充电器时：\(options.battery.title)",
         ]
-        if let conflict = desktopConflict() {
+        if enabled, let allowed = snapshot?.desktopAllowsControl {
+            lines.append("桌面许可：\(allowed)")
+        } else if !enabled, let conflict = desktopConflict() {
             lines.append("合盖控制：\(conflict.names.isEmpty ? conflict.action : conflict.names.joined(separator: "、"))")
         }
         if let update { lines.append(update) }

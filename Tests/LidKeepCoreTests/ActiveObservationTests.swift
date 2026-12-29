@@ -32,6 +32,146 @@ final class ActiveObservationTests: XCTestCase {
         wait(for: [done], timeout: 2)
     }
 
+    func testSteadyObservationsNeverTakeTheControlLockOrRefreshProofs() throws {
+        try ServiceActor.sync {
+            for onAC in [false, true] {
+                let h = try Harness()
+                h.power.value.onAC = onAC
+                try h.enable()
+                try h.recovery.sweep(now: 100.1, consoleUID: h.uid)
+                let guardTask = h.guardians.created.first
+                let renewals = guardTask?.renewals.count
+                let event = PowerObservation(
+                    started: ContinuousTime.now(), sample: h.power.value, consoleUID: h.uid,
+                    control: h.store.observeSwitch())
+                h.power.onControlRead = { XCTFail("Synchronous switch read on service queue") }
+                let read = try XCTUnwrap(h.engine.beginActiveRead(now: 100.25))
+                try h.store.withLock {
+                    XCTAssertTrue(read.matches(h.store))
+                    let pulse = try h.engine.finishActiveRead(
+                        read, heartbeatFrom: "app-A", consoleUID: h.uid, sample: event.sample, lastStop: nil, now: 100.5
+                    )
+                    XCTAssertEqual(pulse?.keepAwakeApplied, onAC)
+                    XCTAssertEqual(h.engine.activeLease?.clientPulse, 100.25)
+                    for _ in 0..<1_000 {
+                        let snapshot = try h.engine.observePower(event, now: 100.5, lastStop: nil)
+                        XCTAssertEqual(snapshot?.keepAwakeApplied, onAC)
+                        XCTAssertFalse(h.recovery.needsReconciliation(for: event, now: 100.5))
+                    }
+                }
+                XCTAssertEqual(guardTask?.renewals.count, renewals)
+                XCTAssertEqual(h.engine.activeLease?.enginePulse, 100)
+                XCTAssertEqual(h.power.mutations, onAC ? [true] : [])
+            }
+        }
+    }
+
+    func testSupersededStatusReusesOnlyANewerMatchingObservationWithoutTakingTheLock() throws {
+        try ServiceActor.sync {
+            let h = try Harness()
+            try h.enable()
+            let cache = PowerSnapshotCache(h.power)
+            let start = ContinuousTime.now()
+            let read = try XCTUnwrap(h.engine.beginActiveRead(now: 100.1))
+            let event = PowerObservation(
+                started: ContinuousTime.now(), sample: h.power.value, consoleUID: h.uid,
+                control: h.store.observeSwitch())
+            XCTAssertTrue(cache.accept(event))
+            XCTAssertNil(cache.newerObservation(than: event.started))
+            let winner = try XCTUnwrap(cache.newerObservation(than: start))
+            try h.store.withLock {
+                h.power.onControlRead = { XCTFail("Superseded status performed synchronous I/O") }
+                for _ in 0..<128 {
+                    let status = try h.engine.supersedingStatus(for: read, observation: winner, lastStop: nil, now: 101)
+                    XCTAssertTrue(status?.keepAwakeApplied == true)
+                }
+                h.power.onControlRead = nil
+            }
+            XCTAssertEqual(h.engine.activeLease?.clientPulse, 100)
+            XCTAssertEqual(h.engine.activeLease?.enginePulse, 100)
+            XCTAssertNil(try h.engine.supersedingStatus(for: read, observation: winner, lastStop: nil, now: 105))
+            _ = try h.engine.pause(sessionID: nil, now: 101)
+            XCTAssertFalse(h.engine.isCurrent(read))
+            XCTAssertNil(try h.engine.supersedingStatus(for: read, observation: winner, lastStop: nil, now: 101))
+            cache.sleepGate.suspend()
+            XCTAssertNil(cache.newerObservation(than: start))
+        }
+    }
+
+    func testAcceptedVetoSurvivesNormalReadingInSameTurnOnEitherService() throws {
+        let cases: [(PowerSample, StopReason)] = [
+            (.init(onAC: true, sleepDisabled: true, thermal: .serious), .thermal),
+            (.init(onAC: true, sleepDisabled: true, thermal: .critical), .thermal),
+            (.init(onAC: false, batteryPercent: 10, sleepDisabled: true), .lowBattery),
+            (.init(onAC: false, batteryPercent: nil, sleepDisabled: true), .powerUnavailable),
+            (.init(onAC: true, lidClosed: nil, sleepDisabled: true), .systemStateUnknown),
+        ]
+        try ServiceActor.sync {
+            for engine in [true, false] {
+                for (unsafe, reason) in cases {
+                    let h = try Harness()
+                    try h.enable(.timed)
+                    try h.recovery.sweep(now: 100.1, consoleUID: h.uid)
+                    let cache = PowerSnapshotCache(h.power)
+                    let normal = h.power.value
+                    let control = h.store.observeSwitch()
+                    cache.onObservation = { event in
+                        let actualSwitch = h.power.value.sleepDisabled
+                        h.power.value = event.sample
+                        h.power.value.sleepDisabled = actualSwitch
+                        do {
+                            if engine {
+                                _ = try h.engine.observePower(event, now: 101, lastStop: nil)
+                            } else if h.recovery.needsReconciliation(for: event, now: 101) {
+                                try h.recovery.sweep(now: 101, consoleUID: h.uid)
+                            }
+                        } catch { XCTFail(String(describing: error)) }
+                    }
+                    for sample in [unsafe, normal] {
+                        XCTAssertTrue(
+                            cache.accept(
+                                PowerObservation(
+                                    started: ContinuousTime.now(), sample: sample, consoleUID: h.uid, control: control))
+                        )
+                    }
+                    XCTAssertEqual(h.power.mutations, [true, false])
+                    XCTAssertEqual(h.power.value.sleepDisabled, false)
+                    XCTAssertFalse(h.power.lidOverride)
+                    XCTAssertEqual(h.recovery.revocation?.reason, reason)
+                    XCTAssertNil(try h.owned())
+                    if engine { XCTAssertNil(h.engine.activeLease) }
+                }
+            }
+        }
+    }
+
+    func testPowerObservationNeverRescuesAnExpiredProofOrAnInvalidSwitch() throws {
+        try ServiceActor.sync {
+            for age in [4.999, 5, 5.001] {
+                let h = try Harness()
+                try h.enable()
+                let event = PowerObservation(
+                    started: ContinuousTime.now(), sample: h.power.value, consoleUID: h.uid,
+                    control: h.store.observeSwitch())
+                let value = try h.engine.observePower(event, now: 100 + age, lastStop: nil)
+                XCTAssertEqual(value?.keepAwakeApplied, age < 5)
+                if age >= 5 {
+                    XCTAssertEqual(value?.reason, .end(.recoveryLost))
+                    XCTAssertNil(try h.owned())
+                }
+            }
+            let h = try Harness()
+            try h.enable()
+            h.power.value.sleepDisabled = false
+            let event = PowerObservation(
+                started: ContinuousTime.now(), sample: h.power.value, consoleUID: h.uid,
+                control: h.store.observeSwitch())
+            XCTAssertTrue(h.recovery.needsReconciliation(for: event, now: 101))
+            XCTAssertEqual(try h.engine.observePower(event, now: 101, lastStop: nil)?.keepAwakeApplied, false)
+            XCTAssertNil(try h.owned())
+        }
+    }
+
     func testInspectionCannotGrantPowerOrRefreshAnotherOwner() throws {
         try ServiceActor.sync {
             let h = try Harness()

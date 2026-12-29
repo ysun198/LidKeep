@@ -31,24 +31,13 @@ final class EngineSession: NSObject, EngineProtocol, Sendable {
             if self.runtime.observe(request, session: self.id, uid: self.uid, received: received, reply: reply) {
                 return
             }
-            guard self.clientIsCurrent else {
-                reply(nil, "当前用户会话已改变。")
-                return
-            }
-            let isCurrent: @ServiceActor () -> Bool = {
+            let isCurrent: @ServiceActor @Sendable () -> Bool = {
                 self.clientIsCurrent && self.runtime.sleepGate.admits(issuedAt: request.issuedAt)
             }
-            let canRun: @ServiceActor () -> Bool = {
-                isCurrent() && request.isOpen(at: ContinuousTime.now())
-            }
-            let run = {
-                guard canRun() else {
+            self.runtime.prepare(request) { ready in
+                guard ready, isCurrent(), request.isOpen(at: ContinuousTime.now()) else {
                     reply(nil, "操作未完成，请稍后重试。")
                     return
-                }
-                if command != .heartbeat {
-                    self.runtime.installation?.check()
-                    self.runtime.power.refresh()
                 }
                 self.controller.execute(
                     request, sessionID: self.id, uid: self.uid, now: ProcessInfo.processInfo.systemUptime,
@@ -64,17 +53,6 @@ final class EngineSession: NSObject, EngineProtocol, Sendable {
                     }
                 }
                 if command.changesSession { self.runtime.reschedule() }
-            }
-            if command == .status {
-                guard canRun() else {
-                    reply(nil, "操作未完成，请稍后重试。")
-                    return
-                }
-                self.runtime.prepareForStatus { ready in
-                    if ready { run() } else { reply(nil, "保护服务尚未准备好，请稍后重试。") }
-                }
-            } else {
-                run()
             }
         }
     }

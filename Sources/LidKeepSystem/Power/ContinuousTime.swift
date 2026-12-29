@@ -4,6 +4,11 @@ import Foundation
 /// Elapsed time since boot, including system sleep. Unaffected by wall-clock changes.
 /// Heartbeat freshness still uses awake uptime; user-selected durations use this clock.
 public enum ContinuousTime {
+    /// Subtract on the same native thread, without an intervening suspension.
+    static func threadCPU() -> TimeInterval {
+        Double(clock_gettime_nsec_np(CLOCK_THREAD_CPUTIME_ID)) / 1_000_000_000
+    }
+
     public static func now() -> TimeInterval {
         Double(clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW)) / 1_000_000_000
     }

@@ -147,18 +147,24 @@ public final class RecoveryController {
         self.stopWriter = stopWriter
     }
 
-    public func checkControlAccess(
-        _ desktop: ApplicationLifetime.Access, readAssertions: () -> LidSleepAssertions = LidSleepAssertions.current
-    ) -> ApplicationLifetime.Access {
-        let reason: StopReason?
+    /// Desktop loss is a veto in its own right and cannot wait for powerd.
+    public func checkDesktopAccess(_ desktop: ApplicationLifetime.Access) -> ApplicationLifetime.Access {
+        guard let lease = activeLease else { return desktop }
         switch desktop {
-        case .absent: reason = .clientLost
-        case .blocked: reason = .conflictingTool
-        case .available: reason = readAssertions().stopReason
+        case .absent: revoke(lease.generation, reason: .clientLost)
+        case .blocked: revoke(lease.generation, reason: .conflictingTool)
+        case .available: break
         }
-        guard let reason else { return .available }
+        return desktop
+    }
+
+    public func checkControlAccess(
+        _ desktop: ApplicationLifetime.Access, assertions: LidSleepAssertions
+    ) -> ApplicationLifetime.Access {
+        guard checkDesktopAccess(desktop) == .available else { return desktop }
+        guard let reason = assertions.stopReason else { return .available }
         if let lease = activeLease { revoke(lease.generation, reason: reason) }
-        return desktop == .absent ? .absent : .blocked
+        return .blocked
     }
 
     /// A restarted service fences the old writer and restores its journal. It
@@ -311,16 +317,39 @@ public final class RecoveryController {
         return nil
     }
 
+    package var needsRetry: Bool { lifecycle == .starting || observation.needsReconciliation }
+
+    /// Only absolute safety deadlines. The runtime owns the retry clock, which
+    /// must not slide forward on each successful heartbeat.
     public func nextCheckDelay(now: TimeInterval, continuousNow: TimeInterval) -> TimeInterval? {
-        let retry = lifecycle == .starting || observation.needsReconciliation
         let earliest = min(
-            retry ? Configuration.recoveryRetryInterval : .infinity,
             (observation.deadline?.expiresAt ?? .infinity) - continuousNow,
             permission.live.map {
                 LeaseRules.nextCheckDelay(
                     for: $0, previous: permission.pending?.previous, now: now, continuousNow: continuousNow)
             } ?? .infinity)
         return earliest.isFinite ? earliest : nil
+    }
+
+    /// Recovery verifies its own writer and journal. An observation cannot
+    /// authorize a reservation, acknowledge an edit or refresh a heartbeat.
+    package func needsReconciliation(for event: PowerObservation, now: TimeInterval) -> Bool {
+        guard let active = permission.live else { return observation.needsReconciliation }
+        resolveEdit()
+        let awake = clock?() ?? now
+        let plan = LeaseRules.decision(
+            for: active, previous: permission.pending?.previous, retainingOverride: observation.isOwned,
+            bootID: bootID, now: awake, continuousNow: continuousClock?() ?? awake,
+            ownerUID: event.consoleUID, sample: event.sample)
+        if let cause = plan.stopReason {
+            revoke(active.generation, reason: event.sample.lidClosed == nil ? .systemStateUnknown : cause)
+            return true
+        }
+        switch observation {
+        case .owned(let duty): return !plan.keepAwake || !event.confirms(duty)
+        case .clear: return !event.confirms(nil)
+        case .proposed, .armed, .inspect, .restoring: return true
+        }
     }
 
     @discardableResult
@@ -372,6 +401,7 @@ public final class RecoveryController {
         -> KeepDecision?
     {
         try withControlLock(timeout: timeout) {
+            // fault-point: recovery.transaction
             guard let journal = try store.switchJournal() else {
                 if let observed = observation.switchDuty {
                     if case .completed(let release) = store.evidence(for: observed) {
@@ -564,7 +594,7 @@ public final class RecoveryController {
         let stop = SessionStop(generation: generation, reason: firstReason, origin: "recovery", power: sample)
         defer { store.recordStop(stop) }
         logger.notice(
-            "Session ended: \(firstReason.rawValue, privacy: .public); AC \(sample.onAC, privacy: .public), battery \(sample.batteryPercent ?? -1, privacy: .public), thermal \(sample.thermal.rawValue, privacy: .public)"
+            "Recovery observation generation=\(generation, privacy: .public) reason=\(firstReason.rawValue, privacy: .public) AC \(sample.onAC, privacy: .public), battery \(sample.batteryPercent ?? -1, privacy: .public), thermal \(sample.thermal.rawValue, privacy: .public)"
         )
         try restoration.finish(marker)
         observation = .clear

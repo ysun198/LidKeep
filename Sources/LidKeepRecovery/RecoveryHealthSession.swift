@@ -14,45 +14,48 @@ final class RecoveryHealthSession: NSObject, RecoveryHealthProtocol, Sendable {
     private func decodeRenewal(_ data: Data) throws -> RecoveryRenewal {
         guard data.count <= 16_384 else { throw ServiceError("运行许可无效。") }
         let renewal = try JSONDecoder().decode(RecoveryRenewal.self, from: data)
-        try validateWriter(renewal.lease)
+        guard matchesWriter(renewal.lease) else {
+            throw ServiceError("运行许可与连接进程不符。")
+        }
         return renewal
     }
 
-    private func validateWriter(_ lease: EngineLease) throws {
-        guard lease.engine.pid == enginePID, SystemIdentity.isWellFormed(lease.engine) else {
-            throw ServiceError("运行许可与连接进程不符。")
-        }
+    private func matchesWriter(_ lease: EngineLease) -> Bool {
+        lease.engine.pid == enginePID && SystemIdentity.isWellFormed(lease.engine)
     }
 
     func arm(
         _ data: Data, requestedAt: TimeInterval, withReply reply: @escaping @Sendable (Bool, Bool, String) -> Void
     ) {
-        ServiceActor.enqueue {
-            do {
-                let now = ProcessInfo.processInfo.systemUptime
-                guard self.runtime.permitsHealthRequest(issuedAt: requestedAt),
-                    data.count <= 16_384, self.runtime.checkControlAccess() == .available
-                else {
-                    reply(false, false, self.controller.instanceID)
-                    return
+        ServiceActor.enqueue { [self] in
+            guard data.count <= 16_384, runtime.permitsHealthRequest(issuedAt: requestedAt),
+                let admission = try? JSONDecoder().decode(RecoveryAdmission.self, from: data),
+                matchesWriter(admission.lease)
+            else { return reply(false, false, controller.instanceID) }
+            let submitted = runtime.verify(.admission, issuedAt: requestedAt) { [self] identity in
+                guard let identity, runtime.permitsHealthRequest(issuedAt: requestedAt),
+                    runtime.checkControlAccess(identity) == .available
+                else { return reply(false, false, controller.instanceID) }
+                do {
+                    let permitsWrite = try controller.authorize(
+                        admission, now: ProcessInfo.processInfo.systemUptime, consoleUID: identity.console,
+                        while: { self.runtime.permitsHealthRequest(issuedAt: requestedAt) })
+                    runtime.accessReader.didAuthorize()
+                    guard runtime.permitsHealthRequest(issuedAt: requestedAt) else {
+                        throw ServiceError("运行许可已失效。")
+                    }
+                    runtime.changed()  // Arm the deadline before acknowledging.
+                    // fault-point: recovery.before-reply
+                    reply(true, permitsWrite, self.controller.instanceID)
+                    // fault-point: recovery.approved
+                    runtime.scheduleSynchronization(after: 0.2)
+                } catch {
+                    runtime.changed()
+                    reply(false, false, controller.instanceID)
+                    runtime.scheduleSynchronization(after: 0.1)
                 }
-                let admission = try JSONDecoder().decode(RecoveryAdmission.self, from: data)
-                try self.validateWriter(admission.lease)
-                let permitsWrite = try self.controller.authorize(
-                    admission, now: now, consoleUID: SystemIdentity.consoleUID(),
-                    while: { self.runtime.permitsHealthRequest(issuedAt: requestedAt) })
-                guard self.runtime.permitsHealthRequest(issuedAt: requestedAt) else {
-                    throw ServiceError("运行许可已失效。")
-                }
-                self.runtime.changed()  // Arm the deadline before acknowledging.
-                reply(true, permitsWrite, self.controller.instanceID)
-                // Validate the applied state once Engine has released its lock.
-                self.runtime.scheduleSynchronization(after: 0.2)
-            } catch {
-                self.runtime.changed()
-                reply(false, false, self.controller.instanceID)
-                self.runtime.scheduleSynchronization(after: 0.1)
             }
+            if !submitted { reply(false, false, controller.instanceID) }
         }
     }
 
@@ -72,8 +75,9 @@ final class RecoveryHealthSession: NSObject, RecoveryHealthProtocol, Sendable {
                 reply(
                     accepted ? runtime.bootID : "", revoked?.generation, revoked?.reason.rawValue,
                     controller.instanceID, allowed)
+                // fault-point: recovery.replied
                 let completed = ContinuousTime.now()
-                if !accepted || !allowed || completed - requestedAt >= 0.25 {
+                if !accepted || !allowed || completed - requestedAt >= RenewalCadence.slow {
                     logger.notice(
                         "Probe stage=\(stage, privacy: .public) sent=\(requestedAt, privacy: .public) inbound=\(received - requestedAt, privacy: .public) queue=\(dequeued - received, privacy: .public) verify=\(completed - dequeued, privacy: .public) allowed=\(allowed)"
                     )
@@ -88,15 +92,24 @@ final class RecoveryHealthSession: NSObject, RecoveryHealthProtocol, Sendable {
                 if let revocation = try SessionRevocation.decode(generation: revokedGeneration, reason: revokedReason) {
                     controller.revoke(revocation.generation, reason: revocation.reason)
                 }
-                guard let renewal else {
-                    let access = runtime.checkControlAccess()
-                    guard access != .absent else { return finish("no-desktop", false, false) }
-                    runtime.synchronize()
-                    guard controller.canAuthorize, isCurrent() else { return finish("not-ready", false, false) }
-                    return finish("readiness", true, access == .available)
-                }
-                let submitted = runtime.verifyRenewal { [self] identity in
+                let submittedAt = ContinuousTime.now()
+                let submitted = runtime.verify(renewal == nil ? .admission : .renewal, issuedAt: requestedAt) {
+                    [self] identity in
+                    let ready = ContinuousTime.now()
+                    if ready - dequeued >= RenewalCadence.slow {
+                        logger.notice(
+                            "Access sent=\(requestedAt, privacy: .public) decode=\(submittedAt - dequeued, privacy: .public) checks=\(ready - submittedAt, privacy: .public)"
+                        )
+                    }
+                    guard let identity else { return finish("superseded", false, false) }
                     guard isCurrent() else { return finish("identity-expired", false, false) }
+                    guard let renewal else {
+                        let access = runtime.checkControlAccess(identity)
+                        guard access != .absent else { return finish("no-desktop", false, false) }
+                        runtime.synchronize()
+                        guard controller.canAuthorize, isCurrent() else { return finish("not-ready", false, false) }
+                        return finish("readiness", true, access == .available)
+                    }
                     // A paused or edited contract can overtake the read. Do
                     // not apply its old assertion sample to the replacement.
                     guard controller.activeLease?.authorizes(renewal.lease) == true else {
