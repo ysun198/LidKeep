@@ -6,7 +6,7 @@
 
 You’ll need a MacBook with Apple silicon running macOS 15 or later. The app is in Simplified Chinese. The labels below match the menus on your Mac.
 
-1. [Download 0.34.4 (201)](https://github.com/ysun198/LidKeep/releases/download/installer-0.34.4-201/LidKeep-0.34.4-201-arm64.pkg), open the signed and notarized PKG and approve the installation. It installs LidKeep in Applications along with two background services.
+1. [Download 0.34.5 (202)](https://github.com/ysun198/LidKeep/releases/download/installer-0.34.5-202/LidKeep-0.34.5-202-arm64.pkg), open the signed and notarized PKG and approve the installation. It installs LidKeep in Applications along with two background services.
 2. Settings opens when installation finishes. Under **通用** (General), turn on **合盖运行** (Keep awake). Turn it off to let your Mac sleep normally again.
 
 You can also use the laptop icon in the menu bar. If you can’t see it, open LidKeep from Finder or Spotlight to go straight to Settings. Login and background updates keep Settings closed.
