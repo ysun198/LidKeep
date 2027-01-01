@@ -8,7 +8,6 @@ final class ServiceDeadline {
     private let source = DispatchSource.makeTimerSource(flags: .strict, queue: ServiceActor.queue)
     private let action: @ServiceActor () -> Void
     private(set) var due: DispatchTime?
-    private(set) var deliveryDelay: TimeInterval = 0
 
     init(action: @escaping @ServiceActor () -> Void) {
         self.action = action
@@ -30,7 +29,6 @@ final class ServiceDeadline {
             source.schedule(deadline: due)
             return
         }
-        deliveryDelay = Double(now.uptimeNanoseconds - due.uptimeNanoseconds) / 1e9
         self.due = nil
         action()
     }
@@ -45,16 +43,22 @@ public final class ActivityScheduler {
     private let queue = ServiceActor.queue
     private let sample: @ServiceActor () -> Void
     private let deadline: ServiceDeadline
-    package var deliveryDelay: TimeInterval { deadline.deliveryDelay }
     private var sampling: DispatchSourceTimer?
     private var active = false
+    private var scheduledRefresh = false
 
     public init(sample: @escaping @ServiceActor () -> Void, check: @escaping @ServiceActor () -> Void) {
         self.sample = sample
         deadline = ServiceDeadline(action: check)
     }
 
-    public func update(active: Bool, checkAfter: TimeInterval?, measuredFrom anchor: DispatchTime = .now()) {
+    /// Any service turn can consume a due inspection. Always arm the hard
+    /// deadline before starting it, even if the reader never returns.
+    @discardableResult
+    package func update(
+        active: Bool, checkAfter safety: TimeInterval?, inspectionAfter inspection: TimeInterval? = nil,
+        refreshAfter refresh: TimeInterval? = nil, measuredFrom anchor: DispatchTime = .now()
+    ) -> Bool {
         if self.active != active {
             self.active = active
             sampling?.cancel()
@@ -63,17 +67,23 @@ public final class ActivityScheduler {
                 sampling = repeating(Configuration.powerSanityInterval, leeway: 3, handler: sample)
             }
         }
-        guard let delay = checkAfter, delay.isFinite else {
+        let inspect = active && (inspection ?? .infinity) <= 0 && (safety ?? .infinity) > 0
+        let hard = min(safety ?? .infinity, inspect ? .infinity : inspection ?? .infinity)
+        let delay = min(hard, refresh ?? .infinity)
+        guard delay.isFinite else {
             deadline.schedule(at: nil)
-            return
+            return inspect
         }
         // Descheduling between sampling the clocks and arming the timer
         // consumes the budget instead of shifting the deadline.
-        let next = anchor + max(0.01, delay)
+        let next = anchor + max(Configuration.schedulingResolution, delay)
         // Repeated events must not postpone an already due check by the
         // minimum 10 ms on every turn. A check recomputes the next deadline.
-        if let due = deadline.due, due <= next { return }
-        deadline.schedule(at: next)
+        if inspect || next < (deadline.due ?? .distantFuture) || (scheduledRefresh && delay == hard) {
+            scheduledRefresh = delay < hard
+            deadline.schedule(at: next)
+        }
+        return inspect
     }
 
     private func repeating(

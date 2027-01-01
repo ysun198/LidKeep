@@ -7,20 +7,30 @@ final class EngineSession: NSObject, EngineProtocol, Sendable {
     private let uid: UInt32
     @ServiceActor private var controller: EngineController { runtime.controller }
     private let runtime: EngineRuntime
-    private let observeUpdates: @ServiceActor @Sendable () -> Void
+    private let observeUpdates: @ServiceActor @Sendable (Bool) -> Void
 
-    init(id: String, uid: UInt32, runtime: EngineRuntime, observe: @escaping @ServiceActor @Sendable () -> Void) {
+    init(id: String, uid: UInt32, runtime: EngineRuntime, observe: @escaping @ServiceActor @Sendable (Bool) -> Void) {
         self.id = id
         self.uid = uid
         self.runtime = runtime
         self.observeUpdates = observe
     }
 
-    @ServiceActor private var clientIsCurrent: Bool {
-        runtime.isCurrentClient(id, uid: uid)
+    func observe(lockOnClose: Bool) {
+        ServiceActor.enqueue { [self] in
+            guard runtime.isAttached(id) else { return }
+            observeUpdates(lockOnClose)
+            if !lockOnClose { runtime.disableLock(for: id) }
+        }
     }
 
-    func observe() { ServiceActor.enqueue { if self.clientIsCurrent { self.observeUpdates() } } }
+    func diagnostics(withReply reply: @escaping @Sendable (Data?, String?) -> Void) {
+        guard uid == SystemIdentity.consoleUID() else { return reply(nil, nil) }
+        ServiceActor.enqueue { [self] in
+            guard runtime.isAttached(id), let snapshot = runtime.diagnosticSnapshot() else { return reply(nil, nil) }
+            reply(try? JSONEncoder().encode(snapshot), nil)
+        }
+    }
 
     private func perform(
         _ request: EngineRequest, reply: @escaping @Sendable (Data?, String?) -> Void
@@ -31,17 +41,21 @@ final class EngineSession: NSObject, EngineProtocol, Sendable {
             if self.runtime.observe(request, session: self.id, uid: self.uid, received: received, reply: reply) {
                 return
             }
+            // This fence is checked repeatedly around asynchronous work.
+            // The controller separately verifies the console and installation
+            // on admission and at each privileged commit boundary.
             let isCurrent: @ServiceActor @Sendable () -> Bool = {
-                self.clientIsCurrent && self.runtime.sleepGate.admits(issuedAt: request.issuedAt)
+                self.runtime.isAttached(self.id) && self.runtime.sleepGate.admits(issuedAt: request.issuedAt)
             }
-            self.runtime.prepare(request) { ready in
-                guard ready, isCurrent(), request.isOpen(at: ContinuousTime.now()) else {
+            self.runtime.prepare(request) { admission in
+                guard let admission, isCurrent(), request.isOpen(at: ContinuousTime.now()) else {
                     reply(nil, "操作未完成，请稍后重试。")
                     return
                 }
                 self.controller.execute(
                     request, sessionID: self.id, uid: self.uid, now: ProcessInfo.processInfo.systemUptime,
-                    consoleUID: { SystemIdentity.consoleUID() }, isCurrent: isCurrent
+                    observedEdit: admission.observation, consoleUID: { SystemIdentity.consoleUID() },
+                    isCurrent: isCurrent
                 ) { result in
                     if command == .pause && ManagedServices.usesInstaller {
                         // A paused recovery process must be able to observe App detachment.

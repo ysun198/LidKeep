@@ -16,7 +16,74 @@ private final class EventRecorder {
 
 @MainActor
 final class ServiceActorTests: XCTestCase {
-    func testProofReadsOverlapAndVetoOvertakesBothBlockedReads() {
+    private func installationFixture() throws -> URL {
+        let folder = Harness.directory(for: UUID())
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        // /var and /tmp are symlinks. The workers receive a physical path from proc_pidpath.
+        let path = try XCTUnwrap(realpath(folder.path, nil))
+        defer { free(path) }
+        return URL(fileURLWithFileSystemRepresentation: path, isDirectory: true, relativeTo: nil)
+    }
+
+    func testInstallationChangesRetireOnceEvenWhenTheOriginalLeafSurvives() throws {
+        let fm = FileManager.default
+        let root = try installationFixture()
+        defer { try? fm.removeItem(at: root) }
+        enum Mutation: CaseIterable { case write, replace, remove, bundle, parent, stateParent }
+        for mutation in Mutation.allCases {
+            let folder = root.appendingPathComponent(String(describing: mutation))
+            let bundle = folder.appendingPathComponent("Apps/Fixture.app")
+            let executable = bundle.appendingPathComponent("Contents/MacOS/worker")
+            let state = folder.appendingPathComponent("Library/State")
+            try fm.createDirectory(at: executable.deletingLastPathComponent(), withIntermediateDirectories: true)
+            try fm.createDirectory(at: state, withIntermediateDirectories: true)
+            try Data([1]).write(to: executable)
+            let changed = expectation(description: "Invalidated \(mutation)")
+            changed.assertForOverFulfill = true
+            let queue = DispatchQueue(label: "test.installation")
+            let monitor = try InstallationObserver(
+                bundle: bundle, executable: executable, stateDirectory: state,
+                queue: queue
+            ) { changed.fulfill() }
+            try Data([1]).write(to: state.appendingPathComponent("journal"), options: .atomic)
+            try Data([2]).write(to: folder.appendingPathComponent("sibling"))
+            queue.sync {}
+            XCTAssertTrue(monitor.isValid)
+            XCTAssertTrue(monitor.matchesInstallation)
+            switch mutation {
+            case .write: try Data([3]).write(to: executable)
+            case .replace: try Data([3]).write(to: executable, options: .atomic)
+            case .remove: try fm.removeItem(at: state)
+            case .bundle: try fm.moveItem(at: bundle, to: folder.appendingPathComponent("moved"))
+            case .parent:
+                try fm.moveItem(at: bundle.deletingLastPathComponent(), to: folder.appendingPathComponent("moved"))
+            case .stateParent:
+                try fm.moveItem(at: state.deletingLastPathComponent(), to: folder.appendingPathComponent("moved"))
+            }
+            wait(for: [changed], timeout: 3)
+            XCTAssertFalse(monitor.isValid)
+            XCTAssertFalse(monitor.matchesInstallation)
+            try fm.removeItem(at: folder)
+            queue.sync {}
+        }
+    }
+
+    func testMissingOrLinkedInstallationNeverStartsObserving() throws {
+        let fm = FileManager.default
+        let folder = try installationFixture()
+        defer { try? fm.removeItem(at: folder) }
+        let exe = folder.appendingPathComponent("worker")
+        for linked in [false, true] {
+            if linked { try fm.createSymbolicLink(at: exe, withDestinationURL: folder) }
+            XCTAssertThrowsError(
+                try InstallationObserver(
+                    bundle: folder, executable: exe, stateDirectory: nil,
+                    queue: .global()
+                ) { XCTFail("Never armed") })
+        }
+    }
+
+    func testOnlyAdmissionReadsInstallationAndVetoOvertakesBlockedChecks() {
         for kind in [RecoveryAccessReader.Request.renewal, .admission] {
             let entered = DispatchSemaphore(value: 0)
             let release = DispatchSemaphore(value: 0)
@@ -38,17 +105,20 @@ final class ServiceActorTests: XCTestCase {
                         kind, issuedAt: 123,
                         console: {
                             block()
-                            return nil
+                            return 501
+                        },
+                        installed: {
+                            XCTAssertEqual(kind, .admission)
+                            block()
+                            return true
                         }
                     ) { result in
-                        XCTAssertNotNil(result)
-                        XCTAssertNil(result?.console)
-                        XCTAssertEqual(result?.assertions, .observed([]))
+                        XCTAssertEqual(result, .verified(501))
                         joined.signal()
                     })
                 return reader
             }
-            for _ in 0..<2 { XCTAssertEqual(entered.wait(timeout: .now() + 3), .success) }
+            for _ in 0..<(kind == .admission ? 3 : 2) { XCTAssertEqual(entered.wait(timeout: .now() + 3), .success) }
             ServiceActor.sync {
                 reader.observe { reason in
                     XCTAssertEqual(reason, .conflictingTool)
@@ -57,12 +127,106 @@ final class ServiceActorTests: XCTestCase {
             }
             XCTAssertEqual(veto.wait(timeout: .now() + 3), .success)
             release.signal()
+            if kind == .admission { release.signal() }
             ServiceActor.sync {
-                XCTAssertFalse(reader.verify(kind, console: { 501 }) { _ in XCTFail("Overlapping proof") })
+                XCTAssertFalse(
+                    reader.verify(kind, console: { 501 }, installed: { true }) { _ in XCTFail("Overlapping proof") })
             }
             XCTAssertEqual(joined.wait(timeout: .now()), .timedOut)
             release.signal()
             XCTAssertEqual(joined.wait(timeout: .now() + 3), .success)
+        }
+    }
+
+    func testSteadyHourChecksConsoleAndConflictsWithoutReopeningTheInstallation() {
+        let installations = Atomic<Int>(0)
+        let console = Atomic<Int>(0)
+        let claims = Atomic<Int>(0)
+        let reader = ServiceActor.sync {
+            RecoveryAccessReader { _ in
+                _ = claims.wrappingAdd(1, ordering: .relaxed)
+                return .observed([])
+            }
+        }
+        let completed = DispatchSemaphore(value: 0)
+        for cycle in 0...1800 {
+            let submitted = ServiceActor.sync {
+                reader.verify(
+                    cycle == 0 ? .admission : .renewal,
+                    console: {
+                        _ = console.wrappingAdd(1, ordering: .relaxed)
+                        return 501
+                    },
+                    installed: {
+                        _ = installations.wrappingAdd(1, ordering: .relaxed)
+                        return true
+                    }
+                ) { result in
+                    XCTAssertEqual(result, .verified(501))
+                    completed.signal()
+                }
+            }
+            guard submitted, completed.wait(timeout: .now() + 3) == .success else {
+                return XCTFail("Inspection did not complete")
+            }
+        }
+        XCTAssertEqual(installations.load(ordering: .relaxed), 1)
+        XCTAssertEqual(console.load(ordering: .relaxed), 1801)
+        XCTAssertEqual(claims.load(ordering: .relaxed), 1801)
+    }
+
+    func testEachRefusalFinishesWhileAnUnrelatedReadIsStillBlocked() {
+        enum Refusal: CaseIterable { case missingUser, otherUser, blocked, removed, unavailable, conflict }
+        for request in [RecoveryAccessReader.Request.renewal, .admission] {
+            for refusal in Refusal.allCases {
+                let entered = DispatchSemaphore(value: 0)
+                let resume = DispatchSemaphore(value: 0)
+                let refused = expectation(description: "\(request) \(refusal)")
+                refused.assertForOverFulfill = true
+                let hold: @Sendable () -> Void = {
+                    entered.signal()
+                    XCTAssertEqual(resume.wait(timeout: .now() + 8), .success)
+                }
+                let reader = ServiceActor.sync {
+                    let reader = RecoveryAccessReader { _ in
+                        switch refusal {
+                        case .removed, .missingUser, .otherUser, .blocked:
+                            hold()
+                            return .observed([])
+                        case .unavailable: return .unavailable
+                        case .conflict: return .observed([42])
+                        }
+                    }
+                    XCTAssertTrue(
+                        reader.verify(
+                            request,
+                            console: {
+                                if refusal == .unavailable || refusal == .conflict { hold() }
+                                return refusal == .missingUser ? nil : 501
+                            },
+                            installed: { refusal != .removed },
+                            desktop: { _ in
+                                if refusal == .otherUser || (request == .renewal && refusal == .removed) {
+                                    return .absent
+                                }
+                                return refusal == .blocked ? .blocked : .available
+                            }
+                        ) { result in
+                            switch refusal {
+                            case .missingUser, .otherUser, .removed: XCTAssertEqual(result, .desktopUnavailable)
+                            case .blocked: XCTAssertEqual(result, .desktopBlocked)
+                            case .unavailable: XCTAssertEqual(result, .refused(.unavailable))
+                            case .conflict: XCTAssertEqual(result, .refused(.observed([42])))
+                            }
+                            refused.fulfill()
+                        })
+                    return reader
+                }
+                XCTAssertEqual(entered.wait(timeout: .now() + 3), .success)
+                wait(for: [refused], timeout: 2)
+                resume.signal()
+                withExtendedLifetime(reader) {}
+            }
         }
     }
 
@@ -84,7 +248,7 @@ final class ServiceActorTests: XCTestCase {
                 return .observed([42])
             }
             XCTAssertTrue(
-                reader.verify(.renewal, console: { 501 }) { old in
+                reader.verify(.renewal, console: { 501 }, installed: { true }) { old in
                     XCTAssertNil(old, "A superseded read must not veto the replacement")
                     retired.signal()
                 })
@@ -93,14 +257,15 @@ final class ServiceActorTests: XCTestCase {
         XCTAssertEqual(blocked.wait(timeout: .now() + 10), .success)
         ServiceActor.sync {
             XCTAssertTrue(
-                reader.verify(.admission, console: { 501 }) { admission in
+                reader.verify(.admission, console: { 501 }, installed: { true }) { admission in
                     XCTAssertNotNil(admission)
                     XCTAssertFalse(
-                        reader.verify(.renewal, console: { 501 }) { _ in XCTFail("A read alone cannot replace a grant")
+                        reader.verify(.renewal, console: { 501 }, installed: { true }) { _ in
+                            XCTFail("A read alone cannot replace a grant")
                         })
                     reader.didAuthorize()
-                    let submitted = reader.verify(.renewal, console: { 501 }) { result in
-                        XCTAssertEqual(result?.assertions, .observed([]))
+                    let submitted = reader.verify(.renewal, console: { 501 }, installed: { true }) { result in
+                        XCTAssertEqual(result, .verified(501))
                         renewed.signal()
                     }
                     XCTAssertTrue(submitted, "An old read still occupies the new contract's slot")
@@ -139,9 +304,8 @@ final class ServiceActorTests: XCTestCase {
         XCTAssertEqual(started.wait(timeout: .now() + 10), .success)
         ServiceActor.sync {
             XCTAssertTrue(
-                reader.verify(.renewal, console: { 501 }) { result in
-                    XCTAssertEqual(result?.console, 501)
-                    XCTAssertEqual(result?.assertions, .observed([]))
+                reader.verify(.renewal, console: { 501 }, installed: { true }) { result in
+                    XCTAssertEqual(result, .verified(501))
                     verified.signal()
                 })
         }
@@ -162,13 +326,12 @@ final class ServiceActorTests: XCTestCase {
                     return request != nil ? .observed([]) : .observed([42])
                 }
                 XCTAssertTrue(
-                    reader.verify(kind, issuedAt: 1, console: { nil }) { result in
-                        XCTAssertNotNil(result)
-                        XCTAssertNil(result?.console)
-                        XCTAssertNil(result?.assertions.stopReason)
+                    reader.verify(kind, issuedAt: 1, console: { nil }, installed: { true }) { result in
+                        XCTAssertEqual(result, .desktopUnavailable)
                         done.signal()
                     })
-                XCTAssertFalse(reader.verify(kind, console: { 501 }) { _ in XCTFail("Duplicate proof") })
+                XCTAssertFalse(
+                    reader.verify(kind, console: { 501 }, installed: { true }) { _ in XCTFail("Duplicate proof") })
                 for index in 0..<10_000 {
                     reader.observe { reason in
                         XCTAssertEqual(index, 9_999)
@@ -192,7 +355,9 @@ final class ServiceActorTests: XCTestCase {
             let callbacks = Mutex(0)
             weak var released: PowerChangeObserver?
             try autoreleasepool {
-                let observer = try PowerChangeObserver(queue: queue) { _ in callbacks.withLock { $0 += 1 } }
+                let observer = try PowerChangeObserver(queue: queue, monitorConsole: true) { _ in
+                    callbacks.withLock { $0 += 1 }
+                }
                 released = observer
                 withExtendedLifetime(observer) {
                     queue.suspend()
@@ -236,21 +401,24 @@ final class ServiceActorTests: XCTestCase {
         return Int(count)
     }
 
-    func testCoalescedLidEdgesRetainTheFirstEventAndOnlyAGenuineOpening() throws {
+    func testCoalescedLidEdgesRetainTheFirstEventAndOnlyAGenuineClose() throws {
         let signals = PowerChangeObserver.Signals()
         XCTAssertTrue(signals.receive(at: 97, closed: false))
-        XCTAssertNil(signals.take()?.openedAt)
+        XCTAssertNil(signals.take()?.closedAt)
         XCTAssertTrue(signals.receive(at: 100, closed: true))
         XCTAssertFalse(signals.receive(at: 101, closed: false))
         for _ in 0..<10_000 { XCTAssertFalse(signals.receive(at: 104, closed: false)) }
-        XCTAssertFalse(signals.expired(at: 104.999))
-        XCTAssertTrue(signals.expired(at: 105))
+        XCTAssertEqual(signals.deadline, 105)
         let change = try XCTUnwrap(signals.take())
         XCTAssertEqual(change.first, 100)
-        XCTAssertEqual(change.openedAt, 101)
+        XCTAssertEqual(change.closedAt, 100)
+        XCTAssertTrue(signals.receive(at: 105, closed: true))
+        XCTAssertEqual(signals.take()?.closedAt, 105)
+        XCTAssertTrue(signals.receive(at: 105.1, closed: true))
+        XCTAssertNil(signals.take()?.closedAt)
         XCTAssertNil(signals.take())
         XCTAssertTrue(signals.receive(at: 106, closed: false))
-        XCTAssertNil(signals.take()?.openedAt)
+        XCTAssertNil(signals.take()?.closedAt)
     }
 
     func testPowerExpiryIncludesDelayBeforeActorAndCannotBeClearedByAnOvertakingRead() {
@@ -260,13 +428,17 @@ final class ServiceActorTests: XCTestCase {
                 return PowerSample(onAC: true)
             }
             var vetoes = 0
-            cache.onObservation = { event in
-                XCTAssertNil(event.sample.lidClosed)
+            let now = ContinuousTime.now()
+            cache.onObservation = { _ in XCTFail("An expiry cannot supply an observation") }
+            cache.onExpiration = {
+                XCTAssertEqual(cache.observationDeadline, now, accuracy: 0.00001)
+                XCTAssertNil(cache.cached.lidClosed)
                 vetoes += 1
             }
-            let now = ContinuousTime.now()
+            defer { cache.onExpiration = nil }
             XCTAssertTrue(cache.signals.receive(at: now - 5))
             XCTAssertFalse(cache.signals.receive(at: now))
+            XCTAssertEqual(cache.observationDeadline, now, accuracy: 0.00001)
             XCTAssertNil(cache.cached.lidClosed)
             XCTAssertFalse(cache.accept(PowerSample(onAC: true), sampledAt: now))
             cache.requestUpdate(cache.signals.take())
@@ -462,13 +634,31 @@ final class ServiceActorTests: XCTestCase {
             cache.sleepGate.resume(after: transition)
             XCTAssertFalse(cache.accept(ok, sampledAt: now))
             var reconciled = 0
-            cache.onObservation = { _ in reconciled += 1 }
+            cache.onExpiration = { reconciled += 1 }
             cache.requestUpdate()
-            cache.checkDemand(now: ContinuousTime.now() + Configuration.recoveryTimeout)
+            cache.checkDemand(now: ContinuousTime.now() + Configuration.powerObservationTimeout)
             XCTAssertNil(cache.cached.lidClosed)
             XCTAssertEqual(reconciled, 1)
             cache.checkDemand(now: ContinuousTime.now() + 10)
             XCTAssertEqual(reconciled, 1)
+        }
+    }
+
+    func testTrafficAndTimerConsumeTheSameInspectionWithoutPostponingSafety() {
+        let due = DispatchSemaphore(value: 0)
+        let scheduler = ServiceActor.sync {
+            let scheduler = ActivityScheduler(sample: {}, check: { due.signal() })
+            XCTAssertFalse(scheduler.update(active: true, checkAfter: 2, inspectionAfter: 1))
+            XCTAssertTrue(scheduler.update(active: true, checkAfter: 0.05, inspectionAfter: 0))
+            for _ in 0..<5_000 {
+                XCTAssertFalse(scheduler.update(active: true, checkAfter: 5, inspectionAfter: nil))
+            }
+            return scheduler
+        }
+        XCTAssertEqual(due.wait(timeout: .now() + 2), .success)
+        ServiceActor.sync {
+            XCTAssertFalse(scheduler.update(active: true, checkAfter: 0, inspectionAfter: -1))
+            XCTAssertFalse(scheduler.update(active: false, checkAfter: nil, inspectionAfter: -1))
         }
     }
 
@@ -480,7 +670,7 @@ final class ServiceActorTests: XCTestCase {
             return scheduler
         }
         XCTAssertEqual(fired.wait(timeout: .now() + 2), .success)
-        ServiceActor.sync { scheduler.update(active: false, checkAfter: nil) }
+        ServiceActor.sync { XCTAssertFalse(scheduler.update(active: false, checkAfter: nil)) }
     }
 
     func testSchedulerCannotStarveAnOverdueCheckUnderTraffic() {
@@ -492,7 +682,7 @@ final class ServiceActorTests: XCTestCase {
             return scheduler
         }
         XCTAssertEqual(fired.wait(timeout: .now() + 3), .success)
-        ServiceActor.sync { scheduler.update(active: false, checkAfter: nil) }
+        ServiceActor.sync { XCTAssertFalse(scheduler.update(active: false, checkAfter: nil)) }
     }
 
     func testLivenessUsesCachedTelemetryWhileAdmissionRefreshesPowerAndReadsBackControl() throws {
@@ -590,7 +780,6 @@ final class ServiceActorTests: XCTestCase {
             timer.wake(at: start)
             XCTAssertEqual(timer.due, start + 10)
             timer.wake(at: start + 10.375)
-            XCTAssertEqual(timer.deliveryDelay, 0.375, accuracy: 1e-6)
             XCTAssertEqual(calls, 5_001)
         }
     }

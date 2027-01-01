@@ -32,6 +32,8 @@ extension EngineController {
 }
 
 final class FakePower: KeepAwakeApplying {
+    var observationDeadline: TimeInterval = .infinity
+    var queuedClose: TimeInterval?
     var value = PowerSample(onAC: true, batteryPercent: 80)
     var lidOverride = false
     var mutations: [Bool] = []
@@ -53,6 +55,10 @@ final class FakePower: KeepAwakeApplying {
     func refreshSample() -> PowerSample {
         onRefresh?()
         return sample()
+    }
+    var onObserve: (@ServiceActor (TimeInterval, @escaping @ServiceActor @Sendable (Bool?) -> Void) -> Void)?
+    func observeSleepSetting(after delay: TimeInterval, _ reply: @escaping @ServiceActor @Sendable (Bool?) -> Void) {
+        if let onObserve { onObserve(delay, reply) } else { reply(value.sleepDisabled) }
     }
     func enableKeepAwake(beforeWrite: () throws -> Void) throws {
         try beforeEnable?()
@@ -90,16 +96,19 @@ final class FakePower: KeepAwakeApplying {
 final class FakeSessionGuard: SessionGuarding {
     var isRunning = true
     var failRenew = false
+    var beforeRenew: (@ServiceActor (SessionProtection.Deadlines) -> Void)?
     var failDisarm = false
     var beforeReady: (@ServiceActor () throws -> Void)?
     var deliverReady: (@ServiceActor (@escaping @ServiceActor @Sendable (Result<Void, Error>) -> Void) -> Void)?
-    var renewals: [TimeInterval] = []
+    private(set) var renewals: [SessionProtection.Deadlines] = []
+    var lastGrant: SessionProtection.Deadlines? { renewals.last }
     func confirmReady(_ completion: @escaping @ServiceActor @Sendable (Result<Void, Error>) -> Void) {
         if let deliverReady { deliverReady(completion) } else { completion(Result { try beforeReady?() }) }
     }
     func renew(_ deadlines: SessionProtection.Deadlines, request: TimeInterval?) throws {
         if failRenew { throw ServiceError("simulated guardian renewal failure") }
-        renewals.append(deadlines.restoreBy)
+        beforeRenew?(deadlines)
+        renewals.append(deadlines)
     }
     var beforeDisarm: (@ServiceActor () throws -> Void)?
     func disarm() throws {
@@ -116,6 +125,14 @@ final class TestRecoveryHealth {
     var awaitReadiness: ((@escaping @ServiceActor (Bool) -> Void) -> Void)?
     var beforeArm: (() -> Void)?
     var deliverArm: ((RecoveryAdmission, @escaping EngineController.AuthorizationReply) -> Void)?
+
+    /// Countdown tests advance continuous time independently of awake uptime.
+    /// Simulate ongoing power coverage without changing the identity proof.
+    func confirmPower(at time: TimeInterval) throws {
+        var current = try XCTUnwrap(pulse)
+        current.power = PowerWindow(deadline: time + Configuration.powerObservationTimeout)
+        pulse = current
+    }
 }
 
 @ServiceActor
@@ -234,7 +251,8 @@ final class Harness {
         health.pulse = RecoveryPulse(
             bootID: "boot-A", uptime: clock?() ?? time, desktopAllowsControl: true,
             revocation: recovery.revocation,
-            instanceID: recovery.instanceID)
+            instanceID: recovery.instanceID,
+            powerDeadline: (continuousClock?() ?? clock?() ?? time) + Configuration.powerObservationTimeout)
     }
     @discardableResult func enable(_ mode: KeepMode = .automatic, at time: Double = 100, minutes: Int = 30) throws
         -> EngineSnapshot

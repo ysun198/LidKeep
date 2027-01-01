@@ -9,7 +9,7 @@ public final class VerifiedListener: NSObject, NSXPCListenerDelegate {
         public let uid: UInt32
         public let pid: Int32
     }
-    public typealias Factory = @ServiceActor (Peer, @escaping @ServiceActor @Sendable () -> Void) -> AnyObject
+    public typealias Factory = @ServiceActor (Peer, @escaping @ServiceActor @Sendable (Bool) -> Void) -> AnyObject
     private let interface: NSXPCInterface
     private let factory: Factory
     private let ended: @ServiceActor (String) -> Void
@@ -23,7 +23,7 @@ public final class VerifiedListener: NSObject, NSXPCListenerDelegate {
         let lifetime: PeerLifetime
     }
     private var connections: [String: Connection] = [:]
-    private var observers: Set<String> = []
+    private var observers: [String: Bool] = [:]
     private let events: NSXPCInterface?
     private let listener: NSXPCListener
 
@@ -52,15 +52,29 @@ public final class VerifiedListener: NSObject, NSXPCListenerDelegate {
         connections[session]?.lifetime.connected.load(ordering: .acquiring) == true
     }
 
-    public func observe(_ session: String) {
-        if isConnected(session) { observers.insert(session) }
+    private func observe(_ session: String, lockOnClose: Bool) {
+        if isConnected(session) { observers[session] = lockOnClose }
+    }
+
+    package func requiresLock(_ session: String) -> Bool { observers[session] == true }
+
+    package func ownerEvents(_ session: String) -> EngineEventsProtocol? {
+        guard isConnected(session), requiresLock(session) else { return nil }
+        return connections[session]?.peer.remoteObjectProxyWithErrorHandler({ @Sendable _ in }) as? EngineEventsProtocol
     }
 
     package func publish(_ data: Data, consoleUID: UInt32?) {
-        let targets = observers.compactMap { isConnected($0) ? connections[$0]?.peer : nil }
+        let targets = observers.keys.compactMap { isConnected($0) ? connections[$0]?.peer : nil }
         for target in targets where !consoleOnly || target.effectiveUserIdentifier == consoleUID {
             (target.remoteObjectProxyWithErrorHandler({ @Sendable _ in }) as? EngineEventsProtocol)?.updated(data)
         }
+    }
+
+    /// A stream is private to the authenticated Engine connection that armed it.
+    package func recoveryEvents(for session: String) -> RecoveryEventsProtocol? {
+        guard isConnected(session) else { return nil }
+        return connections[session]?.peer.remoteObjectProxyWithErrorHandler({ @Sendable _ in })
+            as? RecoveryEventsProtocol
     }
 
     public nonisolated func listener(_ listener: NSXPCListener, shouldAcceptNewConnection connection: NSXPCConnection)
@@ -84,13 +98,13 @@ public final class VerifiedListener: NSObject, NSXPCListenerDelegate {
         connection.exportedInterface = interface
         connection.exportedObject = factory(
             Peer(sessionID: session, uid: uid, pid: connection.processIdentifier),
-            { [weak self] in self?.observe(session) })
+            { [weak self] in self?.observe(session, lockOnClose: $0) })
         connection.remoteObjectInterface = events
         connection.invalidationHandler = { @Sendable [weak self] in
             guard lifetime.connected.exchange(false, ordering: .acquiringAndReleasing), let self else { return }
             ServiceActor.enqueue {
                 self.connections.removeValue(forKey: session)
-                self.observers.remove(session)
+                self.observers.removeValue(forKey: session)
                 self.ended(session)
             }
         }

@@ -79,6 +79,7 @@ final class AppState: ObservableObject {
         interruptions =
             defaults.data(forKey: InterruptionHistory.preferenceKey)
             .flatMap { try? JSONDecoder().decode(InterruptionHistory.self, from: $0) } ?? InterruptionHistory()
+        client.lockOnClose = lockOnClose
         client.onSnapshot = { [weak self] value in
             guard let self, !self.stopping else { return }
             if self.accept(value, via: .push) { self.scheduleHeartbeat() }
@@ -117,6 +118,9 @@ final class AppState: ObservableObject {
         lidLock?.onResult = nil
         lidLock?.synchronize(session: nil, reportedClosed: nil)
         lidLock = controller
+        client.onConfirmLock = { [weak controller] link, session, deadline in
+            await controller?.confirmLock(on: link, session: session, before: deadline) == true
+        }
         client.onControl = { [weak controller] link, snapshot in controller?.receive(snapshot, on: link) }
         if controller == nil {
             lidLockUnavailable = "无法监听合盖，请重新打开 LidKeep"
@@ -139,6 +143,7 @@ final class AppState: ObservableObject {
     func setLockOnClose(_ enabled: Bool) {
         guard enabled != lockOnClose else { return }
         lockOnClose = enabled
+        client.lockOnClose = enabled
         defaults.set(enabled, forKey: Self.lockPreference)
         lidLockResult = nil
         synchronizeLidLock()

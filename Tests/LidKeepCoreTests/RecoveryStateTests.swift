@@ -26,9 +26,9 @@ final class RecoveryStateTests: XCTestCase {
             try h.store.withLock { try h.store.commitEdit(different) }
             XCTAssertThrowsError(try h.recovery.authorize(sameSettings, now: 101, consoleUID: h.uid))
             XCTAssertTrue(try h.recovery.authorize(roundTrip, now: 101, consoleUID: h.uid))
-            for lease in [proposal, active] {
-                XCTAssertThrowsError(try h.recovery.receiveHeartbeat(lease, now: 101, consoleUID: h.uid))
-            }
+            XCTAssertThrowsError(try h.recovery.receiveHeartbeat(proposal, now: 101, consoleUID: h.uid))
+            try h.recovery.receiveHeartbeat(active, now: 101, consoleUID: h.uid)
+            XCTAssertEqual(h.recovery.activeLease, active)
             XCTAssertThrowsError(try h.recovery.authorize(request, now: 101, consoleUID: h.uid))
             try h.store.withLock { try h.store.commitEdit(edit) }
             try h.recovery.receiveHeartbeat(proposal, now: 101, consoleUID: h.uid)
@@ -37,6 +37,27 @@ final class RecoveryStateTests: XCTestCase {
             XCTAssertNil(try h.recovery.sweep(now: 101, consoleUID: h.uid))
             XCTAssertEqual(h.power.mutations, [true])
             _ = try h.engine.pause(sessionID: nil, now: 102)
+        }
+    }
+
+    func testProgressCrossingCommitCanOnlyAdvanceTheCommittedPolicy() throws {
+        try ServiceActor.sync {
+            let h = try Harness()
+            try h.enable(.timed, minutes: 1)
+            var oldStream = try XCTUnwrap(h.engine.activeLease)
+            var proposal = oldStream
+            proposal.timing = .unlimited
+            let request = try h.admission(for: proposal, at: 101)
+            XCTAssertTrue(try h.recovery.authorize(request, now: 101, consoleUID: h.uid))
+            oldStream.enginePulse = 102
+            try h.recovery.receiveProgress(oldStream, now: 102, consoleUID: h.uid) { true }
+            XCTAssertEqual(h.recovery.activeLease, oldStream)
+            try h.store.withLock { try h.store.commitEdit(XCTUnwrap(request.editID)) }
+            oldStream.enginePulse = 103
+            try h.recovery.receiveProgress(oldStream, now: 103, consoleUID: h.uid) { true }
+            XCTAssertEqual(h.recovery.activeLease?.timing, .unlimited)
+            XCTAssertEqual(h.recovery.activeLease?.enginePulse, 103)
+            _ = try h.engine.pause(sessionID: nil, now: 103)
         }
     }
 
@@ -168,6 +189,7 @@ final class RecoveryStateTests: XCTestCase {
                     .start(options), sessionID: "app-A", uid: h.uid, now: 100, consoleUID: h.uid)
                 let generation = try XCTUnwrap(initial.sessionGeneration)
                 elapsed = 159
+                try h.health.confirmPower(at: elapsed)
                 var inspected = false
                 h.guardians.onReady = { [unowned h] in
                     XCTAssertNil(try h.recovery.sweep(now: 101, consoleUID: h.uid))
@@ -546,7 +568,10 @@ final class RecoveryStateTests: XCTestCase {
             var edited = original
             edited.timing = try XCTUnwrap(SessionTiming(minutes: 60, startingAt: 100))
             edited.battery = BatteryPolicy(allowsBattery: true)
-            try h.arm(edited, at: 100)
+            let request = try h.admission(for: edited, at: 100)
+            _ = try h.recovery.authorize(request, now: 100, consoleUID: h.uid)
+            XCTAssertEqual(h.recovery.activeLease, original)
+            try h.store.withLock { try h.store.commitEdit(XCTUnwrap(request.editID)) }
             XCTAssertEqual(h.recovery.activeLease, edited)
         }
     }
@@ -604,6 +629,42 @@ final class RecoveryStateTests: XCTestCase {
                 XCTAssertEqual(stopped, [getpid()])
                 XCTAssertFalse(h.power.lidOverride)
                 XCTAssertNil(try h.owned())
+            }
+        }
+    }
+
+    func testBusyHandbackOnlyLosesItsWriterAtHeartbeatExpiry() throws {
+        try ServiceActor.sync {
+            for confirmed in [false, true] {
+                var now = 100.0
+                var stopped = [Int32]()
+                var fd: Int32 = -1
+                let h = try Harness(
+                    clock: { now },
+                    stopWriter: { writer in
+                        stopped.append(writer.pid)
+                        XCTAssertEqual(flock(fd, LOCK_UN), 0)
+                    })
+                try h.enable()
+                let lease = try XCTUnwrap(h.engine.activeLease)
+                let duty = try XCTUnwrap(h.store.switchDuty())
+                h.recovery.revoke(lease.generation, reason: .paused)
+                fd = open(h.folder.appendingPathComponent("state.lock").path, O_RDWR | O_CLOEXEC)
+                defer { close(fd) }
+                XCTAssertEqual(flock(fd, LOCK_EX | LOCK_NB), 0)
+                try h.power.restoreSleep()
+                XCTAssertTrue(h.store.noteReturnSubmission(duty, release: .ended, at: now))
+                if confirmed { h.store.recordSwitchReturn(duty) }
+                now = lease.enginePulse + Configuration.engineTimeout - 0.01
+                XCTAssertThrowsError(try h.recovery.sweep(now: now, consoleUID: h.uid))
+                XCTAssertThrowsError(try h.recovery.restoreOwnedSetting(reason: .systemSleep))
+                XCTAssertTrue(stopped.isEmpty)
+                now = lease.enginePulse + Configuration.engineTimeout
+                try h.recovery.sweep(now: now, consoleUID: h.uid)
+                XCTAssertEqual(stopped, [lease.engine.pid])
+                XCTAssertNil(try h.owned())
+                XCTAssertEqual(h.power.mutations, [true, false])
+                XCTAssertEqual(h.power.sleepRequests, 1)
             }
         }
     }

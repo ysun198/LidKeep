@@ -4,10 +4,55 @@ import LidKeepCore
 /// Anyone responsible for this activation may return its power setting. Only
 /// the transaction owner can release the journal or decide to wait for AC.
 @ServiceActor
-struct SleepRestoration {
+package struct SleepRestoration {
     let store: RootStore
     let power: any SleepRestoring
     let bootID: String
+    var clock: () -> TimeInterval = ContinuousTime.now
+
+    /// One bounded observation per transaction. The caller schedules the
+    /// next pass after unlocking. A pending return never releases the journal.
+    package struct Pending: LocalizedError {
+        let duty: RootStore.SwitchDuty
+        package let delay: TimeInterval
+        package var errorDescription: String? { "正在恢复休眠。" }
+    }
+
+    private func returnSwitch(
+        _ duty: RootStore.SwitchDuty, stage: RootStore.SwitchJournal.Stage, release: RootStore.Release
+    ) throws -> Bool? {
+        if stage == .switchReturned || store.switchReturned(for: duty) { return power.readSleepDisabled() }
+
+        // Even a false reading cannot withdraw a submitted preference. Once
+        // withdrawn, observe before attempting any further write.
+        if case .returning(let previous, let submitted) = stage {
+            let observed = power.readSleepDisabled()
+            let age = clock() - submitted
+            if previous == .waitingForAC && release == .ended {
+                _ = store.noteReturnSubmission(duty, release: .ended, at: submitted)
+            }
+            if observed == false {
+                store.recordSwitchReturn(duty)
+                return false
+            }
+            if age >= 0, age < Configuration.recoveryRetryInterval {
+                throw Pending(duty: duty, delay: GlobalSleepSetting.retryDelay(age: age))
+            }
+            if observed == nil { throw Pending(duty: duty, delay: Configuration.recoveryRetryInterval) }
+        }
+
+        try power.restoreSleep()
+        // Publish the irreversible submission before the first potentially
+        // blocking read. Neither a submission nor a lone false is a receipt.
+        let shared = store.noteReturnSubmission(duty, release: release, at: clock())
+        // fault-point: setting.return-submitted
+        guard power.readSleepDisabled() == false else {
+            let delay = shared ? GlobalSleepSetting.retryDelay(age: 0) : Configuration.recoveryRetryInterval
+            throw Pending(duty: duty, delay: delay)
+        }
+        store.recordSwitchReturn(duty)
+        return false
+    }
 
     func restorePower(for duty: RootStore.SwitchDuty) throws {
         try reconcile(duty: duty, release: nil)
@@ -42,11 +87,8 @@ struct SleepRestoration {
         // A live participant can outlast a missing journal. At least guard
         // its own recovery call across a sleep in that case or on old formats.
         let interval = original?.awakeInterval ?? AwakeInterval.capture()
-        if original?.stage != .switchReturned && !store.switchReturned(for: obligation) {
-            try power.restoreSleep()
-            store.recordSwitchReturn(obligation)
-        }
-        let disabled = power.readSleepDisabled()
+        let stage = original?.stage ?? store.progress(for: obligation)
+        let disabled = try returnSwitch(obligation, stage: stage, release: release ?? .ended)
 
         // Handing back a persistent setting is mandatory across boots. An
         // explicit sleep request only belongs to the original awake interval.

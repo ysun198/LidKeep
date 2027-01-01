@@ -11,7 +11,7 @@ struct PowerDemand {
 
     private(set) var since: TimeInterval
     private var open: Batch?
-    var expires: TimeInterval { since + Configuration.recoveryTimeout }
+    var expires: TimeInterval { since + Configuration.powerObservationTimeout }
 
     init(since: TimeInterval) { self.since = since }
 
@@ -75,6 +75,7 @@ public final class PowerSnapshotCache: KeepAwakeApplying {
     private nonisolated let read: @Sendable () -> PowerSample
     private nonisolated let store: RootStore?
     package var onObservation: (@ServiceActor (PowerObservation) -> Void)?
+    package var onExpiration: (@ServiceActor () -> Void)?
     private var pending: PowerDemand?
     private var inFlight: [TimeInterval] = []  // At most one issue time per event lane.
     private var lastSampleAt: TimeInterval = 0
@@ -85,7 +86,8 @@ public final class PowerSnapshotCache: KeepAwakeApplying {
     package func newerObservation(than start: TimeInterval) -> PowerObservation? {
         guard let latest = lastObservation, latest.started > start, latest.started == lastSampleAt,
             sleepGate.admits(issuedAt: latest.started), sample().lidClosed != nil,
-            LeaseRules.isFresh(latest.started, now: ContinuousTime.now(), timeout: Configuration.recoveryTimeout)
+            LeaseRules.isFresh(
+                latest.started, now: ContinuousTime.now(), timeout: Configuration.powerObservationTimeout)
         else { return nil }
         return latest
     }
@@ -105,19 +107,24 @@ public final class PowerSnapshotCache: KeepAwakeApplying {
     /// A user command gets an independent read. A late or untrusted result
     /// cannot admit a write, even when the request itself is still open.
     package func preflight(
-        on lane: ServiceReadLane? = nil, completion: @escaping @ServiceActor @Sendable (Bool) -> Void
+        on lane: ServiceReadLane? = nil, verify: @escaping @Sendable () -> Bool = { true },
+        completion: @escaping @ServiceActor @Sendable (PowerObservation?) -> Void
     ) {
-        let submitted = (lane ?? admissions).submit(prepareRead()) { [self] sample in
-            let accepted = accept(sample)
-            completion(accepted || (sample.started < lastSampleAt && cached.lidClosed != nil))
+        let read = prepareRead()
+        let inspect: @Sendable () -> (PowerObservation, Bool) = { (read(), verify()) }
+        let submitted = (lane ?? admissions).submit(inspect) { [self] event, verified in
+            observedControl()
+            let latest = accept(event) ? event : newerObservation(than: event.started)
+            completion(verified ? latest : nil)
         }
-        if !submitted { completion(false) }
+        if !submitted { completion(nil) }
     }
 
     /// A queued read is charged from submission, including dispatch delay.
     package func prepareRead() -> @Sendable () -> PowerObservation {
         let started = ContinuousTime.now()
         let batch = pending?.beginRead()
+        // fault-point: telemetry.preparing
         return { [read, store] in
             let sample = read()
             // fault-point: telemetry.inspection
@@ -168,9 +175,11 @@ public final class PowerSnapshotCache: KeepAwakeApplying {
             diagnostics.expirations &+= 1
             current.lidClosed = nil
             lastSampleAt = now
-            self.pending = nil
             alarm.schedule(at: nil)
-            onObservation?(PowerObservation(started: now, sample: current, consoleUID: nil, control: .unsettled))
+            // Let both runtimes evaluate the original deadline. A timeout
+            // has neither a console identity nor a new power sample.
+            onExpiration?()
+            self.pending = nil
             return
         }
         let retry = pending.since + Configuration.recoveryRequestTimeout
@@ -206,9 +215,8 @@ public final class PowerSnapshotCache: KeepAwakeApplying {
     /// result cannot undo a newer veto or cross an awake interval.
     private func storeSample(_ value: PowerSample, sampledAt: TimeInterval, batch: PowerDemand.Batch? = nil) -> Bool {
         let now = ContinuousTime.now()
-        guard sampledAt >= lastSampleAt, sleepGate.admits(issuedAt: sampledAt), !signals.expired(at: now),
-            pending.map({ now < $0.expires }) ?? true,
-            LeaseRules.isFresh(sampledAt, now: now, timeout: Configuration.recoveryTimeout)
+        guard sampledAt >= lastSampleAt, sleepGate.admits(issuedAt: sampledAt), now < observationDeadline,
+            LeaseRules.isFresh(sampledAt, now: now, timeout: Configuration.powerObservationTimeout)
         else { return false }
         lastSampleAt = sampledAt
         current = value
@@ -226,11 +234,15 @@ public final class PowerSnapshotCache: KeepAwakeApplying {
     }
 
     package func observedControl() { controlReadCount &+= 1 }
+    /// Covers both native signals still queued for delivery and active reads.
+    var queuedClose: TimeInterval? { signals.queuedClose }
+    package var observationDeadline: TimeInterval { min(pending?.expires ?? .infinity, signals.deadline) }
+
     package var cached: PowerSample { sample() }
     func sample() -> PowerSample {
         var value = current
         let now = ContinuousTime.now()
-        if now >= (pending?.expires ?? .infinity) || signals.expired(at: now) { value.lidClosed = nil }
+        if now >= observationDeadline { value.lidClosed = nil }
         return value
     }
     func allowsControl(since interval: AwakeInterval?) -> Bool {
@@ -243,6 +255,10 @@ public final class PowerSnapshotCache: KeepAwakeApplying {
     }
     func enableKeepAwake(beforeWrite: () throws -> Void) throws {
         try source.enableKeepAwake(beforeWrite: beforeWrite)
+    }
+    func observeSleepSetting(after delay: TimeInterval, _ reply: @escaping @ServiceActor @Sendable (Bool?) -> Void) {
+        controlReadCount &+= 1
+        source.observeSleepSetting(after: delay, reply)
     }
     func restoreSleep() throws { try source.restoreSleep() }
     func prepareLidSleep() throws -> PreparedLidSleep? { try source.prepareLidSleep() }

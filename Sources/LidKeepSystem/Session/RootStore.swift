@@ -40,7 +40,30 @@ public final class RootStore {
         let activationID: UUID?
     }
     struct SwitchJournal {
-        enum Stage { case reserved, writePending, switchReturned }
+        enum Stage: Equatable {
+            case reserved, writePending, applied
+            case returning(Release, at: TimeInterval)
+            case switchReturned
+
+            var ownsSetting: Bool {
+                switch self {
+                case .reserved, .switchReturned: false
+                case .writePending, .applied, .returning: true
+                }
+            }
+
+            /// An outstanding handback is irreversible. Only an explicit AC
+            /// release may retain the session. A newer veto always wins.
+            func resolving(_ policy: KeepDecision, disabled: Bool?) -> KeepDecision {
+                guard !policy.endsSession else { return policy }
+                switch self {
+                case .reserved, .writePending: return policy
+                case .applied: return policy.checkingOverride(disabled)
+                case .returning(.waitingForAC, _): return .waitForAC
+                case .returning(.ended, _), .switchReturned: return .end(.waiting)
+                }
+            }
+        }
         let duty: SwitchDuty
         let stage: Stage
         let deadline: ControlDeadline?
@@ -58,20 +81,29 @@ public final class RootStore {
         case absent
         case reserved(SwitchJournal)
         case possibleWrite(SwitchJournal)
-        case switchReturned(SwitchJournal)
+        case handingBack(SwitchJournal)
         case completed(Release)
         case unknown(SwitchJournal?, Error?)
 
+        /// A submitted withdrawal cannot enable again, even if the system
+        /// observation and the lid decision are both outstanding.
+        var requiresWriterFence: Bool {
+            switch self {
+            case .completed, .handingBack: false
+            case .reserved, .possibleWrite, .unknown, .absent: true
+            }
+        }
+
         var requiresRestoration: Bool {
             switch self {
-            case .possibleWrite, .switchReturned, .unknown: true
+            case .possibleWrite, .handingBack, .unknown: true
             case .absent, .reserved, .completed: false
             }
         }
 
         var journal: SwitchJournal? {
             switch self {
-            case .reserved(let record), .possibleWrite(let record), .switchReturned(let record): record
+            case .reserved(let record), .possibleWrite(let record), .handingBack(let record): record
             case .unknown(let record, _): record
             case .absent, .completed: nil
             }
@@ -151,7 +183,7 @@ public final class RootStore {
         var acquired: TimeInterval?
         defer {
             let finished = ContinuousTime.now()
-            if finished - started >= RenewalCadence.slow {
+            if finished - started >= Configuration.slowOperation {
                 let locked = acquired ?? finished
                 log.notice(
                     "Slow transaction wait=\(locked - started, privacy: .public) hold=\(finished - locked, privacy: .public)"
@@ -200,6 +232,56 @@ public final class RootStore {
         guard uuid_is_null(&bytes) == 0 else { return false }
         let count = withUnsafeMutableBytes(of: &bytes) { pread(controlFD, $0.baseAddress, $0.count, 0) }
         return count == MemoryLayout<uuid_t>.size && UUID(uuid: bytes) == id
+    }
+
+    /// One volatile slot after the legacy receipts. A partial, stale or
+    /// missing value leaves the full durable write obligation in force.
+    /// No progress value can discharge it or grant a new session.
+    private enum Progress: UInt8 {
+        case applied = 1
+        case waiting, ended
+
+        static let offset = StopEvidence.watchdog.offset + off_t(MemoryLayout<uuid_t>.size)
+        static let size = 1 + MemoryLayout<TimeInterval>.size + SHA256.Digest.byteCount
+
+        func receipt(for duty: SwitchDuty, at time: TimeInterval) -> Data {
+            var data = Data([rawValue])
+            withUnsafeBytes(of: time) { data.append(contentsOf: $0) }
+            var digest = SHA256()
+            digest.update(data: data)
+            digest.update(data: Data(duty.generation.utf8))
+            if let id = duty.activationID { withUnsafeBytes(of: id.uuid) { digest.update(bufferPointer: $0) } }
+            data.append(contentsOf: digest.finalize())
+            return data
+        }
+    }
+
+    private func recordProgress(_ progress: Progress, for duty: SwitchDuty, at time: TimeInterval) -> Bool {
+        guard duty.activationID != nil else { return false }
+        let receipt = progress.receipt(for: duty, at: time)
+        return receipt.withUnsafeBytes { pwrite(controlFD, $0.baseAddress, $0.count, Progress.offset) == $0.count }
+    }
+
+    func confirmActivation(_ duty: SwitchDuty) throws {
+        guard inTransaction, recordProgress(.applied, for: duty, at: 0) else { throw failure("确认休眠设置") }
+    }
+
+    func noteReturnSubmission(_ duty: SwitchDuty, release: Release, at now: TimeInterval) -> Bool {
+        recordProgress(release == .waitingForAC ? .waiting : .ended, for: duty, at: now)
+    }
+
+    nonisolated func progress(for duty: SwitchDuty) -> SwitchJournal.Stage {
+        guard duty.activationID != nil else { return .writePending }
+        var bytes = Data(count: Progress.size)
+        let count = bytes.withUnsafeMutableBytes { pread(controlFD, $0.baseAddress, $0.count, Progress.offset) }
+        guard count == bytes.count, let progress = Progress(rawValue: bytes[0]) else { return .writePending }
+        let time = bytes.withUnsafeBytes { $0.loadUnaligned(fromByteOffset: 1, as: TimeInterval.self) }
+        guard time.isFinite, time >= 0, progress.receipt(for: duty, at: time) == bytes else { return .writePending }
+        switch progress {
+        case .applied: return .applied
+        case .waiting: return .returning(.waitingForAC, at: time)
+        case .ended: return .returning(.ended, at: time)
+        }
     }
 
     /// The watchdog keeps this descriptor until its last possible restoration write.
@@ -335,7 +417,7 @@ public final class RootStore {
         guard matches(controlFD, transactionLock), isCurrentDirectory else { return .unsettled }
         do {
             guard let journal = try readJournal(local: [:]) else { return .clear }
-            return journal.stage == .writePending ? .owned(journal.duty) : .unsettled
+            return journal.stage == .applied ? .owned(journal.duty) : .unsettled
         } catch { return .unsettled }
     }
 
@@ -352,7 +434,7 @@ public final class RootStore {
                 let returned = PowerFact.allCases.contains {
                     local[$0] == duty || recordedOnDisk($0, for: duty, journal: fd)
                 }
-                stage = returned ? .switchReturned : .writePending
+                stage = returned ? .switchReturned : progress(for: duty)
             }
             return SwitchJournal(
                 duty: duty, stage: stage, deadline: record?.deadline,
@@ -515,8 +597,8 @@ public final class RootStore {
             guard journal.writer != nil else { return .unknown(journal, nil) }
             switch journal.stage {
             case .reserved: return .reserved(journal)
-            case .writePending: return .possibleWrite(journal)
-            case .switchReturned: return .switchReturned(journal)
+            case .writePending, .applied: return .possibleWrite(journal)
+            case .returning, .switchReturned: return .handingBack(journal)
             }
         }
         return failure == nil ? .absent : .unknown(nil, failure)
@@ -668,7 +750,7 @@ public final class RootStore {
     }
 }
 
-enum StoreLockError: LocalizedError {
+package enum StoreLockError: LocalizedError {
     case busy
-    var errorDescription: String? { "后台状态锁超时，保护服务将检查失联的控制服务。" }
+    package var errorDescription: String? { "后台状态锁超时，保护服务将检查失联的控制服务。" }
 }

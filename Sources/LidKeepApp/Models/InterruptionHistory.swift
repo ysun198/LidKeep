@@ -5,7 +5,8 @@ struct InterruptionRecord: Codable, Equatable {
 
     init?(_ stop: SessionStop) {
         switch stop.reason {
-        case .externalSetting, .conflictingTool, .systemStateUnknown, .clientLost, .engineLost, .recoveryLost,
+        case .externalSetting, .conflictingTool, .systemStateUnknown, .lockUnconfirmed, .clientLost, .engineLost,
+            .recoveryLost,
             .powerUnavailable, .waiting, .systemSleep:
             generation = stop.generation
         case .paused, .lowBattery, .thermal, .timerExpired:

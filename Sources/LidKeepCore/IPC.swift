@@ -1,12 +1,16 @@
 import Foundation
 
 @objc public protocol EngineProtocol {
-    func observe()
+    func observe(lockOnClose: Bool)
+    /// Passive diagnostics never acquire control or advance a heartbeat.
+    func diagnostics(withReply reply: @escaping @Sendable (Data?, String?) -> Void)
     func request(_ command: Data, withReply reply: @escaping @Sendable (Data?, String?) -> Void)
 }
 
 @objc public protocol EngineEventsProtocol {
     func updated(_ snapshot: Data)
+    func confirmLock(
+        _ generation: String, before deadline: TimeInterval, withReply reply: @escaping @Sendable (Bool) -> Void)
 }
 
 /// App lifetime and removal of its two fixed services; it cannot enable power control.
@@ -15,14 +19,27 @@ import Foundation
     func removeInstallation(withReply reply: @escaping @Sendable (Bool) -> Void)
 }
 
-@objc public protocol RecoveryHealthProtocol {
-    func probe(
-        lease: Data?, requestedAt: TimeInterval, revokedGeneration: String?, revokedReason: String?,
+/// A busy reader or lock says nothing about the safety of a live session.
+@objc public enum AdmissionOutcome: Int, Sendable {
+    case rejected, unavailable, waiting, allowed
+}
+
+@objc public protocol RecoveryHealthProtocol: Sendable {
+    func readiness(
+        requestedAt: TimeInterval, revokedGeneration: String?, revokedReason: String?,
         withReply reply: @escaping @Sendable (String, String?, String?, String, Bool) -> Void)
-    func arm(
-        _ admission: Data, requestedAt: TimeInterval,
-        withReply reply: @escaping @Sendable (Bool, Bool, String) -> Void)
+    func admit(
+        _ admission: Data, stream: String, requestedAt: TimeInterval,
+        withReply reply: @escaping @Sendable (AdmissionOutcome, String, TimeInterval, Bool) -> Void)
+    /// No reply. Neither direction waits for the other side to start its own check.
+    func progress(_ stream: String, engine: TimeInterval, client: TimeInterval)
     func revoke(_ generation: String, reason: String, withReply reply: @escaping @Sendable (Bool) -> Void)
+}
+
+@objc public protocol RecoveryEventsProtocol {
+    func evidence(
+        _ stream: String, started: NSNumber?, completed: TimeInterval, powerDeadline: TimeInterval, powerPending: Bool,
+        revoked: String?)
 }
 
 public struct EngineSnapshot: Codable, Equatable, Sendable {
@@ -182,24 +199,18 @@ public struct PowerEventDiagnostics: Codable, Equatable, Sendable {
     public init() {}
 }
 
-/// Per Engine instance. Time values are seconds. Only accepted active
-/// renewals contribute to these counters. Rejections go to the unified log.
+/// Per session, retained across edits. Count measures common proof advances,
+/// including those that leave a tighter, independent watchdog limit unchanged.
 public struct RenewalDiagnostics: Codable, Equatable, Sendable {
     public var count: UInt64 = 0
-    public var expeditedCount: UInt64?
-    public var firstExpedited: Bool?
-    public var maxSendLateness: TimeInterval?
-    public var maxTimerDelay: TimeInterval?
-    public var maxPreparation: TimeInterval?
-    public var maxLocalCheck: TimeInterval?
-    public var maxVerification: TimeInterval?
-    public var sampledPressure: UInt?
-    public var pressure: UInt = 0
-    public var maxSendGap: TimeInterval = 0
-    public var maxRoundTrip: TimeInterval = 0
+    public var maxRecoveryCheck: TimeInterval = 0
+    public var maxDelivery: TimeInterval = 0
+    public var maxRecoveryGap: TimeInterval = 0
+    public var maxProofGap: TimeInterval = 0
+    public var maxTimerDelay: TimeInterval = 0
     public var maxQueueDelay: TimeInterval = 0
     public var maxProcessing: TimeInterval = 0
-    public var minHeadroom: TimeInterval = Configuration.recoveryTimeout
+    public var minHeadroom: TimeInterval = Configuration.powerObservationTimeout
 
     public init() {}
 }

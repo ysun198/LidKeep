@@ -21,7 +21,7 @@ package final class RecoveryHost: ServiceHost {
         runtime = RecoveryRuntime(store: store, bootID: try SystemIdentity.bootID(), team: team)
         let runtime = runtime
         runtime.start()
-        runtime.installation = try InstallationObserver(queue: ServiceActor.queue, stateDirectory: store.directory) {
+        runtime.installation = try InstallationObserver(stateDirectory: store.directory) {
             [weak runtime] in
             ServiceActor.enqueue { [weak runtime] in
                 runtime?.installationChanged()
@@ -44,8 +44,11 @@ package final class RecoveryHost: ServiceHost {
             serviceName: Configuration.recoveryID,
             acceptedIdentifier: Configuration.engineID, team: team,
             interface: NSXPCInterface(with: RecoveryHealthProtocol.self),
-            consoleOnly: false, requiredUID: 0
-        ) { peer, _ in RecoveryHealthSession(enginePID: peer.pid, runtime: runtime) }
+            events: NSXPCInterface(with: RecoveryEventsProtocol.self),
+            consoleOnly: false, requiredUID: 0, ended: { runtime.engineDisconnected($0) },
+            factory: { peer, _ in RecoveryHealthSession(session: peer.sessionID, enginePID: peer.pid, runtime: runtime)
+            })
+        runtime.engineListener = listener
         applicationListener = try VerifiedListener(
             serviceName: Configuration.recoveryID + ".application",
             acceptedIdentifier: Configuration.appID, team: team,

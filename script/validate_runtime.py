@@ -14,6 +14,7 @@ from contextlib import contextmanager
 from datetime import datetime, timezone
 import hashlib
 import json
+import math
 import os
 from pathlib import Path
 import plistlib
@@ -27,9 +28,10 @@ import tempfile
 import time
 
 import app_bundle as bundle
-from validation import (ROOT, FAULT_CASES, DEADLINE_CASES, ACTIVATION_CASES, valid_activation, RUNTIME_RECEIPT, runtime_inputs, safety_inputs,
-                        read_receipt, write_receipt, runtime_environment, complete_case, saw_fault,
-                        READINESS_STEPS, valid_readiness, validated_faults, TIMED_FAULTS, WATCHDOG_RECEIPTS)
+from validation import (ROOT, FAULT_CASES, DEADLINE_CASES, DEADLINE_SIGNALS, ACTIVATION_CASES, valid_activation, RUNTIME_RECEIPT, runtime_inputs, safety_inputs,
+                        read_receipt, write_receipt, runtime_environment, complete_case, fault_issue, saw_fault,
+                        READINESS_STEPS, valid_readiness, validated_faults, TIMED_FAULTS, POWER_HOLD,
+                        IDENTITY_HOLD, RETURN_HOLD, WATCHDOG_RECEIPTS, STOP_REASONS)
 
 MARKER = '// LIDKEEP_TEMPORARY_RUNTIME_FAULT'
 APP_PREFERENCES = (
@@ -172,7 +174,9 @@ def build(configuration, log, identity, source=None):
     args = [ROOT/'script/build_and_run.sh', configuration, '--build']
     if source is not None: args += ['--debug-source', source]
     with log.open('w') as stream:
-        run(args, stdout=stream, stderr=subprocess.STDOUT, env=env, timeout=240)
+        # Wait for the build itself. A wall-clock timeout on the wrapper
+        # can orphan a compiler that still owns the shared build directory.
+        run(args, stdout=stream, stderr=subprocess.STDOUT, env=env)
 
 
 def copy_fault_sources(destination):
@@ -185,6 +189,70 @@ def copy_fault_sources(destination):
         shutil.copy2(ROOT / relative, target)
     if bundle.source_hashes(destination) != bundle.source_hashes():
         raise RuntimeError('Sources changed while preparing the fault fixture')
+
+
+def inject_power_fault(case, inject):
+    """One real notification queue, one generation, one job on each selected reader."""
+    inject('reader.imports', 'import notify')
+    remote = case == 'remote-power-expiry'
+    queued = 1.2 if case == 'power-queue-expiry' else 0
+    delay = POWER_HOLD[case]
+    # A native notification already in flight must not be mistaken for the injected one.
+    inject('telemetry.fields', """
+    private var faultSignal: TimeInterval?
+    package func injectSignal(_ generation: String, deliver: @escaping @ServiceActor @Sendable (PowerChangeObserver.Change) -> Void) {
+        let at = ContinuousTime.now()
+        guard observationDeadline == .infinity, !events.busy, !confirmation.busy, signals.receive(at: at) else { return }
+        ServiceReadLane.mark("power-signal-" + generation, at: at)
+        ServiceActor.queue.asyncAfter(deadline: .now() + """ + str(queued) + """) { [self] in
+            ServiceActor.assumeIsolated {
+                guard let change = self.signals.take() else { return }
+                if change.first == at, !self.events.busy, !self.confirmation.busy, self.pending == nil {
+                    self.faultSignal = at
+                    self.events.delayedGeneration = generation
+                    """ + ("" if case == 'power-stall' else "self.confirmation.delayedGeneration = generation") + """
+                    ServiceReadLane.mark("power-delivered-" + generation)
+                }
+                deliver(change)
+            }
+        }
+    }""")
+    if remote:
+        inject('recovery.approved', """
+            let generation = admission.lease.generation
+            ServiceActor.queue.asyncAfter(deadline: .now() + 0.4) {
+                ServiceActor.assumeIsolated {
+                    guard self.controller.activeLease?.generation == generation else { return }
+                    self.runtime.power.injectSignal(generation) { change in self.runtime.observePower(change) }
+                }
+            }""")
+    else:
+        inject('engine.publishing', """
+            if let generation = snapshot.runningGeneration, published?.runningGeneration != generation {
+                ServiceActor.queue.asyncAfter(deadline: .now() + 0.4) {
+                    ServiceActor.assumeIsolated {
+                        guard self.controller.activeLease?.generation == generation else { return }
+                        self.power.injectSignal(generation) { change in self.synchronizePower(change) }
+                    }
+                }
+            }""")
+    inject('reader.admitted', 'let delayed = delayedGeneration; delayedGeneration = nil')
+    hold = f'ServiceReadLane.hold({delay})'
+    if case == 'control-stall':
+        # Hold the journal inspection after the sample, not the entire event actor.
+        inject('telemetry.preparing', 'let stall = faultSignal != nil && pending?.since == faultSignal')
+        inject('telemetry.inspection', 'if stall { ' + hold + ' }')
+        hold = ''
+    inject('reader.acquire', """
+            if let delayed {
+                ServiceReadLane.mark(self.name + "-" + delayed)
+                """ + hold + """
+            }""")
+    inject('reader.completed', """
+            if let delayed {
+                ServiceReadLane.mark(self.name + "-done-" + delayed)
+                notify_post(Configuration.appID + ".validation." + delayed + "." + self.name)
+            }""")
 
 
 @contextmanager
@@ -223,6 +291,17 @@ def fault_variant(case, source):
         inject('engine.applied', stall)
     if case in {'recovery-stop', 'both-stop'}:
         inject('recovery.approved', stall)
+    if case == 'silent-power-stop':
+        # Halt inside the first notification, before it can reach either peer.
+        inject('recovery.approved', """
+            ServiceActor.queue.asyncAfter(deadline: .now() + 0.5) {
+                ServiceActor.assumeIsolated {
+                    let at = ContinuousTime.now()
+                    _ = self.runtime.power.signals.receive(at: at)
+                    ServiceReadLane.mark("unforwarded", at: at)
+                    _ = raise(SIGSTOP)
+                }
+            }""")
     if case == 'edit-before-commit':
         # Only the Recovery address space arms this one-shot sample. Keep the
         # real IOKit sleep state and lid, and deliver approval after inspection.
@@ -243,7 +322,7 @@ def fault_variant(case, source):
                '                    let instance = self.controller.instanceID\n'
                '                    self.runtime.scheduleSynchronization(after: 0.2)\n'
                '                    ServiceActor.queue.asyncAfter(deadline: .now() + 1.25) {\n'
-               '                        reply(true, permitsWrite, instance)\n'
+               '                        reply(permitsWrite ? .allowed : .waiting, instance, window.deadline, window.pending)\n'
                '                    }\n'
                '                    return\n'
                '                }')
@@ -251,17 +330,8 @@ def fault_variant(case, source):
         inject('engine.before-write', 'Thread.sleep(forTimeInterval: 1.1)')
     if case == 'deadline-after-write':
         inject('setting.confirmed', 'Thread.sleep(forTimeInterval: 1.1)')
-    if case == 'control-stall':
-        # Hold a *started* inspection across the normal renewal window.
-        # Both the primary and confirmation must run outside the actor.
-        inject('engine.publishing',
-               'if snapshot.keepAwakeApplied && published?.keepAwakeApplied != true {\n'
-               '    ServiceActor.queue.asyncAfter(deadline: .now() + 1.9) {\n'
-               '        ServiceActor.assumeIsolated { self.synchronizePower() }\n'
-               '    }\n'
-               '}')
-        inject('telemetry.inspection',
-               'if sample.sleepDisabled == true { Thread.sleep(forTimeInterval: 3.3) }')
+    if case in POWER_HOLD:
+        inject_power_fault(case, inject)
     if case == 'power-veto':
         # Two independent completions in one actor turn. Only the thermal
         # value is synthetic. Check the signed service's actual switch below.
@@ -277,92 +347,171 @@ def fault_variant(case, source):
     }""")
         inject('engine.publishing',
                'if snapshot.keepAwakeApplied && published?.keepAwakeApplied != true {\n'
+               '    let generation = snapshot.sessionGeneration\n'
                '    ServiceActor.queue.asyncAfter(deadline: .now() + 0.4) {\n'
-               '        ServiceActor.assumeIsolated { self.power.deliverThermalPair() }\n'
+               '        ServiceActor.assumeIsolated {\n'
+               '            guard let generation, self.controller.activeLease?.generation == generation else { return }\n'
+               '            ServiceReadLane.mark("power-veto-" + generation)\n'
+               '            self.power.deliverThermalPair()\n'
+               '            ServiceReadLane.mark("power-pair-done-" + generation)\n'
+               '        }\n'
                '    }\n'
                '}')
-    if case in {'power-stall', 'power-expiry'}:
-        # Trigger the normal event path after acquisition. Delay the operating
-        # system read, never the code that maintains the safety deadline.
-        inject('engine.publishing',
-               'if snapshot.keepAwakeApplied && published?.keepAwakeApplied != true { synchronizePower() }')
-        lanes = ['power-events'] if case == 'power-stall' else ['power-events', 'power-confirmation']
-        inject('reader.acquire',
-               f'if {json.dumps(lanes)}.contains(self.name) {{ Thread.sleep(forTimeInterval: 6.8) }}')
-    if case == 'power-queue-expiry':
-        # Hold delivery, not the control queue. Both readings finish after the original expiry.
+    if case == 'opening-spike':
+        # receive() answers whether to enqueue, not whether the event was
+        # accepted. A pending system notification can carry the same close.
+        inject('engine.opening-state', 'private var injectedOpening: (generation: String, closed: TimeInterval, queued: Bool)?')
+        inject('engine.opening-handled', """
+        if let injected = injectedOpening, let closed = change?.closedAt,
+           closed == injected.closed, injected.generation == controller.activeLease?.generation {
+            ServiceReadLane.mark("power-opening-" + injected.generation, at: closed)
+            ServiceReadLane.mark((injected.queued ? "power-coalesced-" : "power-direct-") + injected.generation)
+            injectedOpening = nil
+        }""")
         inject('engine.publishing', """
-        if snapshot.keepAwakeApplied && published?.keepAwakeApplied != true {
-            let signals = PowerChangeObserver.Signals()
-            _ = signals.receive(at: ContinuousTime.now())
-            ServiceActor.queue.asyncAfter(deadline: .now() + 1.2) {
-                ServiceActor.assumeIsolated { self.synchronizePower(signals.take()) }
+        if let generation = snapshot.runningGeneration, published?.runningGeneration != generation {
+            let signals = power.signals
+            let at = ContinuousTime.now()
+            let first = signals.receive(at: at, closed: true)
+            let second = signals.receive(at: ContinuousTime.now(), closed: false)
+            if !second { injectedOpening = (generation, at, !first) }
+            if first, let change = signals.take() {
+                self.synchronizePower(change)
             }
         }""")
-        inject('reader.acquire', 'if ["power-events", "power-confirmation"].contains(self.name) { Thread.sleep(forTimeInterval: 5.5) }')
-    if case == 'watchdog-delivery':
-        inject('watchdog.receiving', 'if frame.request > 0 { Thread.sleep(forTimeInterval: 0.45) }')
-    if case == 'opening-spike':
-        # The first live request encounters both delays. There is no warm-up warning.
-        inject('engine.publishing', """
-        if snapshot.keepAwakeApplied && published?.keepAwakeApplied != true {
-            let signals = PowerChangeObserver.Signals()
-            _ = signals.receive(at: ContinuousTime.now(), closed: true)
-            _ = signals.receive(at: ContinuousTime.now(), closed: false)
-            self.synchronizePower(signals.take())
-        }""")
-        inject('reader.fields', '    private var firstRead = true')
-        inject('reader.admitted', '        let first = firstRead; firstRead = false')
-        inject('reader.acquire', """
-            if first && self.name == "engine-identity" { Thread.sleep(forTimeInterval: 1.1) }
-            if first && self.name == "recovery-identity" { Thread.sleep(forTimeInterval: 2.1) }""")
-    if case in TIMED_FAULTS:
+    if case in TIMED_FAULTS or case in DEADLINE_CASES or case == 'watchdog-pipe-close':
         # Only the Debug variant emits these intervals. Bound the query below
         # to this run's continuous clock window, even if a PID gets reused.
+        inject('watchdog.binding', 'ServiceReadLane.mark("bound-" + permit.generation)')
         inject('reader.fields', r"""
     private var attempts = 0
+    package var delayedGeneration: String?
     package nonisolated static let gate = DispatchSemaphore(value: 0)
-    package nonisolated static func mark(_ event: String) {
+    // A background sleep can acquire enough timer leeway to turn two
+    // 2.1 s stalls into 4.5 s. Still measure the actual interval at both ends.
+    package nonisolated static func hold(_ seconds: TimeInterval) {
+        let done = DispatchSemaphore(value: 0)
+        let timer = DispatchSource.makeTimerSource(flags: .strict, queue: .global(qos: .userInitiated))
+        timer.setEventHandler { done.signal() }
+        timer.schedule(deadline: .now() + seconds)
+        timer.activate()
+        done.wait()
+        timer.cancel()
+    }
+    package nonisolated static func mark(_ event: String, at: TimeInterval = ContinuousTime.now()) {
         let log = Logger(subsystem: Configuration.appID, category: "runtime-proof")
-        log.notice("fault event=\(event, privacy: .public) at=\(ContinuousTime.now(), privacy: .public)")
+        log.notice("fault event=\(event, privacy: .public) at=\(at, privacy: .public)")
     }""")
-    if case in {'parallel-proofs', 'local-expiry', 'pressure-stall'}:
-        # Observe the actual watcher. An Engine send alone cannot prove the
-        # two results joined before the watcher accepted the next deadline.
-        inject('watchdog.accepted', 'if frame.request > 0 { ServiceReadLane.mark("accepted") }')
-        if case == 'pressure-stall':
-            inject('pressure.sample', '        level = UInt32(DispatchSource.MemoryPressureEvent.critical.rawValue)')
-            # First sample starts the faster schedule. Stall only the second.
-            inject('reader.admitted', 'attempts += 1; let second = attempts == 2')
-            inject('reader.acquire', """
-            if self.name == "pressure-hint" && second {
-                ServiceReadLane.mark(self.name + "-start")
-                Thread.sleep(forTimeInterval: 3.3)
-                ServiceReadLane.mark(self.name + "-end")
-            }""")
-        if case == 'local-expiry':
-            inject('recovery.replied', 'if data != nil && accepted && allowed { ServiceReadLane.mark("peer-replied") }')
-    if case in {'parallel-proofs', 'parallel-checks', 'conflict-during-proof', 'local-expiry'}:
+    if STOP_REASONS.get(case) in ('systemStateUnknown', 'recoveryLost'):
+        # Both services can restore at the same deadline. If Recovery wins,
+        # the child may finish at restoreBy without a disarm message.
+        inject('watchdog.waiting', 'defer { ServiceReadLane.mark("renew-before", at: deadlines.renewBefore) }')
+    if STOP_REASONS.get(case) == 'systemStateUnknown':
+        inject('engine.verified', 'ServiceReadLane.mark("engine-verified")')
+        inject('recovery.verified', 'ServiceReadLane.mark("recovery-verified")')
+    if case in {'local-expiry', 'remote-expiry'}:
+        inject('engine.armed', 'ServiceReadLane.mark("engine-armed", at: now)')
+    if case in WATCHDOG_RECEIPTS:
+        inject('engine.advanced', 'ServiceReadLane.mark("engine-advanced")')
+    if case in WATCHDOG_RECEIPTS | {'local-expiry', 'remote-expiry'}:
+        inject('watchdog.submitted', '''
+            if next.renewBefore > deadlines.renewBefore {
+                ServiceReadLane.mark(request == nil ? "engine-limit" : "engine-proof", at: now)
+            }''')
+        inject('watchdog.accepted', '''
+            ServiceReadLane.mark(frame.request > 0 ? "accepted" : "extended", at: received)
+            ServiceReadLane.mark(frame.request > 0 ? "watchdog-proof" : "watchdog-limit", at: frame.submitted)''')
+    if case == 'publication-gap':
+        inject('engine.stream-fields', '    private var dropOne = true')
+        inject('engine.evidence', 'if dropOne { dropOne = false; ServiceReadLane.mark("dropped"); return }')
+    if case in {'local-expiry', 'remote-expiry', 'serial-reads'}:
+        # Use the decision timestamp. XPC can deliver before the sender runs again.
+        inject('recovery.published', 'ServiceReadLane.mark(update.verified == nil ? "power-only" : "peer-published", at: continuous)')
+
+    def delay(event, seconds):
+        return (f'ServiceReadLane.mark("{event}-start")\n'
+                f'ServiceReadLane.hold({seconds})\n'
+                f'ServiceReadLane.mark("{event}-end")')
+
+    # Delay the first local opportunity without blocking the service actor.
+    # The progress message can stall independently of the local observation.
+    dispatch = {'renewal-latency': 1.1, 'parallel-proofs': 2.2, 'local-expiry': 4.3}.get(case)
+    progress = {'renewal-latency': 1.5, 'opening-spike': 1.1}.get(case)
+    fields = []
+    if dispatch:
+        fields.append('    private var postponed: Bool?')
+        inject('engine.next-check', f"""
+        if postponed == nil && now >= stream.evidence.nextInspection {{
+            postponed = true
+            ServiceReadLane.mark("engine-dispatch-start")
+            queue.asyncAfter(deadline: .now() + {dispatch}) {{ [weak self] in
+                ServiceActor.assumeIsolated {{
+                    ServiceReadLane.mark("engine-dispatch-end")
+                    self?.postponed = false
+                    self?.scheduleInspection?()
+                }}
+            }}
+        }}
+        if postponed == true {{ return nil }}""")
+    if progress:
+        fields.append('    private nonisolated let heldProgress = Atomic(false)')
+        inject('engine.progress', 'if !self.heldProgress.exchange(true, ordering: .relaxed) { '
+               + delay('engine-progress', progress) + ' }')
+    if fields:
+        inject('engine.stream-fields', '\n'.join(fields))
+
+    stalls = {
+        'opening-spike': {'recovery-identity': (IDENTITY_HOLD,)},
+        'renewal-latency': {'recovery-identity': (IDENTITY_HOLD,)},
+        'parallel-proofs': {'recovery-identity': (1.8,)},
+        'parallel-checks': dict.fromkeys(('recovery-identity', 'renewal-claims'), (1.8,)),
+        'remote-expiry': {'recovery-identity': (4.3,)},
+        'conflict-during-proof': {'recovery-identity': (3.5,)},
+        'observation-stall': {'owner-read': (6.8,)},
+        'serial-reads': {'recovery-identity': (IDENTITY_HOLD,) * 2},
+    }.get(case)
+    if stalls:
+        inject('reader.admitted', 'attempts += 1; let attempt = attempts')
+        reads = []
+        for lane, durations in stalls.items():
+            for attempt, seconds in enumerate(durations, start=1):
+                event = lane if attempt == 1 else lane.replace('-identity', '-next')
+                reads.append(f'if attempt == {attempt} && self.name == "{lane}" {{ {delay(event, seconds)} }}')
+        inject('reader.acquire', '\n'.join(reads))
+    if case == 'control-freeze':
+        inject('engine.stream-fields', '    private var frozen = false')
+        inject('engine.evidence', 'if !frozen { frozen = true; ' + delay('engine-freeze', 1.1) + ' }')
+    if case == 'evidence-delivery':
+        inject('engine.receiver-fields', '    private let delayed = Atomic(false)')
+        inject('engine.receiving', 'if revoked == nil && !delayed.exchange(true, ordering: .relaxed) { '
+               + delay('engine-delivery', 1.1) + ' }')
+    if case == 'watchdog-delivery':
+        inject('watchdog.waiting', 'var holdFirstProof = true')
+        inject('watchdog.receiving', 'if frame.request > 0 && holdFirstProof { holdFirstProof = false; ' +
+               delay('watchdog-delivery', .45) + ' }')
+    if case == 'scheduled-conflict':
+        # Force the scheduled assertion check itself to refuse while the
+        # identity read remains in flight. No independent event is sent.
         inject('reader.admitted', 'attempts += 1; let initial = attempts == 1')
-        lanes, stall_time = {
-            'parallel-checks': (['recovery-identity', 'renewal-claims'], '1.8'),
-            'parallel-proofs': (['engine-identity', 'recovery-identity'], 'self.name == "engine-identity" ? 2.2 : 1.8'),
-            'local-expiry': (['engine-identity'], '4.3'),
-            'conflict-during-proof': (['recovery-identity'], '3.5'),
-        }[case]
-        inject('reader.acquire', f"""
-            if initial && {json.dumps(lanes)}.contains(self.name) {{
-                ServiceReadLane.mark(self.name + "-start")
-                Thread.sleep(forTimeInterval: {stall_time})
-                ServiceReadLane.mark(self.name + "-end")
-            }}""")
+        inject('reader.acquire', """
+            if initial && self.name == "recovery-identity" {
+                ServiceReadLane.mark("recovery-identity-start")
+                ServiceReadLane.gate.signal()
+                ServiceReadLane.hold(3.5)
+                ServiceReadLane.mark("recovery-identity-end")
+            }""")
+        inject('access.scheduled', """
+                if request == .renewal && ServiceReadLane.gate.wait(timeout: .now() + 2) == .success {
+                    ServiceReadLane.mark("claim")
+                    return .observed([42])
+                }""")
     if case == 'conflict-during-proof':
         inject('access.verify', """
         if request == .renewal {
             ServiceActor.queue.asyncAfter(deadline: .now() + 0.4) {
                 ServiceActor.assumeIsolated {
                     ServiceReadLane.gate.signal()
-                    self.observeActiveAccess(for: self.currentConsole)
+                    self.observeActiveAccess(for: SystemIdentity.consoleUID())
                 }
             }
         }""")
@@ -375,29 +524,20 @@ def fault_variant(case, source):
         inject('desktop.applied', """
         if value.keepAwakeApplied && wasPaused {
             ServiceReadLane.mark("desktop-start")
-            Thread.sleep(forTimeInterval: 6.3)
+            ServiceReadLane.hold(6.3)
             ServiceReadLane.mark("desktop-end")
         }""")
-        inject('watchdog.accepted', 'if frame.request > 0 { ServiceReadLane.mark("accepted") }')
-    if case == 'observation-stall':
-        # Block the owner's filesystem observation beyond one entire proof.
-        # Each independent Recovery check also crosses its warning threshold.
-        inject('reader.acquire', '            if self.name == "owner-read" { Thread.sleep(forTimeInterval: 6.8) }\n'
-               '            if self.name == "recovery-identity" { Thread.sleep(forTimeInterval: 2.1) }')
-    if case == 'renewal-latency':
-        # A slow local check accelerates the next cycle. Then hold the actual
-        # submission, independently of the two concurrent identity checks.
-        inject('engine.renewing', 'if health.diagnostics.count == 1 { Thread.sleep(forTimeInterval: 1.1) }')
-        inject('reader.fields', '    private var faultReads = 0')
-        inject('reader.admitted', '        faultReads += 1\n        let cycle = faultReads')
-        inject('reader.acquire', '            if self.name == "engine-identity" && cycle == 1 { Thread.sleep(forTimeInterval: 0.45) }\n'
-               '            if self.name == "engine-identity" && cycle == 2 { Thread.sleep(forTimeInterval: 1.1) }\n'
-               '            if self.name == "recovery-identity" && cycle == 2 { Thread.sleep(forTimeInterval: 2.1) }')
     if case == 'recovery-lock-stall':
-        inject('recovery.transaction', '            if permission.live != nil && power.readSleepDisabled() == true {\n'
-               '                logger.notice("Runtime test stalled while holding the transaction lock.")\n'
-               '                Thread.sleep(forTimeInterval: 12)\n'
-               '            }')
+        # An enabled kernel bit can precede Engine's commit. Pause a real
+        # transaction after a verified heartbeat, before publishing it.
+        inject('recovery.heartbeat', """
+        try store.withLock {
+            guard let journal = try store.switchJournal(), journal.stage == .applied,
+                journal.duty.generation == incoming.generation, journal.duty.activationID == id
+            else { return }
+            ServiceReadLane.mark("recovery-locked")
+            ServiceReadLane.hold(12)
+        }""")
     if case == 'before-restore':
         inject('engine.restoring', 'if duty.guardian != nil { ' + kill + ' }')
     if case == 'after-switch-return':
@@ -408,7 +548,14 @@ def fault_variant(case, source):
     if case == 'after-restore':
         inject('engine.restored', 'if duty.guardian != nil { ' + kill + ' }')
     if case == 'watchdog-pipe-close':
-        inject('engine.restored', '            if duty.guardian != nil {\n                state = .idle()\n                return\n            }')
+        # Omit only the byte. The real defer closes the pipe and the
+        # controller must still reply to the outstanding pause request.
+        inject('watchdog.disarming', '        if commands.fileHandleForWriting.fileDescriptor >= 0 { return }')
+    if case == 'power-expiry':
+        # Hold the transaction owner across restoreBy. Whichever service
+        # submits the return first, the child must independently finish it.
+        inject('setting.return-submitted', delay('return', RETURN_HOLD))
+        inject('watchdog.restored', '                ServiceReadLane.mark("watchdog-restored")')
     if case == 'watchdog-readiness':
         inject('watchdog.fields', '    private static var readinessProbeAttempt = 0')
         inject('watchdog.spawn', '            Self.readinessProbeAttempt += 1\n'
@@ -478,9 +625,11 @@ def watchdog_readiness(client, base, apps, engine, executable):
 
 
 def report_fault(case, result, manifest, injected):
-    details = {'passed': True, **result, 'injected_sources': injected,
+    details = {**result, 'injected_sources': injected,
                'instrumented_binary_sha256': manifest['binary_sha256'], 'configuration': 'debug'}
-    if not complete_case(case, details): raise RuntimeError(f'Incomplete fault observations ({case}): {result}')
+    issue = fault_issue(case, details)
+    details['passed'] = issue is None
+    if issue: details['failed_check'] = issue
     print(json.dumps({'case': case, **details}, ensure_ascii=False), flush=True)
     return details
 
@@ -497,16 +646,19 @@ def compile_faults():
             print('COMPILED: ' + case, flush=True)
 
 
-def stop_event(text, generation):
+def stop_event(text, generation, *, source, cause='recoveryLost'):
     prefix = 'lease-end generation=' + generation + ' '
     for line in text.splitlines():
         if prefix not in line: continue
         fields = dict(re.findall(r'(\w+)=([^ ]+)', line.partition(prefix)[2]))
-        if fields.get('source') == 'watchdog':
+        if fields.get('source') != source: continue
+        if source == 'watchdog':
             return {'source': 'watchdog', 'decision': float(fields['at']),
                     'renew_before': float(fields['renewBefore']), 'restore_by': float(fields['restoreBy'])}
-        if fields.get('source') == 'engine' and fields.get('cause') == 'recoveryLost':
-            return {'source': 'engine', 'decision': float(fields['at'])}
+        if source == 'engine':
+            event = {'source': 'engine', 'decision': float(fields['at'])}
+            if cause is None: return {**event, 'cause': fields.get('cause')}
+            if fields.get('cause') == cause: return event
     return None
 
 
@@ -520,36 +672,99 @@ def watchdog_event(text, generation):
     return None
 
 
-def read_session_event(generation, kind='lease-end', parse=stop_event):
-    if not re.fullmatch(r'[0-9A-Fa-f-]{36}', generation): raise RuntimeError('Invalid session generation')
-    predicate = f'subsystem == "{bundle.APP_ID}" AND eventMessage CONTAINS "{kind} generation={generation} "'
-    for _ in range(3):
-        output = run(['/usr/bin/log', 'show', '--last', '2m', '--style', 'compact', '--predicate', predicate],
-                     text=True, capture_output=True, timeout=15).stdout
-        event = parse(output, generation)
-        if event: return event
-        time.sleep(.3)
-    raise RuntimeError(f'Missing {kind} for {generation}')
+def session_records(generation, started):
+    """One narrow snapshot for both the injected events and the native decisions."""
+    if not re.fullmatch(r'[0-9A-Fa-f-]{36}', generation or ''): raise RuntimeError('Invalid session generation')
+    predicate = (f'subsystem == "{bundle.APP_ID}" AND '
+                 f'(category == "runtime-proof" OR eventMessage CONTAINS "generation={generation} ")')
+    output = run(['/usr/bin/log', 'show', '--start', f'@{int(started)}', '--style', 'ndjson',
+                  '--predicate', predicate], text=True, capture_output=True, timeout=15).stdout
+    return [json.loads(line) for line in output.splitlines() if line]
 
 
-def timed_events(began, duration, gui, pids):
-    predicate = f'subsystem == "{bundle.APP_ID}" AND category == "runtime-proof"'
-    output = run(['/usr/bin/log', 'show', '--last', '2m', '--style', 'ndjson', '--predicate', predicate],
-                 text=True, capture_output=True, timeout=15).stdout
-    events = {}
-    for line in output.splitlines():
-        record = json.loads(line)
+def timed_events(records, began, duration, gui, pids, generation, case):
+    marks = []
+    for record in records:
         match = re.fullmatch(r'fault event=([\w-]+) at=([\d.]+)', record.get('eventMessage', ''))
         if not match: continue
-        event, at = match[1], float(match[2]) - began
-        if not -.5 < at < duration: continue
-        if event == 'accepted':
-            if not record['processImagePath'].endswith('/LidKeepEngine'): continue
+        offset = float(match[2]) - began
+        if 0 <= offset < duration:
+            marks.append((record['processID'], record['processImagePath'], match[1], offset))
+    bindings = [(pid, t) for pid, path, event, t in marks if event == 'bound-' + generation
+                and path.endswith('/LidKeepEngine') and pid not in pids.values()]
+    if len(bindings) != 1:
+        raise RuntimeError('Missing or ambiguous watchdog for ' + generation)
+    watchdog, bound = bindings[0]
+    services = {pid: role for role, pid in pids.items()}
+    events = {}
+    for pid, _, event, at in marks:
+        if event.startswith('bound-'): continue
+        if event in ('return-start', 'return-end'):
+            if pid == watchdog: raise RuntimeError('Watchdog repeated the submitted return')
+            if pid not in services: continue
+            event = services[pid] + '-' + event
+        if event.startswith('power-') and event != 'power-only':
+            if not event.endswith('-' + generation): continue
+            event = event.removesuffix('-' + generation)
+            owner = pids['recovery' if case == 'remote-power-expiry' else 'engine']
+        elif event in {'accepted', 'extended', 'renew-before'} or event.startswith('watchdog-'):
+            if at < bound: continue
+            owner = watchdog
+        elif event.startswith('desktop'):
+            owner = gui
         else:
-            worker = 'engine' if event.startswith(('engine-', 'pressure-')) else 'recovery'
-            if record['processID'] != (gui if event.startswith('desktop') else pids[worker]): continue
-        events.setdefault(event, []).append(round(at, 6))
-    return events
+            owner = pids['engine' if event.startswith(('engine-', 'owner-')) or event == 'dropped' else 'recovery']
+        if pid == owner:
+            events.setdefault(event, []).append(round(at, 6))
+    return events, watchdog
+
+
+def collect_trace(case, result, app, pids, started):
+    """Keep the probe, including independent off samples, when logging fails."""
+    if 'activation_error' in result: return
+    try:
+        generation = result['generation']
+        began = result['began']
+        records = session_records(generation, started)
+        result['events'], watchdog = timed_events(
+            records, began, result['seconds_from_request'], app, pids, generation, case)
+
+        def messages(pid):
+            return '\n'.join(r['eventMessage'] for r in records if r.get('processID') == pid)
+
+        if case in DEADLINE_CASES:
+            source = DEADLINE_CASES[case]
+            decision = stop_event(messages(watchdog if source == 'watchdog' else pids['engine']), generation, source=source)
+            if not decision: raise RuntimeError('Missing stop decision from ' + source)
+            result['timing'].update(decision)
+            if case in DEADLINE_SIGNALS:
+                signals = result['events'].get(DEADLINE_SIGNALS[case], [])
+                if len(signals) != 1: raise RuntimeError('Missing or ambiguous fault trigger')
+                result['timing']['signal'] = began + signals[0]
+        elif case == 'watchdog-pipe-close':
+            prefix = f'lease-end generation={generation} source=watchdog '
+            result['pipe_closed'] = any(
+                line.startswith(prefix) and line.endswith('cause=pipe closed') for line in messages(watchdog).splitlines())
+        elif case in WATCHDOG_RECEIPTS:
+            result['watchdog'] = watchdog_event(messages(watchdog), generation)
+            if not result['watchdog']: raise RuntimeError('Missing watchdog receipt')
+        elif STOP_REASONS.get(case) in ('systemStateUnknown', 'recoveryLost'):
+            event = stop_event(messages(pids['engine']), generation, source='engine', cause=None)
+            if not event: raise RuntimeError('Missing stop decision from engine')
+            result['decision'] = event['decision'] - began
+            result['decision_reason'] = event['cause']
+    except (KeyError, RuntimeError, subprocess.SubprocessError, ValueError) as error:
+        result['evidence_error'] = str(error)
+
+
+def record_fault(cases, case, client, work, identity, source):
+    """Retain the failed attempt even if the process never returned an observation."""
+    try:
+        cases[case] = fault_case(case, client, work, identity, source)
+    except Exception as error:
+        cases[case] = {'passed': False, 'failed_check': 'incomplete run',
+                       'runner_error': f'{type(error).__name__}: {error}'}
+        raise
 
 
 def fault_case(case, client, work, identity, source):
@@ -568,17 +783,15 @@ def fault_case(case, client, work, identity, source):
         if case == 'watchdog-readiness':
             result = watchdog_readiness(client, base, apps, pids['engine'], executable)
             return report_fault(case, result, manifest, injected)
-        if case in TIMED_FAULTS or case in {'edit-before-commit', 'observation-stall', 'renewal-latency', 'power-stall', 'power-expiry',
-                    'control-stall', 'power-veto', 'power-queue-expiry', 'opening-spike', 'watchdog-delivery'}:
+        started = time.time()
+        if case in TIMED_FAULTS or case == 'edit-before-commit':
             result = json_probe(client, case)
             if case in TIMED_FAULTS:
-                result['events'] = timed_events(result['began'], result['seconds_from_request'], apps[0], pids)
-            if case in WATCHDOG_RECEIPTS:
-                result['watchdog'] = read_session_event(result['generation'], 'Watchdog disarmed', watchdog_event)
-            if (gui_pids() != apps or any(job_pid(role) != pid for role, pid in pids.items())
-                    or json_probe(client, 'power')['sleepDisabled'] is not False):
-                raise RuntimeError('Unexpected process or power change after ' + case)
-            return report_fault(case, {**result, 'app_survived': True}, manifest, injected)
+                collect_trace(case, result, apps[0], pids, started)
+            result['app_survived'] = (gui_pids() == apps and all(job_pid(role) == pid for role, pid in pids.items()))
+            result['sleep_restored'] = (result.get('sleep_restored') is True
+                                        and json_probe(client, 'power')['sleepDisabled'] is False)
+            return report_fault(case, result, manifest, injected)
         if case in ACTIVATION_CASES:
             attempts = {}
             for mode in ACTIVATION_CASES[case]:
@@ -599,6 +812,7 @@ def fault_case(case, client, work, identity, source):
             buffer = b''
             flag = None
             accepted = None
+            activation_error = None
             timing = {}
             generation = None
             pause_acknowledged = False
@@ -618,10 +832,12 @@ def fault_case(case, client, work, identity, source):
                             if accepted:
                                 snapshot = message['snapshot']
                                 flag = snapshot['power']['sleepDisabled']
-                                if case in DEADLINE_CASES:
+                                if case in DEADLINE_CASES or pipe_close:
                                     generation = snapshot['sessionGeneration']
                                     timing['requested'] = message['requested']
                                     timing['proof'] = snapshot['observedAt'] - snapshot['recoveryHeartbeatAge']
+                            else:
+                                activation_error = message.get('error')
                         if 'pause_acknowledged' in message: pause_acknowledged = message['pause_acknowledged']
                         if 'power' in message:
                             flag = message['power']
@@ -659,8 +875,10 @@ def fault_case(case, client, work, identity, source):
                 raise RuntimeError('The writer did not survive watchdog retirement')
             result = {'seconds_from_request': recovered, 'start_acknowledged': accepted,
                       'observed': observed, 'app_survived': True, 'sleep_restored': True}
-            if case in DEADLINE_CASES and generation:
-                result['timing'] = {**timing, **read_session_event(generation)}
+            if case in DEADLINE_CASES or pipe_close:
+                result.update(generation=generation, began=timing.get('requested'), timing=timing)
+                if not accepted: result['activation_error'] = activation_error or 'Missing activation acknowledgement'
+                collect_trace(case, result, apps[0], pids, started)
             if pipe_close: result['engine_survived'] = True
             return report_fault(case, result, manifest, injected)
         finally:
@@ -804,8 +1022,18 @@ def main():
                 restored = False
                 source = work / 'source'
                 copy_fault_sources(source)
-                cases = {case: fault_case(case, client, work, identity, source) for case in FAULT_CASES}
+                cases = {}
                 receipt['faults'] = {'inputs': safety, 'environment': environment, 'cases': cases}
+                for case in FAULT_CASES:
+                    record_fault(cases, case, client, work, identity, source)
+                    write_receipt(path, receipt)
+                    if not cases[case]['passed']:
+                        # A diagnostic run may collect further independent cases
+                        # only after verified cleanup. Release still fails fast.
+                        if not (args.faults and cases[case].get('app_survived') is True
+                                and cases[case].get('sleep_restored') is True):
+                            raise RuntimeError(f"{case}: {cases[case]['failed_check']}")
+                        check_desktop()
                 build('release', work/'release.log', identity)
                 restored = True
             receipt['normal'] = normal_run(client, args.idle_seconds)
@@ -823,6 +1051,9 @@ def main():
             receipt['version'] = manifest['version']; receipt['build'] = manifest['build']
             cases = receipt['faults'].get('cases', {})
             receipt['status'] = 'passed' if all(complete_case(k, cases.get(k, {})) for k in FAULT_CASES) else 'partial'
+            if args.faults and receipt['status'] != 'passed':
+                failed = [k for k in FAULT_CASES if not complete_case(k, cases.get(k, {}))]
+                raise RuntimeError('Fault validation failed: ' + ', '.join(failed))
         except BaseException as error:
             receipt['status'] = 'failed'; receipt['error'] = str(error)
             raise

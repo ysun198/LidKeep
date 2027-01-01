@@ -7,6 +7,8 @@ import LidKeepCore
 
 @ServiceActor
 protocol SleepRestoring: AnyObject {
+    var observationDeadline: TimeInterval { get }
+    var queuedClose: TimeInterval? { get }
     func sample() -> PowerSample
     func readSleepDisabled() -> Bool?
     func restoreSleep() throws
@@ -21,9 +23,12 @@ protocol SleepRestoring: AnyObject {
 protocol KeepAwakeApplying: SleepRestoring {
     /// Invoke beforeWrite exactly once after preflight, before any enabling system write.
     func enableKeepAwake(beforeWrite: () throws -> Void) throws
+    func observeSleepSetting(after delay: TimeInterval, _ reply: @escaping @ServiceActor @Sendable (Bool?) -> Void)
 }
 
 extension SleepRestoring {
+    var observationDeadline: TimeInterval { .infinity }
+    var queuedClose: TimeInterval? { nil }
     var allowsControl: Bool { allowsControl(since: nil) }
     func allowsControl(since interval: AwakeInterval?) -> Bool { interval?.hasEnded() != true }
     func refreshSample() -> PowerSample { sample() }
@@ -175,7 +180,6 @@ private func registryFlag(_ value: Any?) -> Bool? {
 public final class SystemPower: ApplicationPowerSource {
     private typealias SettingWriter = @convention(c) (CFString, CFTypeRef) -> IOReturn
     @ServiceActor private lazy var sleepSetting = GlobalSleepSetting(
-        readApplied: { Self.flag("SleepDisabled") },
         restorePreference: { try Self.writeGlobalSleepPreference(false, using: Self.settingWriter()) },
         fallbackRestore: { try Self.runPMSet(["-a", "disablesleep", "0"]) })
 
@@ -225,9 +229,20 @@ public final class SystemPower: ApplicationPowerSource {
         guard readSleepDisabled() == false, Self.flag("AppleClamshellState") != nil else {
             throw ServiceError("无法确认休眠设置，未开启合盖运行。")
         }
-        try sleepSetting.apply {
-            try beforeWrite()
-            try Self.writeGlobalSleepPreference(true, using: writer)
+        try beforeWrite()
+        try Self.writeGlobalSleepPreference(true, using: writer)
+        // fault-point: setting.submitted
+    }
+
+    @ServiceActor private lazy var settingReader = ServiceReadLane("sleep-setting")
+
+    @ServiceActor func observeSleepSetting(
+        after delay: TimeInterval, _ reply: @escaping @ServiceActor @Sendable (Bool?) -> Void
+    ) {
+        ServiceActor.queue.asyncAfter(deadline: .now() + delay) { [settingReader] in
+            ServiceActor.assumeIsolated {
+                if !settingReader.submit({ Self.flag("SleepDisabled") }, complete: reply) { reply(nil) }
+            }
         }
     }
 

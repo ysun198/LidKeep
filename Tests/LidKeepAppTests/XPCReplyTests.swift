@@ -17,7 +17,9 @@ private final class PausePeer: NSObject, NSXPCListenerDelegate, EngineProtocol, 
         connection.resume()
         return true
     }
-    func observe() {}
+    func observe(lockOnClose: Bool) {}
+    func diagnostics(withReply reply: @escaping @Sendable (Data?, String?) -> Void) { reply(nil, nil) }
+
     func request(_ data: Data, withReply reply: @escaping @Sendable (Data?, String?) -> Void) {
         guard let request = try? JSONDecoder().decode(EngineRequest.self, from: data) else {
             return reply(nil, "Invalid request")
@@ -44,6 +46,38 @@ final class XPCReplyTests: XCTestCase {
             instance: instance, active: true, powerReads: 1, ownershipWrites: 1, guardianRequests: 1,
             revision: revision)
         return result
+    }
+
+    func testLockProofRequiresTheBoundConnectionLiveGenerationAndRealLock() async {
+        let listener = NSXPCListener.anonymous()
+        let link = ServiceChannel.Link(connection: NSXPCConnection(listenerEndpoint: listener.endpoint))
+        defer {
+            link.invalidate()
+            listener.invalidate()
+        }
+        let desktop = TestLidDesktop()
+        let controller = LidLockController(desktop: desktop, wait: { _ in })
+        let id = UUID().uuidString
+        let deadline = ContinuousTime.now() + Configuration.lockConfirmationTimeout
+        controller.bind(lidSnapshot(id, true, 1), engine: link, recovery: nil)
+        let unlocked = await controller.confirmLock(on: link.id, session: id, before: deadline)
+        XCTAssertFalse(unlocked)
+        desktop.data.withLock { $0.console = .locked }
+        let valid = await controller.confirmLock(on: link.id, session: id, before: deadline)
+        XCTAssertTrue(valid)
+        desktop.data.withLock { $0.console = .unlocked }
+        let reused = await controller.confirmLock(on: link.id, session: id, before: deadline)
+        XCTAssertFalse(reused)
+        desktop.data.withLock { $0.console = .locked }
+        for (owner, generation, time) in [(UUID(), id, deadline), (link.id, "old", deadline), (link.id, id, 0)] {
+            let stale = await controller.confirmLock(on: owner, session: generation, before: time)
+            XCTAssertFalse(stale)
+        }
+        controller.disconnect()
+        let detached = await controller.confirmLock(on: link.id, session: id, before: deadline)
+        XCTAssertFalse(detached)
+        XCTAssertEqual(desktop.state.locks, 0)
+        XCTAssertEqual(desktop.state.idleRequests, 0)
     }
 
     func testKnownCloseArmsBeforeLidIOAndSurvivesPushOrFastReopen() async {
@@ -302,13 +336,13 @@ final class XPCReplyTests: XCTestCase {
         }
     }
 
-    func testOnlyLostMutationRepliesRequireDetachingTheOwner() {
+    func testOnlyLostStartOrPauseRepliesRequireDetachingTheOwner() {
         let timeout = ReplyTimeout()
         XCTAssertFalse(timeout.requiresDisconnect(for: .status))
         XCTAssertFalse(timeout.requiresDisconnect(for: .heartbeat))
         XCTAssertTrue(timeout.requiresDisconnect(for: .pause))
-        XCTAssertTrue(timeout.requiresDisconnect(for: .setDuration(minutes: .never)))
-        XCTAssertTrue(timeout.requiresDisconnect(for: .updatePolicy(BatteryPolicy(allowsBattery: true))))
+        XCTAssertFalse(timeout.requiresDisconnect(for: .setDuration(minutes: .never)))
+        XCTAssertFalse(timeout.requiresDisconnect(for: .updatePolicy(BatteryPolicy(allowsBattery: true))))
         XCTAssertTrue(
             timeout.requiresDisconnect(
                 for: .start(
@@ -350,7 +384,7 @@ final class XPCReplyTests: XCTestCase {
                 clientIsCurrent: { _, _ in true },
                 recoveryPulse: {
                     RecoveryPulse(
-                        bootID: "test", uptime: issued, desktopAllowsControl: true)
+                        bootID: "test", uptime: issued, desktopAllowsControl: true, powerDeadline: issued + 5)
                 }, revokeRecovery: { _, _ in },
                 armRecovery: { _, reply in delayed.withLock { $0 = reply } },
                 makeSessionGuardian: { _ in StartGuardian() })
@@ -394,6 +428,9 @@ private final class StartPower: KeepAwakeApplying {
     private var disabled = false
     func sample() -> PowerSample { PowerSample(onAC: true, batteryPercent: 80, sleepDisabled: disabled) }
     func readSleepDisabled() -> Bool? { disabled }
+    func observeSleepSetting(after delay: TimeInterval, _ reply: @escaping @ServiceActor @Sendable (Bool?) -> Void) {
+        reply(readSleepDisabled())
+    }
     func enableKeepAwake(beforeWrite: () throws -> Void) throws {
         try beforeWrite()
         enableWrites += 1

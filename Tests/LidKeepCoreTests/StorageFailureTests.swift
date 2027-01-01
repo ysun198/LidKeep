@@ -233,15 +233,16 @@ final class StorageFailureTests: XCTestCase {
             let file = h.folder.appendingPathComponent("state.lock")
             let full = try Data(contentsOf: file)
             let reader = h.recoveryStore
-            XCTAssertEqual(full.count, 80)
+            XCTAssertEqual(full.count, 153)
             for end in 0...full.count {
                 try full.prefix(end).write(to: file)
                 XCTAssertEqual(reader.committedEdit(edit), end >= 16)
                 XCTAssertEqual(reader.switchReturned(for: duty), end >= 48)
                 XCTAssertEqual(reader.powerSettled(for: duty), end >= 80)
+                XCTAssertEqual(reader.progress(for: duty), end == full.count ? .applied : .writePending)
             }
             // Moving a valid digest to the other field cannot change its meaning.
-            try (full.prefix(16) + full.suffix(32) + full[16..<48]).write(to: file)
+            try (full.prefix(16) + full[48..<80] + full[16..<48]).write(to: file)
             XCTAssertFalse(reader.switchReturned(for: duty))
             XCTAssertFalse(reader.powerSettled(for: duty))
             XCTAssertEqual(try reader.switchJournal()?.stage, .writePending)
@@ -500,7 +501,7 @@ final class StorageFailureTests: XCTestCase {
             h.power.failDisable = false
             h.health.pulse = RecoveryPulse(
                 bootID: "boot-A", uptime: 102, desktopAllowsControl: true,
-                revocation: h.recovery.revocation)
+                revocation: h.recovery.revocation, powerDeadline: 107)
             let late = try h.engine.heartbeat(sessionID: "app-A", now: 102, consoleUID: h.uid)
             XCTAssertEqual(late.mode, .paused)
             XCTAssertEqual(h.power.lidOverride, false)

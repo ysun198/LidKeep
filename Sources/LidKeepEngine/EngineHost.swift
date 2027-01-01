@@ -11,7 +11,6 @@ package final class EngineHost: ServiceHost {
     let runtime: EngineRuntime
     let listener: VerifiedListener
     let notifications: PowerChangeObserver
-    private let pressure: DispatchSourceMemoryPressure
 
     package init() throws {
         SessionGuardian.runIfRequested()
@@ -19,7 +18,7 @@ package final class EngineHost: ServiceHost {
         let team = Configuration.signingTeamID
         runtime = try EngineRuntime(store: store, team: team)
         let runtime = runtime
-        runtime.installation = try InstallationObserver(queue: ServiceActor.queue, stateDirectory: store.directory) {
+        runtime.installation = try InstallationObserver(stateDirectory: store.directory) {
             [weak runtime] in ServiceActor.enqueue { [weak runtime] in runtime?.retire() }
         }
         listener = try VerifiedListener(
@@ -36,25 +35,13 @@ package final class EngineHost: ServiceHost {
         runtime.listener = listener
         notifications = try PowerChangeObserver(
             queue: ServiceActor.queue, sleepGate: runtime.sleepGate, signals: runtime.power.signals,
+            monitorConsole: true,
             action: { change in ServiceActor.assumeIsolated { runtime.synchronizePower(change) } },
             reset: { ServiceActor.assumeIsolated { runtime.resetForPowerTransition() } })
-        // All fallible setup precedes native event delivery. A failed start
-        // must never release an inactive dispatch source.
-        pressure = DispatchSource.makeMemoryPressureSource(
-            eventMask: [.normal, .warning, .critical], queue: ServiceActor.queue)
-        pressure.setEventHandler { [weak self] in
-            ServiceActor.assumeIsolated {
-                guard let self else { return }
-                self.runtime.memoryPressureChanged(self.pressure.data)
-            }
-        }
-        pressure.activate()
         runtime.power.refresh()
         listener.start()
         runtime.changed()
     }
 
     package func shutDown() throws { try runtime.controller.retire() }
-
-    deinit { pressure.cancel() }
 }

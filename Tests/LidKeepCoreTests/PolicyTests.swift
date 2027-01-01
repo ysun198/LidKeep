@@ -215,7 +215,7 @@ final class PolicyTests: XCTestCase {
 
     func testWatchdogCanOnlyRenewAnUnexpiredContractAtReceipt() {
         let now = 10.0
-        let limit = now + Configuration.recoveryTimeout
+        let limit = now + Configuration.powerObservationTimeout
         func window(_ until: Double) -> SessionProtection.Deadlines {
             .init(renewBefore: until, restoreBy: until)
         }
@@ -227,9 +227,9 @@ final class PolicyTests: XCTestCase {
             XCTAssertNil(current.accepting(window(invalid), at: now))
         }
         XCTAssertEqual(current.accepting(window(limit), at: now), window(limit))
-        let bootstrap = now + Configuration.engineTimeout
-        XCTAssertEqual(window(bootstrap + 0.5).validated(at: now), window(bootstrap))
-        XCTAssertNil(window(bootstrap + 0.51).validated(at: now))
+        XCTAssertEqual(window(limit).validated(at: now), window(limit))
+        XCTAssertNil(window(limit.nextUp).validated(at: now))
+        XCTAssertNil(window(now + Configuration.recoveryTimeout).validated(at: now))
         XCTAssertEqual(window(limit).accepting(window(now + 1), at: now), window(now + 1))
     }
 
@@ -423,6 +423,7 @@ final class PolicyTests: XCTestCase {
         }
         XCTAssertFalse(
             LeaseRules.recoveryAlive(
-                RecoveryPulse(bootID: "old", uptime: 10, desktopAllowsControl: true), bootID: "new", now: 10))
+                RecoveryPulse(bootID: "old", uptime: 10, desktopAllowsControl: true, powerDeadline: 15), bootID: "new",
+                now: 10, continuousNow: 10))
     }
 }

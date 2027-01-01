@@ -22,7 +22,7 @@ public enum LidSleepAssertions: Equatable, Sendable {
         var metrics = Inspection()
         defer {
             let end = ContinuousTime.now()
-            if end - start >= RenewalCadence.slow {
+            if end - start >= Configuration.slowOperation {
                 let inspectCPU = ContinuousTime.threadCPU() - cpu - copyCPU
                 let logger = Logger(subsystem: Configuration.appID, category: "power-claims")
                 logger.notice(

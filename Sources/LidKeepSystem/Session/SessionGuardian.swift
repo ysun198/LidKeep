@@ -38,7 +38,7 @@ public final class SessionGuardian: SessionGuarding {
         }
     }
 
-    private static let logger = Logger(subsystem: Configuration.appID, category: "session-guardian")
+    private nonisolated static let logger = Logger(subsystem: Configuration.appID, category: "session-guardian")
     private static let startUnavailable = "保护服务尚未准备好，请稍后重试。"
     private static let maximumPermitSize = 2048
     // fault-point: watchdog.fields
@@ -156,6 +156,7 @@ public final class SessionGuardian: SessionGuarding {
             )
             throw ServiceError("独立保护已结束。")
         }
+        guard next != deadlines else { return }
         let data = Self.renewalMessage(next, request: request, submitted: now)
         let written = data.withUnsafeBytes {
             Darwin.write(commands.fileHandleForWriting.fileDescriptor, $0.baseAddress, $0.count)
@@ -170,6 +171,7 @@ public final class SessionGuardian: SessionGuarding {
         if elapsed >= 0.25 {
             Self.logger.notice("Slow watchdog write seconds=\(elapsed, privacy: .public)")
         }
+        // fault-point: watchdog.submitted
         deadlines = next
     }
 
@@ -185,7 +187,7 @@ public final class SessionGuardian: SessionGuarding {
         return data
     }
 
-    private static func readRenewal(from fd: Int32) -> (
+    private nonisolated static func readRenewal(from fd: Int32) -> (
         deadlines: SessionProtection.Deadlines, request: TimeInterval, submitted: TimeInterval
     )? {
         var words = (UInt64(0), UInt64(0), UInt64(0), UInt64(0))
@@ -207,6 +209,7 @@ public final class SessionGuardian: SessionGuarding {
             try? commands.fileHandleForWriting.close()
         }
         guard ready else { return }
+        // fault-point: watchdog.disarming
         var command = Message.disarm.rawValue
         guard write(commands.fileHandleForWriting.fileDescriptor, &command, 1) == 1 else {
             throw ServiceError("独立保护连接已结束。")
@@ -257,7 +260,7 @@ public final class SessionGuardian: SessionGuarding {
 
     /// Measured by the child, never fed back into permission or expiry.
     /// No acknowledgement, extra reader, or dependency on a responsive parent.
-    @ServiceActor struct Receipts {
+    struct Receipts: Sendable {
         private(set) var count: UInt64 = 0
         private(set) var minimum = TimeInterval.infinity
         private(set) var longestDelivery: TimeInterval = 0
@@ -265,7 +268,6 @@ public final class SessionGuardian: SessionGuarding {
         mutating func accept(
             request: TimeInterval, submitted: TimeInterval, received: TimeInterval, until: TimeInterval
         ) {
-            guard request > 0 else { return }  // The same proof may be rechecked during a transaction.
             let delivery = received - submitted
             let remaining = until - received
             count &+= 1
@@ -273,7 +275,7 @@ public final class SessionGuardian: SessionGuarding {
             minimum = min(minimum, remaining)
             longestDelivery = max(longestDelivery, delivery)
             let count = self.count
-            if low || delivery >= RenewalCadence.slow || remaining < Configuration.recoveryRequestTimeout {
+            if low || delivery >= Configuration.slowOperation || remaining < Configuration.recoveryRequestTimeout {
                 logger.notice(
                     "Watchdog accepted sent=\(request, privacy: .public) received=\(received, privacy: .public) delivery=\(delivery, privacy: .public) headroom=\(remaining, privacy: .public) count=\(count, privacy: .public)"
                 )
@@ -284,10 +286,11 @@ public final class SessionGuardian: SessionGuarding {
     /// Only an independently confirmed disarm can return normally. The caller
     /// retains the restoration duty on timeout, malformed data or pipe closure.
     @discardableResult
-    static func waitForDisarm(
+    nonisolated static func waitForDisarm(
         from fd: Int32, deadlines: inout SessionProtection.Deadlines, mayDisarm: () -> Bool
     ) throws -> Receipts {
         var receipts = Receipts()
+        // fault-point: watchdog.waiting
         while true {
             let byte = try readByte(from: fd, before: deadlines.restoreBy)
             switch Message(rawValue: byte) {
@@ -312,15 +315,20 @@ public final class SessionGuardian: SessionGuarding {
                 }
                 let previous = deadlines.renewBefore
                 deadlines = renewed
-                // fault-point: watchdog.accepted
-                receipts.accept(request: frame.request, submitted: frame.submitted, received: received, until: previous)
+                // Measure every actual extension, including power-only updates.
+                // A tightening or a new restoration margin is not a renewal.
+                if renewed.renewBefore > previous {
+                    // fault-point: watchdog.accepted
+                    receipts.accept(
+                        request: frame.request, submitted: frame.submitted, received: received, until: previous)
+                }
             case .ready, nil: throw ChannelFailure.unexpectedReply(byte)
             }
         }
     }
 
-    /// The writer has been fenced and the activation lock is still held. This
-    /// path can restore even when the other service holds the transaction lock.
+    /// An enabling write is no longer possible. The activation lock still
+    /// excludes a successor even if a service holds the transaction lock.
     static func restoreUntilConfirmed(
         _ restoration: SleepRestoration, duty: RootStore.SwitchDuty,
         retry: () -> Void = { Thread.sleep(forTimeInterval: Configuration.recoveryRetryInterval) },
@@ -331,6 +339,8 @@ public final class SessionGuardian: SessionGuarding {
             do {
                 try restoration.restorePower(for: duty)
                 return
+            } catch let pending as SleepRestoration.Pending {
+                Thread.sleep(forTimeInterval: pending.delay)
             } catch {
                 if !reportedFailure {
                     firstFailure(error)
@@ -391,7 +401,7 @@ public final class SessionGuardian: SessionGuarding {
             let power: any SleepRestoring = SystemPower()
             do {
                 let receipts = try waitForDisarm(from: STDIN_FILENO, deadlines: &deadlines) {
-                    !store.evidence(for: duty).requiresRestoration || power.readSleepDisabled() == false
+                    !store.evidence(for: duty).requiresRestoration || store.powerSettled(for: duty)
                 }
                 if receipts.count > 0 {
                     logger.notice(
@@ -407,10 +417,13 @@ public final class SessionGuardian: SessionGuarding {
             }
             // The receipt closes this activation even if the disarm message
             // never arrives. The lock still excludes the next activation.
-            if case .completed = store.evidence(for: duty) { exit(0) }
-            // Fence the exact parent process instance before clearing the flag.
-            // This relationship survives App rename/unlink and prevents PID reuse.
-            if getppid() == parent {
+            let evidence = store.evidence(for: duty)
+            if case .completed = evidence { exit(0) }
+            // A submitted return still needs independent confirmation, but the
+            // writer can no longer enable this activation. Recovery owns liveness.
+            if !evidence.requiresWriterFence {
+                logger.notice("Assisting handback generation=\(permit.generation, privacy: .public)")
+            } else if getppid() == parent {
                 // The initial parent relationship authenticates the capability;
                 // audit-token signalling keeps both signals bound to that same
                 // process incarnation even if another restorer kills it first.
@@ -423,13 +436,14 @@ public final class SessionGuardian: SessionGuarding {
                 }
             }
             if store.evidence(for: duty).requiresRestoration {
-                store.noteWatchdogTakeover(permit.generation)
+                if evidence.requiresWriterFence { store.noteWatchdogTakeover(permit.generation) }
                 restoreUntilConfirmed(
                     SleepRestoration(store: store, power: power, bootID: permit.bootID), duty: duty,
                     firstFailure: { error in
                         logger.error(
                             "Independent restoration will retry: \(error.localizedDescription, privacy: .public)")
                     })
+                // fault-point: watchdog.restored
                 logger.notice("Session watchdog restored global sleep.")
             }
             exit(0)

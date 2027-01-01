@@ -479,7 +479,7 @@ final class ActivationInterleavingTests: XCTestCase {
                     XCTAssertFalse(try authorization.get())
                     XCTAssertEqual(try h.store.completed(duty), .waitingForAC)
                     XCTAssertEqual(h.power.mutations, [true, false])
-                    XCTAssertTrue(h.recovery.activeLease?.battery.allowsBattery == true)
+                    XCTAssertEqual(h.recovery.activeLease?.battery.allowsBattery, false)
                 } else {
                     XCTAssertThrowsError(try authorization.get())
                     XCTAssertNil(h.recovery.activeLease)
@@ -500,6 +500,7 @@ final class ActivationInterleavingTests: XCTestCase {
                 XCTAssertEqual(replies.count, 1)
                 if outcome == .waiting {
                     XCTAssertEqual(try replies[0].get().session?.battery.allowsBattery, true)
+                    XCTAssertEqual(h.recovery.activeLease?.battery.allowsBattery, true)
                 } else {
                     XCTAssertThrowsError(try replies[0].get())
                     XCTAssertNil(h.engine.activeLease)
@@ -647,6 +648,7 @@ final class ActivationInterleavingTests: XCTestCase {
             let h = try Harness(continuousClock: { elapsed })
             let initial = try h.enable(.timed, minutes: 1)
             elapsed = 159.75
+            try h.health.confirmPower(at: elapsed)
             var finish: (@ServiceActor () -> Void)?
             h.health.deliverArm = { [unowned h] admission, reply in
                 let decision = Result { try h.recovery.authorize(admission, now: 101, consoleUID: h.uid) }
@@ -683,6 +685,7 @@ final class ActivationInterleavingTests: XCTestCase {
                 let initial = try h.engine.execute(
                     .start(options), sessionID: "app-A", uid: h.uid, now: 100, consoleUID: h.uid)
                 elapsed = 159.99
+                try h.health.confirmPower(at: elapsed)
                 let changed = try h.engine.execute(
                     .setDuration(minutes: .never), sessionID: "app-A", uid: h.uid, now: 101, consoleUID: h.uid)
                 XCTAssertEqual(changed.autoCloseMinutes, 0)
@@ -861,7 +864,7 @@ final class ActivationInterleavingTests: XCTestCase {
                     isCurrent: { true }, reply: { _ in })
                 XCTAssertTrue(h.engine.isPreparing)
                 XCTAssertFalse(h.engine.needsStatusProbe(now: awake + 3))
-                XCTAssertNil(h.engine.renewableLease)
+                XCTAssertEqual(h.engine.renewableLease?.clientPulse, expiry - Configuration.clientTimeout)
                 XCTAssertEqual(try h.engine.status(now: awake).control, original.control)
                 for offset in [1.0, 0.25, 0.0] {
                     awake = expiry - offset
@@ -899,12 +902,12 @@ final class ActivationInterleavingTests: XCTestCase {
                     issuedAt: elapsed),
                 sessionID: "app-A", uid: h.uid, now: awake, consoleUID: h.consoleUser, isCurrent: { true },
                 reply: { _ in })
-            let lastRenewal = try XCTUnwrap(guardProcess.renewals.last)
+            let lastRenewal = try XCTUnwrap(guardProcess.lastGrant?.restoreBy)
             XCTAssertLessThanOrEqual(lastRenewal, 160 + Configuration.sessionStopGrace)
             XCTAssertNotNil(lateAdmission)
             elapsed = 159.5
             _ = try h.engine.advanceLiveness(now: awake, consoleUID: h.uid)
-            XCTAssertEqual(guardProcess.renewals.last, lastRenewal)
+            XCTAssertEqual(guardProcess.lastGrant?.restoreBy, lastRenewal)
             elapsed = 160
             XCTAssertTrue(try h.engine.advanceLiveness(now: awake, consoleUID: h.uid))
             try XCTUnwrap(lateAdmission)()
@@ -976,6 +979,7 @@ final class ActivationInterleavingTests: XCTestCase {
             XCTAssertEqual(initial.reason, .waitForAC)
 
             elapsed = 159.99
+            try h.health.confirmPower(at: elapsed)
             h.power.value.onAC = true
             recoveryPower.reading.onAC = true
             let store = h.store

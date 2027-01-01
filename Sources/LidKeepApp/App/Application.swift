@@ -120,7 +120,7 @@ public enum LidKeepApplication {
                     }
                 } else {
                     let uninstall = argument == "--uninstall-services"
-                    let installation = uninstall ? try InstallationObserver(queue: .main, changed: {}) : nil
+                    let installation = uninstall ? try InstallationObserver(changed: {}) : nil
                     let route: ManagedServices.MaintenanceRoute
                     if ManagedServices.usesInstaller {
                         route = try await registration.prepareForMaintenance(uninstall ? .uninstall : .stop)

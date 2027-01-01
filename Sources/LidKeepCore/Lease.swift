@@ -50,6 +50,13 @@ public struct EngineLease: Codable, Equatable, Sendable {
             && ownerUID == other.ownerUID && engine == other.engine
     }
 
+    /// An admission and independent progress can cross in transit. Callers
+    /// verify the session first. Progress never carries a change of policy.
+    package mutating func includeProgress(from other: EngineLease) {
+        enginePulse = max(enginePulse, other.enginePulse)
+        clientPulse = max(clientPulse, other.clientPulse)
+    }
+
     /// Compare signed in-memory contracts; disk never authorizes active policy.
     public func authorizes(_ live: EngineLease) -> Bool {
         isSameSession(as: live) && timing == live.timing && battery == live.battery
@@ -78,16 +85,57 @@ public struct SessionRevocation: Equatable, Sendable {
     }
 }
 
+/// The same absolute deadline can mean silence or an unresolved observation.
+/// Provenance changes the diagnosis only. It never grants additional time.
+package struct PowerWindow: Sendable, Equatable {
+    package let deadline: TimeInterval
+    package let pending: Bool
+
+    package init(deadline: TimeInterval, pending: Bool = false) {
+        self.deadline = deadline
+        self.pending = pending
+    }
+
+    package init(issued: TimeInterval, observation: TimeInterval) {
+        let limit = issued + Configuration.powerObservationTimeout
+        self.init(deadline: min(limit, observation), pending: observation <= limit)
+    }
+
+    package func limited(by other: PowerWindow) -> PowerWindow {
+        if other.deadline == deadline { return pending ? self : other }
+        return deadline < other.deadline ? self : other
+    }
+
+    /// Compare remaining durations, never timestamps from different clocks.
+    package func expiration(
+        verification: TimeInterval, awake: TimeInterval, continuous: TimeInterval,
+        observation: TimeInterval = .infinity
+    ) -> StopReason? {
+        guard deadline.isFinite, verification.isFinite, awake.isFinite, continuous.isFinite, !observation.isNaN
+        else { return .recoveryLost }
+        let evidence = verification - awake
+        let observed = min(observation, pending ? deadline : .infinity) - continuous
+        let silence = deadline - continuous
+        guard evidence > 0, observed > 0, silence > 0 else {
+            return observed <= min(silence, evidence) ? .systemStateUnknown : .recoveryLost
+        }
+        return nil
+    }
+}
+
 public struct RecoveryPulse: Sendable {
     public let bootID: String
-    public let uptime: TimeInterval
+    public package(set) var uptime: TimeInterval
+    /// Absolute on the continuous clock, independent of awake-time verification.
+    package var power: PowerWindow
     public var revocation: SessionRevocation?
     public let instanceID: String?
     public var desktopAllowsControl: Bool
     public init(
         bootID: String, uptime: TimeInterval, desktopAllowsControl: Bool, revocation: SessionRevocation? = nil,
-        instanceID: String? = nil
+        instanceID: String? = nil, powerDeadline: TimeInterval, powerPending: Bool = false
     ) {
+        power = PowerWindow(deadline: powerDeadline, pending: powerPending)
         self.bootID = bootID
         self.uptime = uptime
         self.desktopAllowsControl = desktopAllowsControl
@@ -96,69 +144,87 @@ public struct RecoveryPulse: Sendable {
     }
 }
 
-/// A renewal spends the previous proof's remaining lifetime. Both peers use
-/// the same boot's uptime, including when a queue runs its timer late.
-package struct RecoveryRenewal: Codable, Sendable {
-    package let lease: EngineLease
-    package let instanceID: String
-    package let previousUptime: TimeInterval
+/// Fixed opportunities measured from admission. A late read consumes the
+/// current opportunity. Missed ticks are never queued or replayed.
+package struct VerificationSchedule: Sendable {
+    let origin: TimeInterval
+    let interval: TimeInterval
 
-    package init?(lease: EngineLease, proof: RecoveryPulse?) {
-        guard let proof, proof.bootID == lease.bootID, let id = proof.instanceID, !id.isEmpty,
-            proof.desktopAllowsControl, proof.revocation?.generation != lease.generation
-        else { return nil }
-        self.lease = lease
-        instanceID = id
-        previousUptime = proof.uptime
+    package init(armedAt start: TimeInterval, interval: TimeInterval = Configuration.verificationInterval) {
+        origin = start
+        self.interval = interval
     }
 
-    package var expiresAt: TimeInterval { previousUptime + Configuration.recoveryTimeout }
-
-    package func isOpen(at now: TimeInterval, instanceID: String) -> Bool {
-        self.instanceID == instanceID && !instanceID.isEmpty
-            && previousUptime >= 0 && previousUptime <= lease.enginePulse && lease.enginePulse <= now
-            && now.isFinite && now < expiresAt
+    package func next(after time: TimeInterval) -> TimeInterval {
+        // Choose by comparison with a reconstructed boundary. The quotient
+        // alone can place a timestamp just before a tick on the wrong side.
+        let index = max(1, ((time - origin) / interval).rounded())
+        let tick = origin + index * interval
+        return tick > time ? tick : origin + (index + 1) * interval
     }
 }
 
-/// Only chooses when to start work. It has no access to the proof or its expiry.
-/// Keep a full proof window of faster checks after a slow cycle, even when
-/// the OS did not deliver a memory pressure notification to this daemon.
-package struct RenewalCadence {
-    package static let slow: TimeInterval = 0.25
-    private var earlyUntil: TimeInterval = 0
+/// Independent observations, anchored at the start of each read. The oldest
+/// of the two limits the grant. Arrival, retries and wall time never add time.
+package struct SafetyEvidence: Sendable {
+    package enum Source: CaseIterable { case engine, recovery }
+    package private(set) var engine: TimeInterval
+    package private(set) var recovery: TimeInterval
 
-    package init() {}
+    package private(set) var confirmed: TimeInterval
+    private let schedule: VerificationSchedule
+    private let lifetime: TimeInterval
 
-    package func expedited(at anchor: TimeInterval) -> Bool {
-        anchor < earlyUntil
+    package init(
+        armedAt start: TimeInterval, interval: TimeInterval = Configuration.verificationInterval,
+        lifetime: TimeInterval = Configuration.recoveryTimeout
+    ) {
+        self.lifetime = lifetime
+        engine = start
+        recovery = start
+        confirmed = start
+        schedule = VerificationSchedule(armedAt: start, interval: interval)
     }
 
-    package mutating func expedite(from now: TimeInterval) {
-        earlyUntil = max(earlyUntil, now + Configuration.recoveryTimeout)
-    }
+    package var nextInspection: TimeInterval { schedule.next(after: engine) }
+    package var expiresAt: TimeInterval { confirmed + lifetime }
 
-    package mutating func observe(at now: TimeInterval, lateness: TimeInterval, roundTrip: TimeInterval) {
-        if max(lateness, roundTrip) >= Self.slow { expedite(from: now) }
+    /// The caller fences the stream on revocation, edit or disconnect.
+    /// A valid observation can be newer without moving the common deadline.
+    package mutating func record(_ source: Source, started: TimeInterval, now: TimeInterval) -> Bool {
+        guard now.isFinite, now < expiresAt, started <= now else { return false }
+        switch source {
+        case .engine:
+            guard started > engine else { return false }
+            engine = started
+        case .recovery:
+            guard started > recovery else { return false }
+            recovery = started
+        }
+        // Keep both exact samples. A positive change smaller than one
+        // scheduler tick can be folded into the next grant. Never round up,
+        // defer the first grant or discard a whole late observation.
+        let candidate = min(engine, recovery)
+        if confirmed == schedule.origin || candidate >= confirmed + Configuration.schedulingResolution {
+            confirmed = candidate
+        }
+        return true
     }
 }
 
 public enum LeaseRules {
-    package static func probeInterval(expedited: Bool) -> TimeInterval {
-        let reserve = Configuration.recoverySchedulingMargin * (expedited ? 2 : 1)
-        return Configuration.recoveryTimeout - Configuration.recoveryRequestTimeout - reserve
-    }
-
-    public static func nextRecoveryProbeDelay(
-        pulse: RecoveryPulse?, lastAttempt: TimeInterval?,
-        now: TimeInterval, expedited: Bool = false
-    ) -> TimeInterval {
-        // Spend less time idle under pressure. The retry floor and the
-        // authority of the previous proof do not depend on this hint.
-        let renewal = pulse.map { $0.uptime + probeInterval(expedited: expedited) } ?? now
-        // Failed connections must not cause an immediate retry loop.
-        let retry = lastAttempt.map { $0 + Configuration.recoverySchedulingMargin } ?? now
-        return max(0, max(renewal, retry) - now)
+    /// Both ends use this rule. A shorter power limit takes effect now.
+    /// Coalesce a relaxation with the next inspection unless the existing
+    /// power window would close first. No read or heartbeat is implied.
+    package static func powerRefreshDelay(
+        through: TimeInterval, candidate: TimeInterval, now: TimeInterval, proofRemaining: TimeInterval
+    ) -> TimeInterval? {
+        if candidate < through { return 0 }
+        let remaining = through - now
+        guard through < candidate, remaining < proofRemaining else { return nil }
+        // Split a five-second observation window evenly between waiting for
+        // the regular proof and delivering a standalone update under load.
+        return remaining - Configuration.powerObservationTimeout / 2
     }
 
     public static func isFresh(_ pulse: TimeInterval, now: TimeInterval, timeout: TimeInterval) -> Bool {
@@ -167,23 +233,43 @@ public enum LeaseRules {
         pulse >= 0 && pulse <= now && now.isFinite && now - pulse < timeout
     }
 
-    public static func recoveryAlive(_ pulse: RecoveryPulse?, bootID: String, now: TimeInterval) -> Bool {
-        guard let pulse, pulse.bootID == bootID else { return false }
-        return isFresh(pulse.uptime, now: now, timeout: Configuration.recoveryTimeout)
+    public static func recoveryAlive(
+        _ pulse: RecoveryPulse?, bootID: String, now: TimeInterval, continuousNow: TimeInterval
+    ) -> Bool {
+        recoveryFailure(pulse, bootID: bootID, now: now, continuousNow: continuousNow) == nil
     }
 
-    /// Both workers must wake for the first limit in either contract.
-    /// Compare remaining durations, never raw values from different clocks.
+    package static func recoveryFailure(
+        _ pulse: RecoveryPulse?, bootID: String, now: TimeInterval, continuousNow: TimeInterval,
+        observation: TimeInterval = .infinity
+    ) -> StopReason? {
+        guard let pulse, pulse.bootID == bootID, pulse.uptime >= 0, pulse.uptime <= now, now.isFinite
+        else { return .recoveryLost }
+        return pulse.power.expiration(
+            verification: pulse.uptime + Configuration.recoveryTimeout, awake: now,
+            continuous: continuousNow, observation: observation)
+    }
+
+    /// Both services and the guardian use the same contract limits. Failure
+    /// is on awake uptime, user timing on continuous time. An edit cannot
+    /// release the earlier of the two until its commit.
+    package struct Limits {
+        let failure: TimeInterval
+        let timing: TimeInterval
+
+        package init(_ lease: EngineLease, previous: EngineLease?) {
+            failure = min(
+                min(lease.enginePulse, previous?.enginePulse ?? .infinity) + Configuration.engineTimeout,
+                min(lease.clientPulse, previous?.clientPulse ?? .infinity) + Configuration.clientTimeout)
+            timing = min(lease.timing.deadline ?? .infinity, previous?.timing.deadline ?? .infinity)
+        }
+    }
+
     public static func nextCheckDelay(
         for lease: EngineLease, previous: EngineLease? = nil, now: TimeInterval, continuousNow: TimeInterval
     ) -> TimeInterval {
-        func delay(_ contract: EngineLease) -> TimeInterval {
-            min(
-                contract.clientPulse + Configuration.clientTimeout - now,
-                contract.enginePulse + Configuration.engineTimeout - now,
-                (contract.timing.deadline ?? .infinity) - continuousNow)
-        }
-        return min(delay(lease), previous.map(delay) ?? .infinity)
+        let limits = Limits(lease, previous: previous)
+        return min(limits.failure - now, limits.timing - continuousNow)
     }
 
     /// Until the edit commits, check both contracts with exactly one observation.

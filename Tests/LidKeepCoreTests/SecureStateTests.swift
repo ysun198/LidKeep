@@ -52,7 +52,7 @@ final class SecureStateTests: XCTestCase {
             for data in [journal, Data("{}".utf8), Data("truncated".utf8)] {
                 try data.write(to: url)
                 XCTAssertFalse(h.recoveryStore.switchReturned(for: duty))
-                XCTAssertEqual(try h.recoveryStore.switchJournal()?.stage, .writePending)
+                XCTAssertEqual(try h.recoveryStore.switchJournal()?.stage, .applied)
             }
             try FileManager.default.removeItem(at: url)
             XCTAssertFalse(h.recoveryStore.switchReturned(for: duty))
@@ -67,7 +67,7 @@ final class SecureStateTests: XCTestCase {
             try h.enable(at: 102)
             XCTAssertFalse(h.store.switchReturned(for: duty))
             XCTAssertFalse(h.store.switchReturned(for: wrongID))
-            XCTAssertEqual(try h.store.switchJournal()?.stage, .writePending)
+            XCTAssertEqual(try h.store.switchJournal()?.stage, .applied)
         }
     }
 

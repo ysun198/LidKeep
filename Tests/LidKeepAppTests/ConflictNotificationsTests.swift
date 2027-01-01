@@ -171,7 +171,8 @@ final class ConflictNotificationsTests: XCTestCase {
         let center = TestNotificationCenter(.authorized)
         let notifications = ConflictNotifications(center: center)
         let reasons: [StopReason] = [
-            .externalSetting, .conflictingTool, .systemStateUnknown, .clientLost, .engineLost, .recoveryLost,
+            .externalSetting, .conflictingTool, .systemStateUnknown, .lockUnconfirmed, .clientLost, .engineLost,
+            .recoveryLost,
             .powerUnavailable, .waiting, .systemSleep,
         ]
         for reason in reasons {

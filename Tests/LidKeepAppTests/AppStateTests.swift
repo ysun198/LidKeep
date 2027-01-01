@@ -8,6 +8,8 @@ import XCTest
 @MainActor
 private final class FakeEngine: EngineServing {
     var safetyLink: ServiceChannel.Link? { nil }
+    var onConfirmLock: ConfirmLidLock?
+    var lockOnClose = true
     var onControl: (@Sendable (UUID, EngineSnapshot) -> Void)?
     var onSnapshot: ((EngineSnapshot) -> Void)?
     var onDisconnect: (() -> Void)?

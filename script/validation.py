@@ -36,32 +36,53 @@ ACTIVATION_CASES = {
     'deadline-after-write': ('activation-expire',),
 }
 PRE_ENABLE_EXITS = ('after-journal', 'after-guardian', 'after-arm', 'after-write-intent', 'after-preference')
-# Each process case needs a specific observation in addition to a restored power setting.
-TIMED_FAULTS = {'parallel-checks', 'conflict-during-proof', 'desktop-stall',
-                'parallel-proofs', 'local-expiry', 'pressure-stall'}
-WATCHDOG_RECEIPTS = {'opening-spike', 'watchdog-delivery', 'parallel-checks', 'desktop-stall',
-                     'parallel-proofs', 'pressure-stall'}
+# Live probe conditions must be observable before collecting the process logs.
+POWER_EXPIRY = {'power-expiry', 'power-queue-expiry'}
+RENEWAL_TRACES = {'observation-stall', 'renewal-latency', 'control-freeze', 'serial-reads', 'evidence-delivery',
+                  'opening-spike', 'watchdog-delivery'}
+WATCHDOG_RECEIPTS = RENEWAL_TRACES | {'parallel-checks', 'desktop-stall', 'power-stall', 'control-stall',
+                     'parallel-proofs', 'publication-gap'}
+STOP_REASONS = {
+    **dict.fromkeys(POWER_EXPIRY | {'remote-power-expiry'}, 'systemStateUnknown'),
+    **dict.fromkeys(('local-expiry', 'remote-expiry'), 'recoveryLost'),
+    **dict.fromkeys(('scheduled-conflict', 'conflict-during-proof'), 'conflictingTool'),
+    'power-veto': 'thermal',
+}
+TIMED_FAULTS = WATCHDOG_RECEIPTS | set(STOP_REASONS)
+POWER_HOLD = {'control-stall': 3.3, 'power-stall': 6.8, 'power-expiry': 6.8, 'power-queue-expiry': 5.5,
+              'remote-power-expiry': 5.6}
+# Durations are shared with the injector. The acceptance bounds below
+# describe the contract independently of the measured hold times.
+IDENTITY_HOLD = 2.1
+RETURN_HOLD = .65
+STOP_GRACE = .25
+TRACE_PRECISION = .00001
 PROCESS_OBSERVATIONS = {
     'parallel-proofs': ('sameEngine', 'sameActivation', 'renewalsContinued', 'noExpiry'),
-    'pressure-stall': ('sameEngine', 'sameActivation', 'renewalsContinued', 'sampleAdvanced'),
-    'local-expiry': ('sameEngine', 'sameSessionStopped', 'proofExpired', 'lateReadDiscarded'),
+    'publication-gap': ('sameEngine', 'sameActivation', 'renewalsContinued', 'skippedPublication'),
+    'local-expiry': ('sameEngine', 'sameSessionStopped', 'lateReadDiscarded'),
+    'remote-expiry': ('sameEngine', 'sameSessionStopped', 'lateReadDiscarded'),
+    'remote-power-expiry': ('sameEngine', 'sameSessionStopped', 'lateReadDiscarded'),
     'parallel-checks': ('sameEngine', 'sameActivation', 'renewalsContinued', 'noExpiry'),
     'desktop-stall': ('sameEngine', 'sameActivation', 'renewalsContinued', 'noExpiry'),
-    'conflict-during-proof': ('sameEngine', 'sameSessionStopped', 'conflictVeto', 'lateReadDiscarded'),
+    'conflict-during-proof': ('sameEngine', 'sameSessionStopped', 'lateReadDiscarded'),
+    'scheduled-conflict': ('sameEngine', 'sameSessionStopped', 'lateReadDiscarded'),
     **{name: ('engineExited',) for name in PRE_ENABLE_EXITS},
     'engine-stop': ('engineStopped',),
     'recovery-stop': ('recoveryStopped',),
+    'silent-power-stop': ('recoveryStopped',),
     'both-stop': ('engineStopped', 'recoveryStopped'),
     'recovery-lock-stall': ('engineExited',),
     'power-stall': ('sameEngine', 'sameActivation', 'renewalsContinued', 'confirmedIndependently'),
-    'power-expiry': ('sameEngine', 'sameSessionStopped', 'unknownPower', 'lateReadDiscarded', 'renewalsContinued'),
-    'power-queue-expiry': ('sameEngine', 'sameSessionStopped', 'unknownPower', 'lateReadDiscarded', 'renewalsContinued'),
+    'power-expiry': ('sameEngine', 'sameSessionStopped', 'lateReadDiscarded'),
+    'power-queue-expiry': ('sameEngine', 'sameSessionStopped', 'lateReadDiscarded'),
     'watchdog-delivery': ('sameEngine', 'sameActivation', 'renewalsContinued', 'noExpiry'),
-    'opening-spike': ('sameEngine', 'sameActivation', 'firstExpedited', 'renewalsContinued', 'withinDeadline'),
+    'opening-spike': ('sameEngine', 'sameActivation', 'independentChecks', 'renewalsContinued', 'withinDeadline'),
     'control-stall': ('sameEngine', 'sameActivation', 'renewalsContinued', 'noExpiry'),
-    'power-veto': ('sameEngine', 'sameSessionStopped', 'thermalVeto', 'lateReadDiscarded'),
-    'observation-stall': ('sameEngine', 'sameActivation', 'readerDelayed', 'renewalsContinued', 'withinDeadline'),
-    'renewal-latency': ('sameEngine', 'sameActivation', 'expedited', 'renewalsContinued', 'withinDeadline'),
+    'power-veto': ('sameEngine', 'sameSessionStopped', 'criticalSample', 'lateReadDiscarded'),
+    'observation-stall': ('sameEngine', 'sameActivation', 'renewalsContinued', 'withinDeadline'),
+    **{case: ('sameEngine', 'sameActivation', 'independentChecks', 'renewalsContinued', 'withinDeadline')
+       for case in ('renewal-latency', 'control-freeze', 'serial-reads', 'evidence-delivery')},
     'before-restore': ('engineExited',),
     'after-switch-return': ('engineStopped', 'returnedWhileStopped', 'engineExited', 'idleReplacement'),
     'edit-before-commit': ('sameSessionStopped', 'recoveryAppliedOldLimit', 'batterySample', 'noRelaxation', 'sameEngine'),
@@ -250,13 +271,23 @@ def saw_fault(name, observed):
     return all(observed.get(event) is True for event in PROCESS_OBSERVATIONS[name])
 
 
-# Four controlled stalls prevent a second proof. Read the policy deadline,
-# the service decision and the independent native observation separately.
-DEADLINE_CASES = {'engine-stop', 'both-stop', 'recovery-stop', 'recovery-lock-stall'}
+# Several processes can report expiry for the same generation. Require the
+# decision from the process responsible for returning the setting in this test.
+DEADLINE_CASES = {
+    'engine-stop': 'watchdog',
+    'both-stop': 'watchdog',
+    'recovery-stop': 'engine',
+    'silent-power-stop': 'engine',
+    'recovery-lock-stall': 'watchdog',
+}
+
+
+DEADLINE_SIGNALS = {'silent-power-stop': 'unforwarded', 'recovery-lock-stall': 'recovery-locked'}
 
 
 def valid_stop_timing(name, timing, elapsed):
     if not isinstance(timing, dict) or type(elapsed) not in (int, float): return False
+    if timing.get('source') != DEADLINE_CASES[name]: return False
     keys = ('requested', 'proof', 'on', 'decision', 'off')
     watchdog = timing.get('source') == 'watchdog'
     if watchdog: keys += ('renew_before', 'restore_by')
@@ -265,52 +296,242 @@ def valid_stop_timing(name, timing, elapsed):
     request, proof, on, decision, off = values[:5]
     # 14s is only a harness timeout. Start-up and process discovery cannot
     # consume the restoration allowance. Probe samples the flag every 100 ms.
+    # With no further publication the independent power window closes first.
     due = proof + 5
+    if name in DEADLINE_SIGNALS:
+        signal = timing.get('signal')
+        if type(signal) not in (int, float) or not on <= signal < due: return False
     if not request <= proof <= on < due or off - request > elapsed + .002: return False
     if watchdog:
         before, restore = values[5:]
         # Clock translation samples uptime and continuous time back-to-back.
-        if abs(before - due) > .025 or abs(restore - before - .25) > .0001: return False
+        if abs(before - due) > .025 or abs(restore - before - STOP_GRACE) > .0001: return False
         due = restore
-    elif name != 'recovery-stop' or timing.get('source') != 'engine':
-        return False
-    return due - .025 <= decision <= due + .25 and decision <= off <= due + .5
+    return due - .025 <= decision <= due + STOP_GRACE and decision <= off <= due + .5
 
 
-def valid_intervals(name, events, elapsed, off):
-    """All offsets are relative to the same acknowledged session."""
+def matched_extensions(events, receipt):
+    """Pair each submission with the child's copy and its consumption time."""
+    delivery = []
+    for kind, received in [('proof', 'accepted'), ('limit', 'extended')]:
+        sent = events.get('engine-' + kind, [])
+        arrivals = events.get(received, [])
+        if sent != events.get('watchdog-' + kind, []) or len(sent) != len(arrivals): return False
+        delivery.extend(end - start for start, end in zip(sent, arrivals))
+    if not delivery or min(delivery) < 0: return False
+    if receipt is None: return True
+    return (isinstance(receipt, dict) and type(receipt.get('count')) is int and receipt['count'] == len(delivery)
+            and type(receipt.get('delivery')) in (int, float) and 0 <= receipt['delivery'] < 5
+            and abs(max(delivery) - receipt['delivery']) <= TRACE_PRECISION)
+
+
+def valid_power_trace(name, at, events, off, sampled):
+    signal, delivered = at('power-signal'), at('power-delivered')
+    queued = name == 'power-queue-expiry'
+    if not 0 < signal <= delivered <= at('power-events'): return False
+    if queued and not 1.15 <= delivered - signal < 3: return False
+    duration = POWER_HOLD[name]
+    lanes = ['power-events'] if name == 'power-stall' else ['power-events', 'power-confirmation']
+    for lane in lanes:
+        start, done = at(lane), at(lane + '-done')
+        if not (delivered <= start and duration - TRACE_PRECISION <= done - start and done <= sampled): return False
+    if name == 'power-stall': return off is None
+    if not signal + 1.975 <= at('power-confirmation') < signal + 5: return False
+    if name == 'control-stall': return off is None
+    cutoff = at('renew-before')
+    if name == 'power-expiry':
+        owners = [role for role in ('engine', 'recovery') if role + '-return-start' in events]
+        if len(owners) != 1: return False
+        start, end = (at(owners[0] + '-return-' + step) for step in ('start', 'end'))
+        if not (cutoff - .025 <= start < cutoff + STOP_GRACE <= at('watchdog-restored') < end <= sampled
+                and end - start >= RETURN_HOLD - TRACE_PRECISION): return False
+    return (type(off) in (int, float) and 4.975 <= cutoff - signal <= 5.025
+            and cutoff - .025 <= off <= cutoff + .5
+            and all(at(lane) < cutoff and off < at(lane + '-done') for lane in lanes)
+            and all(sum(signal < t < min(cutoff, off) for t in events.get(k, [])) >= 2
+                    for k in ('engine-verified', 'recovery-verified')))
+
+
+def valid_intervals(name, events, elapsed, off, sampled):
+    """One continuous clock from start submission, including the initial binding."""
     if not isinstance(events, dict): return False
+    repeated = {'accepted', 'extended', 'peer-published', 'power-only', 'engine-verified', 'recovery-verified',
+                'engine-proof', 'engine-limit', 'watchdog-proof', 'watchdog-limit', 'engine-advanced'}
     for key, times in events.items():
-        if not isinstance(times, list) or not times or (key != 'accepted' and len(times) != 1): return False
-        if not all(type(t) in (float, int) and -.5 < t < elapsed for t in times): return False
+        if not isinstance(times, list) or not times or (key not in repeated and len(times) != 1): return False
+        if not all(type(t) in (float, int) and 0 <= t < elapsed for t in times): return False
+        if times != sorted(set(times)): return False
+
     def at(key):
         return events.get(key, [math.nan])[0]
 
-    if name in {'desktop-stall', 'pressure-stall'}:
-        lane, minimum = ('desktop', 6.25) if name == 'desktop-stall' else ('pressure-hint', 3.25)
+    extensions = events.get('extended', [])
+    if name in POWER_HOLD:
+        return valid_power_trace(name, at, events, off, sampled)
+    if name == 'power-veto':
+        return type(off) in (float, int) and 0 < at('power-veto') <= off < 5 and at('power-veto') <= at('power-pair-done') <= sampled
+    if name in RENEWAL_TRACES:
+        arrivals = events.get('accepted', [])
+        if off is not None or len(arrivals) < 2:
+            return False
+
+        def stall(lane, duration):
+            start, end = at(lane + '-start'), at(lane + '-end')
+            return start > 0 and end - start >= duration - TRACE_PRECISION
+
+        first = arrivals[0]
+        if name == 'observation-stall':
+            return (stall('owner-read', 6.8)
+                    and sum(at('owner-read-start') < t < at('owner-read-end') for t in set(arrivals)) >= 2)
+        if name in {'control-freeze', 'evidence-delivery', 'watchdog-delivery'}:
+            lane = {'control-freeze': 'engine-freeze', 'evidence-delivery': 'engine-delivery',
+                    'watchdog-delivery': 'watchdog-delivery'}[name]
+            return stall(lane, .45 if name == 'watchdog-delivery' else 1.1) and at(lane + '-end') <= first
+        remote = at('recovery-identity-end')
+        if not stall('recovery-identity', IDENTITY_HOLD) or first < remote: return False
+        if name == 'serial-reads':
+            return (stall('recovery-next', IDENTITY_HOLD) and remote <= at('recovery-next-start')
+                    and len(events.get('power-only', [])) == 1
+                    and at('recovery-identity-start') < at('power-only')
+                    and sum(at('power-only') <= t < remote for t in extensions) == 1
+                    and first < at('recovery-next-end') <= max(arrivals))
+        if name == 'opening-spike':
+            handled = events.get('power-direct', []) + events.get('power-coalesced', [])
+            return (len(handled) == 1 and 0 < at('power-opening') <= handled[0] < at('engine-progress-start')
+                    and stall('engine-progress', 1.1) and at('engine-progress-end') <= first)
+        return (stall('engine-dispatch', 1.1) and stall('engine-progress', 1.5)
+                and at('recovery-identity-start') < at('engine-dispatch-end') <= at('engine-progress-start')
+                and at('engine-progress-start') < remote <= first < at('engine-progress-end'))
+
+    if name == 'publication-gap':
+        accepted = set(events.get('accepted', []))
+        return off is None and len(accepted) >= 2 and 0 < at('dropped') < min(accepted)
+    if name == 'desktop-stall':
+        lane, minimum = 'desktop', 6.25
         start, end = at(lane + '-start'), at(lane + '-end')
         receipts = {t for t in events.get('accepted', []) if start < t < end}
         return off is None and end - start >= minimum and len(receipts) >= 2
-    local, done = at('engine-identity-start'), at('engine-identity-end')
-    if name == 'local-expiry':
-        return (type(off) in (int, float) and 4.8 <= off <= 5.5 and local < off < done
-                and done - local >= 4.25 and 'accepted' not in events and local < at('peer-replied') < off)
+    local, done = at('engine-dispatch-start'), at('engine-dispatch-end')
+    if name in {'local-expiry', 'remote-expiry'}:
+        if name == 'remote-expiry':
+            local, done = at('recovery-identity-start'), at('recovery-identity-end')
+            witness = 'power-only'
+        else:
+            witness = 'peer-published'
+        cutoff = at('renew-before')
+        return (matched_extensions(events, None) and type(off) in (int, float) and 0 < at('engine-armed') < local
+                and 5.975 <= cutoff - at('engine-armed') <= 6.025 and cutoff - .025 <= off <= cutoff + .5
+                and local < off < done <= sampled and done - local >= 4.25 and 'accepted' not in events
+                and any(0 < at(witness) <= t < cutoff for t in extensions))
     start, end = at('recovery-identity-start'), at('recovery-identity-end')
     if name == 'parallel-proofs':
         receipts = events.get('accepted', [])
         return (off is None and done - local >= 2.15 and end - start >= 1.75
                 and min(done, end) - max(local, start) >= 1.5
                 and len(set(receipts)) >= 2 and min(receipts) >= max(done, end))
-    if name == 'conflict-during-proof':
+    if name in {'conflict-during-proof', 'scheduled-conflict'}:
         return (type(off) in (float, int) and end - start >= 3.45
-                and start < at('claim') <= off < min(end, 5))
-    other_start, other_end = at('renewal-claims-start'), at('renewal-claims-end')
-    return (off is None and start < end and other_start < other_end
-            and min(end, other_end) - max(start, other_start) >= 1.5)
+                and start < at('claim') <= off < min(end, 5) and end <= sampled)
+    lanes = ('recovery-identity', 'renewal-claims')
+    if not all(key + suffix in events for key in lanes for suffix in ('-start', '-end')): return False
+    return off is None and len(events.get('accepted', [])) >= 2 and min(at(k + '-end') for k in lanes) - max(at(k + '-start') for k in lanes) >= 1.5
+
+
+def valid_observation(name, case, elapsed):
+    """A probe can report a stop only for its own, previously observed, active generation."""
+    ack, sampled, on = (case.get(k) for k in ('ack', 'sampled_at', 'last_on'))
+    generation, observed = case.get('generation'), case.get('observed', {})
+    minimum = 6.8 if name == 'observation-stall' else 7
+    if not (isinstance(generation, str) and generation and 'first_off' in case
+            and all(type(t) in (int, float) for t in (ack, sampled, elapsed, on))
+            and 0 <= ack <= on <= sampled <= elapsed < 14 and sampled - ack >= minimum):
+        return False
+    events, off = case.get('events'), case['first_off']
+    if elapsed - ack >= (8 if name == 'observation-stall' else 12): return False
+    if not valid_intervals(name, events, elapsed, off, sampled): return False
+    if name == 'opening-spike' and events['power-opening'][0] > ack: return False
+    if name in {'local-expiry', 'remote-expiry'} and events['engine-armed'][0] > ack: return False
+    cause = STOP_REASONS.get(name)
+    if cause:
+        if not (case.get('stop_generation') == generation and case.get('stop_reason') == cause
+                and observed.get('sameActivation') is not True
+                and type(off) in (float, int) and on < off <= sampled): return False
+    elif (off is not None or case.get('stop_generation') is not None or case.get('stop_reason') is not None
+          or observed.get('sameSessionStopped') is True):
+        return False
+    if cause in ('systemStateUnknown', 'recoveryLost'):
+        cutoff, decision = events['renew-before'][0], case.get('decision')
+        if not (case.get('decision_reason') == cause
+                and type(decision) in (float, int) and cutoff - .025 <= decision <= cutoff + STOP_GRACE
+                and off - on <= .5): return False
+        count, remaining = case.get('renewals'), case.get('headroom')
+        if type(count) is not int or count < 0 or type(remaining) not in (int, float): return False
+        if cause == 'recoveryLost' and count != 0: return False
+        if name == 'remote-power-expiry' and count < 2: return False
+        if type(case.get('expirations')) is not int or case['expirations'] != int(name in POWER_EXPIRY): return False
+        if not 0 < remaining <= 5 or (count and remaining >= 5): return False
+    if name in POWER_HOLD and name != 'remote-power-expiry':
+        stalled = case.get('read_seconds')
+        minimum = POWER_HOLD[name]
+        if type(stalled) not in (float, int) or not minimum <= stalled <= elapsed + .25: return False
+        if name == 'power-queue-expiry':
+            delay = case.get('queue_delay')
+            if type(delay) not in (float, int) or not 1.15 <= delay < 3: return False
+    return True
+
+
+def valid_renewals(name, case):
+    if name not in WATCHDOG_RECEIPTS: return True
+    renewals, headroom = case.get('renewals'), case.get('headroom')
+    if not (type(renewals) is int and renewals >= 2
+            and type(headroom) in (int, float) and 0 < headroom < 5):
+        return False
+    receipt = case.get('watchdog')
+    if not isinstance(receipt, dict): return False
+    remaining, delivery = receipt.get('minimum'), receipt.get('delivery')
+    events = case['events']
+    if not matched_extensions(events, receipt) or not events.get('accepted'): return False
+    if len(events.get('engine-advanced', [])) != renewals: return False
+    if type(remaining) not in (int, float) or not 0 < remaining < 5: return False
+    if name in RENEWAL_TRACES:
+        # Two consecutive 2.1s reads leave at most 1.8s of the first proof.
+        if name == 'serial-reads':
+            if min(remaining, headroom) < 1.5 or max(remaining, headroom) > 1.8 + TRACE_PRECISION: return False
+        elif min(remaining, headroom) < (2.5 if name == 'observation-stall' else 1):
+            return False
+        delay = {'control-freeze': 'evidence_queue', 'evidence-delivery': 'evidence_delivery'}.get(name)
+        if delay and not (type(case.get(delay)) in (int, float) and 1.1 <= case[delay] < 5):
+            return False
+    if name == 'watchdog-delivery' and not (delivery >= 0.45 and remaining < headroom - 0.35):
+        return False
+    if name in {'renewal-latency', 'opening-spike'}:
+        late, remote = case.get('lateness'), case.get('recovery_check')
+        if not (all(type(x) in (int, float) for x in (late, remote))
+                and IDENTITY_HOLD <= remote < 5 and 0 <= late < 4):
+            return False
+        if name == 'renewal-latency' and late < 1.1: return False
+    return True
 
 
 def complete_case(name, case):
-    if (case.get('passed') is not True or case.get('configuration') != 'debug'
+    return case.get('passed') is True and fault_issue(name, case) is None
+
+
+def fault_issue(name, case):
+    # The live runner and the saved-receipt gate share the same checks.
+    if 'runner_error' in case: return 'incomplete run'
+    if 'activation_error' in case: return 'activation before observation'
+    if case.get('evidence_error'): return 'trace collection'
+    if name in TIMED_FAULTS:
+        if not isinstance(case.get('observed'), dict): return 'missing observation'
+        if not valid_observation(name, case, case.get('seconds_from_request')): return 'session or timing evidence'
+        if not valid_renewals(name, case): return 'renewal or watchdog evidence'
+    if not valid_outcome(name, case): return 'fault outcome or cleanup'
+    return None
+
+
+def valid_outcome(name, case):
+    if (case.get('configuration') != 'debug'
             or case.get('app_survived') is not True or not case.get('injected_sources')
             or set(case.get('instrumented_binary_sha256', {})) != set(EXECUTABLES)):
         return False
@@ -325,59 +546,13 @@ def complete_case(name, case):
     elapsed = case.get('seconds_from_request')
     observed = case.get('observed', {})
     if name in DEADLINE_CASES and not valid_stop_timing(name, case.get('timing'), elapsed): return False
-    power_cases = TIMED_FAULTS | {'power-stall', 'power-expiry', 'power-queue-expiry', 'control-stall', 'power-veto', 'watchdog-delivery'}
-    if name in power_cases:
-        if 'first_off' not in case or type(elapsed) not in (float, int) or not 7 <= elapsed < 10: return False
-        off = case['first_off']
-        if name in TIMED_FAULTS:
-            if not valid_intervals(name, case.get('events'), elapsed, off): return False
-        elif name == 'power-veto':
-            if type(off) not in (int, float) or not 0 <= off < 5: return False
-        elif name == 'watchdog-delivery':
-            if off is not None: return False
-        else:
-            stalled = case.get('read_seconds')
-            minimum = {'control-stall': 3.3, 'power-queue-expiry': 5.5}.get(name, 6.8)
-            if name == 'power-queue-expiry':
-                delay = case.get('queue_delay')
-                if type(delay) not in (float, int) or not 1.15 <= delay < 3: return False
-            if type(stalled) not in (float, int) or not minimum <= stalled <= elapsed + .25: return False
-            if name in {'power-expiry', 'power-queue-expiry'}:
-                if type(off) not in (int, float) or not 4.8 <= off <= 5.5: return False
-            elif off is not None: return False
-    if name in {'observation-stall', 'renewal-latency', 'opening-spike'} or (name in power_cases and name not in {'power-veto', 'conflict-during-proof', 'local-expiry'}):
-        renewals, headroom = case.get('renewals'), case.get('headroom')
-        lower, upper = (6.8, 8) if name == 'observation-stall' else (6, 12)
-        if not (type(elapsed) in (int, float) and lower <= elapsed < upper
-                and type(renewals) is int and renewals >= 2
-                and type(headroom) in (int, float) and 0 < headroom < 5):
-            return False
-        if name in WATCHDOG_RECEIPTS:
-            receipt = case.get('watchdog')
-            if not isinstance(receipt, dict): return False
-            remaining, delivery = receipt.get('minimum'), receipt.get('delivery')
-            if not (type(receipt.get('count')) is int and receipt['count'] >= renewals
-                    and type(remaining) in (int, float) and 0 < remaining < 5
-                    and type(delivery) in (int, float) and 0 <= delivery < 5):
-                return False
-            if name == 'watchdog-delivery' and not (delivery >= 0.45 and remaining < headroom - 0.35):
-                return False
-        if name in {'renewal-latency', 'opening-spike'}:
-            late, count, prepare = case.get('lateness'), case.get('expedited'), case.get('preparation')
-            trip, verified, local = case.get('round_trip'), case.get('verification'), case.get('local_check')
-            if not (all(type(x) in (int, float) for x in (late, prepare, trip, verified, local))
-                    and 2.1 <= trip <= verified < 5 and 1.1 <= local <= verified and type(count) is int and count >= 1):
-                return False
-            if name == 'renewal-latency':
-                if not (1.1 <= prepare < 4 and 1.1 <= late < 4): return False
-            elif not (0 <= prepare < 1 and min(headroom, remaining) >= 1):
-                return False
     return (name in PROCESS_OBSERVATIONS and saw_fault(name, observed)
             and case.get('start_acknowledged') is (name not in PRE_ENABLE_EXITS)
             and case.get('sleep_restored') is True
             and type(elapsed) in (float, int) and 0 <= elapsed < (11 if name == 'recovery-lock-stall' else 14)
             and (name != 'watchdog-pipe-close' or
-                 (case.get('engine_survived') is True and observed.get('engineExited') is False)))
+                 (case.get('pipe_closed') is True and case.get('engine_survived') is True
+                  and observed.get('engineExited') is False)))
 
 
 def complete_flow(flow):

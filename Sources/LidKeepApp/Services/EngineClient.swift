@@ -10,11 +10,16 @@ struct EngineRequestError: LocalizedError {
     var errorDescription: String? { message }
 }
 
-/// A missing reply is ambiguous for a mutation. A late observation has
-/// no authority and may be discarded without detaching a healthy owner.
+/// Only start and pause change ownership. A timed-out edit is reconciled
+/// from the next ordered snapshot on the same authenticated connection.
 struct ReplyTimeout: LocalizedError {
     var errorDescription: String? { "后台服务响应超时，请稍后重试。" }
-    func requiresDisconnect(for command: EngineCommand) -> Bool { command.changesSession }
+    func requiresDisconnect(for command: EngineCommand) -> Bool {
+        switch command {
+        case .start, .pause: true
+        case .updatePolicy, .setDuration, .heartbeat, .status: false
+        }
+    }
 }
 
 final class XPCReply<Value: Sendable>: Sendable {
@@ -69,6 +74,8 @@ final class XPCReply<Value: Sendable>: Sendable {
 protocol EngineServing: AnyObject {
     var safetyLink: ServiceChannel.Link? { get }
     var onControl: (@Sendable (UUID, EngineSnapshot) -> Void)? { get set }
+    var onConfirmLock: ConfirmLidLock? { get set }
+    var lockOnClose: Bool { get set }
     var onSnapshot: ((EngineSnapshot) -> Void)? { get set }
     var onDisconnect: (() -> Void)? { get set }
     func send(_ request: EngineRequest) async throws -> EngineSnapshot
@@ -90,9 +97,26 @@ extension EngineServing {
     }
 }
 
+typealias ConfirmLidLock = @Sendable (UUID, String, TimeInterval) async -> Bool
+
 private final class EngineEvents: NSObject, EngineEventsProtocol, Sendable {
     let receive: @Sendable (Data) -> Void
-    init(receive: @escaping @Sendable (Data) -> Void) { self.receive = receive }
+    private let link: UUID
+    private let confirm: ConfirmLidLock?
+
+    init(link: UUID, confirm: ConfirmLidLock?, receive: @escaping @Sendable (Data) -> Void) {
+        self.link = link
+        self.confirm = confirm
+        self.receive = receive
+    }
+
+    func confirmLock(
+        _ generation: String, before deadline: TimeInterval, withReply reply: @escaping @Sendable (Bool) -> Void
+    ) {
+        Task.detached(priority: .userInitiated) { [confirm, link] in
+            reply(await confirm?(link, generation, deadline) == true)
+        }
+    }
     func updated(_ snapshot: Data) { receive(snapshot) }
 }
 
@@ -120,6 +144,14 @@ final class EngineClient: EngineServing {
     private let logger = Logger(subsystem: Configuration.appID, category: "app-transport")
     var onSnapshot: ((EngineSnapshot) -> Void)?
     var onControl: (@Sendable (UUID, EngineSnapshot) -> Void)?
+    var onConfirmLock: ConfirmLidLock?
+    var lockOnClose = true {
+        didSet {
+            guard lockOnClose != oldValue, let link = channel.ready else { return }
+            let proxy = link.connection.remoteObjectProxyWithErrorHandler { @Sendable _ in link.invalidate() }
+            (proxy as? EngineProtocol)?.observe(lockOnClose: lockOnClose)
+        }
+    }
     var onDisconnect: (() -> Void)? {
         get { channel.onDisconnect }
         set { channel.onDisconnect = newValue }
@@ -173,7 +205,7 @@ final class EngineClient: EngineServing {
         connection.exportedInterface = NSXPCInterface(with: EngineEventsProtocol.self)
         let link = ServiceChannel.Link(connection: connection)
         let id = link.id
-        connection.exportedObject = EngineEvents { [weak self, onControl] data in
+        connection.exportedObject = EngineEvents(link: id, confirm: onConfirmLock) { [weak self, onControl] data in
             let decoded = try? EngineSnapshot.decodeObservation(data)
             if let decoded { onControl?(id, decoded) }
             Task { @MainActor in
@@ -193,7 +225,7 @@ final class EngineClient: EngineServing {
             channel.disconnect(id)
             throw ServiceError("无法访问后台服务。")
         }
-        proxy.observe()
+        proxy.observe(lockOnClose: lockOnClose)
         return link
     }
 }

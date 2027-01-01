@@ -4,7 +4,6 @@ import LidKeepCore
 
 /// Terminate only the fixed-path, same-Team Engine instance authorized by the caller.
 enum StalledEngineRecovery {
-    /// Stop only the signed process that could still write the owned global flag.
     static func stopWriter(_ identity: ProcessIdentity) throws {
         try stopWriter(identity, team: Configuration.signingTeamID)
     }

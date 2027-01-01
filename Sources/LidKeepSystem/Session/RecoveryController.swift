@@ -8,7 +8,8 @@ public final class RecoveryController {
 
     private struct PendingEdit {
         let id: UUID
-        let previous: EngineLease
+        let proposal: EngineLease
+        let reservesWrite: Bool
     }
 
     /// Revoking permission must retain the writer witness, even when the
@@ -122,7 +123,17 @@ public final class RecoveryController {
     private let logger = Logger(subsystem: Configuration.appID, category: "recovery-policy")
     public var revocation: SessionRevocation? { permission.revocation ?? revocations.last }
     public let instanceID = UUID().uuidString
-    public var activeLease: EngineLease? { permission.live }
+    public var activeLease: EngineLease? {
+        resolveCommits()
+        return permission.live
+    }
+
+    // Only a new physical write needs the proposal's authority before commit.
+    // An in-place proposal is inert, even if its reply is lost.
+    private var reservation: EngineLease? {
+        guard let pending = permission.pending, pending.reservesWrite else { return nil }
+        return pending.proposal
+    }
     public var canAuthorize: Bool {
         lifecycle == .ready && !observation.needsReconciliation
     }
@@ -174,18 +185,37 @@ public final class RecoveryController {
         try sweep(now: clock?() ?? ProcessInfo.processInfo.systemUptime, consoleUID: SystemIdentity.consoleUID())
     }
 
-    public func receiveHeartbeat(
+    /// Publishers send progress for a session. Policy comes exclusively
+    /// from this controller, including when commit raced the inspection.
+    package func receiveProgress(
+        _ progress: EngineLease, now: TimeInterval, consoleUID: UInt32?, while isCurrent: () -> Bool
+    ) throws {
+        guard var active = activeLease, active.isSameSession(as: progress) else {
+            throw ServiceError("运行许可与当前会话不符。")
+        }
+        active.includeProgress(from: progress)
+        try verifyHeartbeat(active, now: now, consoleUID: consoleUID, while: isCurrent)
+    }
+
+    func receiveHeartbeat(
         _ incoming: EngineLease, now: TimeInterval, consoleUID: UInt32?, while isCurrent: () -> Bool = { true }
     ) throws {
-        resolveEdit()
+        resolveCommits()
+        try verifyHeartbeat(incoming, now: now, consoleUID: consoleUID, while: isCurrent)
+    }
+
+    private func verifyHeartbeat(
+        _ incoming: EngineLease, now: TimeInterval, consoleUID: UInt32?, while isCurrent: () -> Bool
+    ) throws {
         let sample = power.sample()
         let now = clock?() ?? now
         _ = try checkSession(
             incoming, now: now, continuousNow: continuousClock?() ?? now, consoleUID: consoleUID, sample: sample)
-        guard case .live(let active, let id, nil) = permission, active.authorizes(incoming), isCurrent() else {
+        guard case .live(let active, let id, let pending) = permission, active.authorizes(incoming), isCurrent() else {
             throw ServiceError("运行许可与当前会话不符。")
         }
-        permission = .live(incoming, activationID: id)
+        permission = .live(incoming, activationID: id, pending: pending)
+        // fault-point: recovery.heartbeat
     }
 
     /// Verify the same entry the writer will recheck at commit. This lock is
@@ -195,31 +225,33 @@ public final class RecoveryController {
         while allowsControl: () -> Bool = { true }
     ) throws -> Bool {
         try store.withLock(timeout: 0.05) {
-            resolveEdit()
+            resolveCommits()
             let now = clock?() ?? now
             let continuousNow = continuousClock?() ?? now
             guard admission.deadline.isOpen(at: continuousNow), allowsControl() else {
                 throw ServiceError("运行许可已失效。")
             }
-            let incoming = admission.lease
+            var incoming = admission.lease
+            if let active = permission.live, admission.editID != nil, active.isSameSession(as: incoming) {
+                incoming.includeProgress(from: active)
+            }
             let marker = try store.switchJournal()
             if let marker {
                 guard let activationID = admission.activationID,
                     marker.duty == RootStore.SwitchDuty(generation: incoming.generation, activationID: activationID),
                     marker.bootID == bootID, marker.writer == incoming.engine,
-                    marker.stage != .switchReturned,
-                    marker.stage == .writePending || marker.deadline == admission.deadline
+                    marker.stage == .applied || (marker.stage == .reserved && marker.deadline == admission.deadline)
                 else { throw ServiceError("保护服务尚未确认恢复标记及写入者。") }
             } else if let id = admission.activationID {
                 // An unplug can settle an applied switch while an edit is
                 // in flight. Only the live session may finish that edit.
                 // Without a journal the answer below can never grant a write.
                 let duty = RootStore.SwitchDuty(generation: incoming.generation, activationID: id)
-                guard case .live(_, id, nil) = permission, try store.completed(duty) == .waitingForAC else {
+                guard case .live(_, id, _) = permission, try store.completed(duty) == .waitingForAC else {
                     throw ServiceError("休眠接管记录已失效。")
                 }
             }
-            if let id = admission.editID, store.committedEdit(id) {
+            if let id = admission.editID, id == permission.pending?.id || store.committedEdit(id) {
                 throw ServiceError("运行许可已失效。")
             }
             let sample = power.refreshSample()
@@ -232,30 +264,40 @@ public final class RecoveryController {
             let previous = try checkSession(
                 incoming, now: checkedAt, continuousNow: elapsed, consoleUID: consoleUID, sample: sample)
             let pending: PendingEdit?
+            let committed: EngineLease
             if let id = admission.editID {
-                guard let active = permission.live else {
+                guard let active = permission.live, reservation == nil else {
                     throw ServiceError("运行许可已失效。")
                 }
-                pending = PendingEdit(id: id, previous: active)
+                committed = active
+                pending = PendingEdit(id: id, proposal: incoming, reservesWrite: marker?.stage == .reserved)
             } else {
                 // A plain re-arm may renew a waiting contract but never edit it.
                 guard permission.live?.authorizes(incoming) != false else {
                     throw ServiceError("运行许可与当前会话不符。")
                 }
+                committed = incoming
                 pending = nil
             }
             let plan = LeaseRules.decision(
                 for: incoming, bootID: bootID, now: checkedAt, continuousNow: elapsed,
                 ownerUID: consoleUID, sample: sample
             )
-            .respecting(previous, retainingOverride: marker?.stage == .writePending)
+            .respecting(previous, retainingOverride: marker?.stage == .applied)
             // An edit is also an independent inspection of the old override.
             // Settle it under this lock even if the reply never reaches Engine.
-            if let marker, marker.stage == .writePending {
-                switch try reconcileActivation(marker, decision: plan, sample: sample) {
+            if let marker, marker.stage == .applied {
+                let result: KeepDecision
+                do {
+                    result = try reconcileActivation(marker, decision: plan, sample: sample, at: elapsed)
+                } catch is SleepRestoration.Pending where plan == .waitForAC && permission.live != nil {
+                    // Only a nonterminal handback may preserve permission.
+                    result = .waitForAC
+                }
+                switch result {
                 case .run: break
                 case .waitForAC:
-                    permission = .live(incoming, activationID: nil, pending: pending)
+                    permission = .live(committed, activationID: nil, pending: pending)
                     return false
                 case .end: throw ServiceError("运行许可已失效。")
                 }
@@ -263,7 +305,7 @@ public final class RecoveryController {
                 revoke(incoming.generation, reason: cause)
                 throw ServiceError("当前电量或热状态不适合继续运行。")
             }
-            permission = .live(incoming, activationID: marker?.duty.activationID, pending: pending)
+            permission = .live(committed, activationID: marker?.duty.activationID, pending: pending)
             observation = marker.map(Observation.authorized) ?? .clear
             // An AC change can turn a waiting admission into a runnable policy.
             // Keep the lease, but only a journal-backed arm can authorize a write.
@@ -273,18 +315,23 @@ public final class RecoveryController {
 
     /// Approval allows Engine to try an edit. Only a matching commit ends
     /// the previous contract. A heartbeat cannot make that decision.
-    private func resolveEdit() {
+    private func resolveCommits() {
+        if case .armed(let approval) = observation, store.progress(for: approval.duty) == .applied {
+            observation = .owned(approval.duty)
+        }
         guard case .live(let lease, let activation, let edit?) = permission,
             store.committedEdit(edit.id)
         else { return }
-        permission = .live(lease, activationID: activation)
+        var approved = edit.proposal
+        approved.includeProgress(from: lease)
+        permission = .live(approved, activationID: activation)
     }
 
     private func checkSession(
         _ incoming: EngineLease, now: TimeInterval, continuousNow: TimeInterval, consoleUID: UInt32?,
         sample: PowerSample
     ) throws -> KeepDecision? {
-        guard lifecycle == .ready, observation.duty == nil, permission.pending == nil,
+        guard lifecycle == .ready, observation.duty == nil,
             SystemIdentity.isWellFormed(incoming.engine), incoming.bootID == bootID,
             consoleUID == incoming.ownerUID,
             LeaseRules.isFresh(incoming.enginePulse, now: now, timeout: Configuration.engineTimeout),
@@ -322,11 +369,12 @@ public final class RecoveryController {
     /// Only absolute safety deadlines. The runtime owns the retry clock, which
     /// must not slide forward on each successful heartbeat.
     public func nextCheckDelay(now: TimeInterval, continuousNow: TimeInterval) -> TimeInterval? {
+        resolveCommits()
         let earliest = min(
             (observation.deadline?.expiresAt ?? .infinity) - continuousNow,
             permission.live.map {
                 LeaseRules.nextCheckDelay(
-                    for: $0, previous: permission.pending?.previous, now: now, continuousNow: continuousNow)
+                    for: $0, previous: reservation, now: now, continuousNow: continuousNow)
             } ?? .infinity)
         return earliest.isFinite ? earliest : nil
     }
@@ -334,15 +382,15 @@ public final class RecoveryController {
     /// Recovery verifies its own writer and journal. An observation cannot
     /// authorize a reservation, acknowledge an edit or refresh a heartbeat.
     package func needsReconciliation(for event: PowerObservation, now: TimeInterval) -> Bool {
-        guard let active = permission.live else { return observation.needsReconciliation }
-        resolveEdit()
+        guard let active = activeLease else { return observation.needsReconciliation }
         let awake = clock?() ?? now
         let plan = LeaseRules.decision(
-            for: active, previous: permission.pending?.previous, retainingOverride: observation.isOwned,
+            for: reservation ?? active, previous: reservation == nil ? nil : active,
+            retainingOverride: observation.isOwned,
             bootID: bootID, now: awake, continuousNow: continuousClock?() ?? awake,
             ownerUID: event.consoleUID, sample: event.sample)
         if let cause = plan.stopReason {
-            revoke(active.generation, reason: event.sample.lidClosed == nil ? .systemStateUnknown : cause)
+            revoke(active.generation, reason: cause)
             return true
         }
         switch observation {
@@ -356,15 +404,12 @@ public final class RecoveryController {
     public func sweep(now: TimeInterval, consoleUID: UInt32?) throws -> KeepDecision? {
         try fenceStartupWriter()
         do { return try reconcileWithLock(now: now, consoleUID: consoleUID) } catch StoreLockError.busy {
-            // Do not wait indefinitely for an expired opener to release flock.
-            if let writer = writerWithOutstandingActivation() {
-                let check = inspect(writer.generation, now: now, consoleUID: consoleUID)
-                if check.decision != .run && (check.decision != .end(.paused) || check.sample.sleepDisabled != false) {
-                    try stopWriter(writer.engine)
-                    return try reconcileWithLock(now: now, consoleUID: consoleUID, timeout: 0.2)
-                }
+            try fenceBusyWriter(now: now) { generation in
+                let check = inspect(generation, now: now, consoleUID: consoleUID)
+                return check.decision != .run
+                    && (check.decision != .end(.paused) || check.sample.sleepDisabled != false)
             }
-            throw StoreLockError.busy
+            return try reconcileWithLock(now: now, consoleUID: consoleUID, timeout: 0.2)
         }
     }
 
@@ -376,7 +421,7 @@ public final class RecoveryController {
         let sample = power.sampleWithCurrentSleepSetting()
         // In the busy-lock path Engine may commit during the control read.
         // Decide which deadlines apply only after that read has returned.
-        resolveEdit()
+        resolveCommits()
         let awake = clock?() ?? now
         let elapsed = continuousClock?() ?? awake
         let decision: KeepDecision
@@ -388,7 +433,8 @@ public final class RecoveryController {
             decision =
                 writer.generation == generation
                 ? LeaseRules.decision(
-                    for: writer, previous: permission.pending?.previous, retainingOverride: observation.isOwned,
+                    for: reservation ?? writer, previous: reservation == nil ? nil : writer,
+                    retainingOverride: observation.isOwned,
                     bootID: bootID, now: awake, continuousNow: elapsed, ownerUID: consoleUID, sample: sample)
                 : .end(.clientLost)
         } else {
@@ -401,7 +447,6 @@ public final class RecoveryController {
         -> KeepDecision?
     {
         try withControlLock(timeout: timeout) {
-            // fault-point: recovery.transaction
             guard let journal = try store.switchJournal() else {
                 if let observed = observation.switchDuty {
                     if case .completed(let release) = store.evidence(for: observed) {
@@ -442,7 +487,7 @@ public final class RecoveryController {
                     return nil
                 }
             }
-            let result = try reconcileActivation(journal, decision: decision, sample: sample)
+            let result = try reconcileActivation(journal, decision: decision, sample: sample, at: elapsed)
             if lifecycle == .starting { lifecycle = .ready }
             return result == .run ? nil : result
         }
@@ -451,14 +496,24 @@ public final class RecoveryController {
     /// A live reservation is handled by the caller. Once a write has begun,
     /// policy alone cannot prove that the original override is still present.
     private func reconcileActivation(
-        _ journal: RootStore.SwitchJournal, decision: KeepDecision, sample: PowerSample
+        _ journal: RootStore.SwitchJournal, decision: KeepDecision, sample: PowerSample, at elapsed: TimeInterval
     ) throws -> KeepDecision {
         let marker = journal.duty
         let result: KeepDecision
         switch journal.stage {
-        case .writePending:
+        case .applied, .returning:
             if observation.duty == nil { observation = .owned(marker) }
-            result = decision.checkingOverride(sample.sleepDisabled)
+            result = journal.stage.resolving(decision, disabled: sample.sleepDisabled)
+        case .writePending:
+            // Only the exact live opener may wait for the registry or for AC.
+            // A lost receipt cannot be turned into permission to restart.
+            if case .armed(let approval) = observation, approval.duty == marker,
+                approval.deadline.isOpen(at: elapsed)
+            {
+                result = decision
+            } else {
+                result = decision.endsSession ? decision : .end(.systemStateUnknown)
+            }
         case .reserved:
             result = decision.keepAwake ? .end(.engineLost) : decision
         case .switchReturned:
@@ -470,6 +525,8 @@ public final class RecoveryController {
             do {
                 try restoration.finish(marker, release: .waitingForAC)
                 observation = .clear
+            } catch let pending as SleepRestoration.Pending {
+                throw pending
             } catch {
                 try end(marker: marker, reason: .waiting, sample: sample)
                 throw error
@@ -485,21 +542,23 @@ public final class RecoveryController {
         if lifecycle == .retiringFromStartup { lifecycle = .retiring }
     }
 
-    /// While the transaction lock is busy, a receipt can settle the observed
-    /// activation even before this process has reconciled its in-memory witness.
-    private func writerWithOutstandingActivation() -> EngineLease? {
+    /// A power deadline can require fencing a possible writer. Once a
+    /// return has been submitted, only a lost heartbeat justifies breaking
+    /// the transaction. Always inspect its evidence after the control read.
+    private func fenceBusyWriter(now: TimeInterval? = nil, unsafe: (String) -> Bool) throws {
         guard let writer = permission.writer, let duty = observation.switchDuty,
             duty.generation == writer.generation
-        else { return nil }
-        switch store.evidence(for: duty) {
-        case .completed, .switchReturned: return nil
-        case .possibleWrite:
-            // The journal can advance without a second RPC. An exact intent
-            // supersedes its reservation deadline, never a pending restoration.
-            if case .armed = observation { observation = .owned(duty) }
-        case .reserved, .absent, .unknown: break
+        else { throw StoreLockError.busy }
+        let veto = unsafe(writer.generation)
+        let evidence = store.evidence(for: duty)
+        if evidence.requiresWriterFence {
+            guard veto else { throw StoreLockError.busy }
+        } else {
+            guard evidence.requiresRestoration, let current = clock?() ?? now,
+                current - writer.enginePulse >= Configuration.engineTimeout
+            else { throw StoreLockError.busy }
         }
-        return writer
+        try stopWriter(writer.engine)
     }
 
     public func restoreOwnedSetting(reason: StopReason = .paused) throws {
@@ -508,10 +567,7 @@ public final class RecoveryController {
         do { try withControlLock(timeout: 0.05) { try restoreOwnedSettingLocked(reason: reason) } } catch StoreLockError
             .busy
         {
-            guard let writer = writerWithOutstandingActivation() else {
-                throw StoreLockError.busy
-            }
-            if reason != .paused || power.readSleepDisabled() != false { try stopWriter(writer.engine) }
+            try fenceBusyWriter { _ in reason != .paused || power.readSleepDisabled() != false }
             try withControlLock(timeout: 0.2) { try restoreOwnedSettingLocked(reason: reason) }
         }
     }
@@ -548,7 +604,9 @@ public final class RecoveryController {
 
     private func withControlLock<T>(timeout: TimeInterval, _ operation: () throws -> T) throws -> T {
         try store.withLock(timeout: timeout) {
-            do { return try operation() } catch {
+            do { return try operation() } catch let pending as SleepRestoration.Pending {
+                throw pending
+            } catch {
                 if let duty = observation.switchDuty {
                     if let active = permission.live { revoke(active.generation, reason: .waiting) }
                     try restoration.restorePower(for: duty)

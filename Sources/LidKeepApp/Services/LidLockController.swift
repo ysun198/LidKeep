@@ -74,10 +74,12 @@ private actor SessionLocker {
     private nonisolated let queue = DispatchSerialQueue(label: Configuration.appID + ".lock", qos: .userInitiated)
     nonisolated var unownedExecutor: UnownedSerialExecutor { queue.asUnownedSerialExecutor() }
 
+    static let backoff = [80, 170, 350, 700, 1200]
+    func locked(_ desktop: any LidLockDesktop) -> Bool { desktop.console() == .locked }
+
     func secure(_ close: LidClose, desktop: any LidLockDesktop, wait: LidWait) async throws -> LidLockResult? {
         if close.verified { return nil }
-        let backoff = [80, 170, 350, 700, 1200]
-        var checks = backoff.makeIterator()
+        var checks = Self.backoff.makeIterator()
         while true {
             try Task.checkCancellation()
             guard ContinuousTime.now() < close.lockDeadline else { return .unconfirmed }
@@ -98,7 +100,7 @@ private actor SessionLocker {
                     desktop.lock()
                     // A late ownership reading still needs a post-request observation.
                     // Restart the short intervals once, never the absolute deadline.
-                    checks = backoff.makeIterator()
+                    checks = Self.backoff.makeIterator()
                 }
             }
             guard let delay = checks.next() else { return .unconfirmed }
@@ -221,7 +223,7 @@ final class LidLockController: Sendable {
     var pending: Task<Void, Never>? { state.withLock { $0.pending } }
 
     init(
-        desktop: any LidLockDesktop, lockBudget: TimeInterval = 3,
+        desktop: any LidLockDesktop, lockBudget: TimeInterval = Configuration.lockConfirmationTimeout,
         wait: @escaping @Sendable (Duration) async throws -> Void = { try await Task.sleep(for: $0) }
     ) {
         self.desktop = desktop
@@ -231,6 +233,26 @@ final class LidLockController: Sendable {
     }
 
     deinit { state.withLock { $0.discard() } }
+
+    /// Require a fresh console observation for this challenge. Never
+    /// reuse a previous close, request a second lock or wait on AppKit.
+    func confirmLock(on link: UUID, session: String, before deadline: TimeInterval) async -> Bool {
+        guard deadline <= ContinuousTime.now() + Configuration.lockConfirmationTimeout else { return false }
+        func ownsSession() -> Bool {
+            state.withLock {
+                $0.subscription?.engine.id == link && $0.access == .running(session) && !$0.disconnected
+            }
+        }
+        var delays = SessionLocker.backoff.makeIterator()
+        while ContinuousTime.now() < deadline {
+            if ownsSession(), await locker.locked(desktop) {
+                return ContinuousTime.now() < deadline && ownsSession()
+            }
+            guard let delay = delays.next() else { break }
+            do { try await wait(.milliseconds(delay)) } catch { break }
+        }
+        return false
+    }
 
     func disconnect() {
         state.withLock {

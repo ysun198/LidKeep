@@ -32,6 +32,325 @@ final class ActiveObservationTests: XCTestCase {
         wait(for: [done], timeout: 2)
     }
 
+    func testContendedEditYieldsWithoutHoldingUpAnExistingProof() throws {
+        try ServiceActor.sync {
+            let h = try Harness()
+            try h.enable()
+            try h.pulse(101)
+            let before = try XCTUnwrap(h.engine.renewableLease)
+            let guardTask = try XCTUnwrap(h.guardians.created.first)
+            let count = guardTask.renewals.count
+            let request = try EngineRequest(
+                .setDuration(minutes: .never),
+                target: .session(before.generation), issuedAt: 101)
+            let event = PowerObservation(
+                started: 101, sample: h.power.value, consoleUID: h.uid,
+                control: h.store.observeSwitch())
+            // Independent open file descriptions, as in the two daemons.
+            try h.recoveryStore.withLock {
+                let started = ContinuousTime.now()
+                var rejected = false
+                h.engine.execute(
+                    request, sessionID: "app-A", uid: h.uid, now: 101, observedEdit: event,
+                    consoleUID: {
+                        XCTFail("Repeated user lookup")
+                        return nil
+                    }, isCurrent: { true }
+                ) {
+                    if case .failure(StoreLockError.busy) = $0 { rejected = true }
+                }
+                XCTAssertTrue(rejected)
+                XCTAssertFalse(try h.engine.advanceLiveness(now: 101, consoleUID: h.uid, request: 101))
+                XCTAssertLessThan(ContinuousTime.now() - started, 0.5)
+                XCTAssertEqual(h.engine.renewableLease?.timing, before.timing)
+                XCTAssertEqual(guardTask.renewals.count, count + 1)
+                XCTAssertEqual(h.power.mutations, [true])
+            }
+            _ = try h.engine.pause(sessionID: nil, now: 102)
+        }
+    }
+
+    func testRefusedEditKeepsTheSameOwnerGuardAndDeadline() throws {
+        try ServiceActor.sync {
+            for change in [EngineCommand.setDuration(minutes: .never), .updatePolicy(.init(allowsBattery: false))] {
+                let h = try Harness()
+                let old = try h.enable(.timed, minutes: 1)
+                let guardian = try XCTUnwrap(h.guardians.created.first)
+                h.health.deliverArm = { [unowned h] admission, reply in
+                    let refusal = Result {
+                        try h.store.withLock {
+                            try h.recovery.authorize(admission, now: 101, consoleUID: h.uid)
+                        }
+                    }
+                    guard case .failure(StoreLockError.busy) = refusal else { return XCTFail("Expected contention") }
+                    reply(refusal)
+                }
+                XCTAssertThrowsError(
+                    try h.engine.execute(change, sessionID: "app-A", uid: h.uid, now: 101, consoleUID: h.uid))
+                let after = try h.engine.status(now: 101)
+                XCTAssertEqual(after.control, old.control)
+                XCTAssertNil(after.committedEdit)
+                XCTAssertNil(after.lastStop)
+                XCTAssertTrue(guardian.isRunning)
+                XCTAssertEqual(h.power.mutations, [true])
+                h.health.deliverArm = nil
+                try h.pulse(102)
+                _ = try h.engine.advanceLiveness(now: 102, consoleUID: h.uid)
+                let accepted = try h.engine.execute(
+                    change, sessionID: "app-A", uid: h.uid, now: 102, consoleUID: h.uid)
+                XCTAssertNotNil(accepted.committedEdit)
+                XCTAssertEqual(accepted.sessionGeneration, old.sessionGeneration)
+                XCTAssertEqual(h.guardians.created.count, 1)
+                XCTAssertEqual(h.power.mutations, [true])
+                _ = try h.engine.pause(sessionID: nil, now: 103)
+            }
+        }
+    }
+
+    func testDroppedApprovalCannotChangeTheContractOrBlockAnotherEdit() throws {
+        try ServiceActor.sync {
+            for applied in [false, true] {
+                let h = try Harness()
+                h.power.value.onAC = applied
+                let old = try h.enable()
+                var late: (@ServiceActor () -> Void)?
+                var approvedID: UUID?
+                h.health.deliverArm = { [unowned h] admission, reply in
+                    approvedID = admission.editID
+                    let result = Result { try h.recovery.authorize(admission, now: 101, consoleUID: h.uid) }
+                    XCTAssertEqual(try? result.get(), applied)
+                    XCTAssertEqual(h.engine.renewableLease?.timing, old.session?.timing)
+                    XCTAssertEqual(h.recovery.activeLease?.timing, old.session?.timing)
+                    late = { reply(result) }
+                    reply(.failure(AdmissionUnavailable()))
+                }
+                let minutes = try XCTUnwrap(AutoClose(rawValue: 30))
+                XCTAssertThrowsError(
+                    try h.engine.execute(
+                        .setDuration(minutes: minutes), sessionID: "app-A", uid: h.uid, now: 101, consoleUID: h.uid))
+                h.health.deliverArm = nil
+                try h.pulse(102)
+                _ = try h.engine.advanceLiveness(now: 102, consoleUID: h.uid)
+                XCTAssertEqual(try h.engine.status(now: 102).control, old.control)
+                XCTAssertFalse(h.store.committedEdit(try XCTUnwrap(approvedID)))
+                let next = try h.engine.execute(
+                    .setDuration(minutes: minutes), sessionID: "app-A", uid: h.uid, now: 103, consoleUID: h.uid)
+                try XCTUnwrap(late)()
+                XCTAssertNotNil(next.committedEdit)
+                XCTAssertNotEqual(next.committedEdit, approvedID)
+                XCTAssertEqual(next.sessionGeneration, old.sessionGeneration)
+                XCTAssertEqual(h.recovery.activeLease?.timing, next.session?.timing)
+                XCTAssertEqual(h.power.mutations, applied ? [true] : [])
+                _ = try h.engine.pause(sessionID: nil, now: 103)
+            }
+        }
+    }
+
+    func testBusyCommitAndLateApprovalCannotExtendTheOldGuard() throws {
+        try ServiceActor.sync {
+            for contended in [true, false] {
+                var elapsed = 100.0
+                let h = try Harness(continuousClock: { elapsed })
+                let old = try h.enable(.timed, minutes: 1)
+                let guardian = try XCTUnwrap(h.guardians.created.first)
+                let limit = try XCTUnwrap(old.countdownDeadline)
+                elapsed = limit - 1
+                try h.health.confirmPower(at: elapsed)
+                try h.engine.refreshPowerLimit()
+                XCTAssertEqual(guardian.lastGrant?.renewBefore, limit)
+                var extensions = 0
+                h.health.deliverArm = { [unowned h] admission, reply in
+                    let result = Result { try h.recovery.authorize(admission, now: 101, consoleUID: h.uid) }
+                    guardian.beforeRenew = { [unowned h] grant in
+                        if grant.renewBefore > limit {
+                            extensions += 1
+                            XCTAssertEqual(admission.editID.map(h.recoveryStore.committedEdit), true)
+                        }
+                    }
+                    if contended {
+                        do { try h.recoveryStore.withLock { reply(result) } } catch {
+                            XCTFail(String(describing: error))
+                        }
+                    } else {
+                        reply(result)
+                    }
+                }
+                let answer = Result {
+                    try h.engine.execute(
+                        .setDuration(minutes: .never), sessionID: "app-A", uid: h.uid, now: 101, consoleUID: h.uid)
+                }
+                if contended {
+                    XCTAssertThrowsError(try answer.get())
+                    XCTAssertEqual(try h.engine.status(now: 101).control, old.control)
+                } else {
+                    XCTAssertNotNil(try answer.get().committedEdit)
+                }
+                XCTAssertEqual(extensions, contended ? 0 : 1)
+                XCTAssertEqual(h.power.mutations, [true])
+                _ = try h.engine.pause(sessionID: nil, now: 102)
+            }
+        }
+    }
+
+    func testEditTimeoutCannotHideAnIndependentStop() throws {
+        try ServiceActor.sync {
+            for cause: StopReason in [.timerExpired, .thermal, .recoveryLost, .externalSetting, .lockUnconfirmed] {
+                var time = 100.0
+                let h = try Harness(continuousClock: { time })
+                let old = try h.enable(.timed, minutes: 1)
+                let deadline = try XCTUnwrap(old.countdownDeadline)
+                time = deadline - 4
+                try h.health.confirmPower(at: time)
+                try h.engine.refreshPowerLimit()
+                if cause == .lockUnconfirmed { _ = try h.engine.requireLock(closedAt: time) }
+                h.health.deliverArm = { [unowned h] _, reply in
+                    switch cause {
+                    case .timerExpired: time = deadline
+                    case .thermal: h.power.value.thermal = .serious
+                    case .recoveryLost: h.health.connected = false
+                    case .externalSetting: h.power.value.sleepDisabled = false
+                    case .lockUnconfirmed: time += Configuration.lockConfirmationTimeout
+                    default: XCTFail()
+                    }
+                    reply(.failure(AdmissionUnavailable()))
+                }
+                XCTAssertThrowsError(
+                    try h.engine.execute(
+                        .setDuration(minutes: .never), sessionID: "app-A", uid: h.uid, now: 101, consoleUID: h.uid))
+                XCTAssertNil(h.engine.activeLease, cause.rawValue)
+                XCTAssertEqual(h.store.lastStop()?.reason, cause)
+                XCTAssertFalse(h.power.lidOverride)
+            }
+        }
+    }
+
+    func testMatchingPowerEventCannotContendWithApprovalOfAnEdit() throws {
+        try ServiceActor.sync {
+            let h = try Harness()
+            let old = try h.enable(.timed, minutes: 1)
+            let guardian = try XCTUnwrap(h.guardians.created.first)
+            let count = guardian.renewals.count
+            let event = PowerObservation(
+                started: 101, sample: h.power.value, consoleUID: h.uid, control: h.store.observeSwitch())
+            h.health.deliverArm = { [unowned h] admission, reply in
+                // Deliver the other process's authorization at the first blocking
+                // control read, or immediately after a purely local observation.
+                let approve = { @ServiceActor in
+                    Result { try h.recovery.authorize(admission, now: 101, consoleUID: h.uid) }
+                }
+                var answer: Result<Bool, Error>?
+                h.power.onControlRead = {
+                    h.power.onControlRead = nil
+                    answer = approve()
+                }
+                let snapshot = Result { try h.engine.observePower(event, now: 101, lastStop: nil) }
+                h.power.onControlRead = nil
+                XCTAssertNil(answer, "A matching event must not repeat the system read")
+                XCTAssertEqual(try? snapshot.get()?.control, old.control)
+                XCTAssertEqual(guardian.renewals.count, count)
+                reply(answer ?? approve())
+            }
+            let result = try h.engine.execute(
+                .setDuration(minutes: .never), sessionID: "app-A", uid: h.uid, now: 101, consoleUID: h.uid)
+            XCTAssertEqual(result.session?.timing, .unlimited)
+            XCTAssertNotNil(result.committedEdit)
+            XCTAssertEqual(h.power.mutations, [true])
+        }
+    }
+
+    func testBusyJournalNeverDefersAVetoOrRevivesAFailedWatchdog() throws {
+        try ServiceActor.sync {
+            for reason: StopReason in [.externalSetting, .systemStateUnknown, .thermal, .recoveryLost] {
+                let h = try Harness()
+                try h.enable()
+                try h.pulse(101)
+                let guardTask = try XCTUnwrap(h.guardians.created.first)
+                let count = guardTask.renewals.count
+                let normal = h.power.value
+                let marker = h.store.observeSwitch()
+                try h.recoveryStore.withLock {
+                    switch reason {
+                    case .externalSetting: h.power.value.sleepDisabled = false
+                    case .systemStateUnknown: h.power.value.sleepDisabled = nil
+                    case .thermal: h.power.value.thermal = .serious
+                    case .recoveryLost: guardTask.failRenew = true
+                    default: XCTFail("Missing test condition")
+                    }
+                    if reason == .recoveryLost {
+                        XCTAssertThrowsError(try h.engine.advanceLiveness(now: 101, consoleUID: h.uid, request: 101))
+                    } else {
+                        let event = PowerObservation(
+                            started: ContinuousTime.now(), sample: h.power.value,
+                            consoleUID: h.uid, control: marker)
+                        XCTAssertThrowsError(try h.engine.observePower(event, now: 101, lastStop: nil))
+                    }
+                    XCTAssertNil(h.engine.activeLease)
+                    XCTAssertNil(h.recovery.activeLease)
+                    XCTAssertTrue(h.engine.hasWork)
+                    XCTAssertEqual(h.recovery.revocation?.reason, reason)
+                    h.power.value = normal
+                    guardTask.failRenew = false
+                    XCTAssertFalse(try h.engine.advanceLiveness(now: 102, consoleUID: h.uid, request: 102))
+                    XCTAssertEqual(guardTask.renewals.count, count)
+                }
+                try h.engine.tick(now: 103, consoleUID: h.uid)
+                XCTAssertFalse(h.engine.hasWork)
+                XCTAssertEqual(h.store.lastStop()?.reason, reason)
+                XCTAssertNil(try h.owned())
+                XCTAssertFalse(guardTask.isRunning)
+                XCTAssertEqual(h.power.mutations, [true, false])
+            }
+        }
+    }
+
+    func testEditObservationCanOnlyStageAFreshProposalAndNeverCommitIt() throws {
+        try ServiceActor.sync {
+            for scenario in ["ok", "wrong-user", "predates-request", "expired", "deadline-at-return", "conflict"] {
+                var clock = 100.0
+                let h = try Harness(clock: { clock }, continuousClock: { clock })
+                try h.enable(.timed, minutes: 1)
+                let active = try XCTUnwrap(h.engine.activeLease)
+                let request = try EngineRequest(
+                    .setDuration(minutes: .never),
+                    target: .session(active.generation), issuedAt: 101)
+                let event = PowerObservation(
+                    started: scenario == "predates-request" ? 100 : 101,
+                    sample: h.power.value, consoleUID: scenario == "wrong-user" ? nil : h.uid,
+                    control: h.store.observeSwitch())
+                clock = scenario == "expired" ? 106 : 101
+                var approvals = 0
+                h.health.beforeArm = { approvals += 1 }
+                if scenario == "conflict" { h.power.value.sleepDisabled = false }
+                if scenario == "deadline-at-return" {
+                    h.health.beforeArm = {
+                        approvals += 1
+                        clock = 160
+                    }
+                }
+                var result: Result<EngineSnapshot, Error>?
+                h.engine.execute(
+                    request, sessionID: "app-A", uid: h.uid, now: clock, observedEdit: event,
+                    consoleUID: h.consoleUser, isCurrent: { true }
+                ) { result = $0 }
+                let reply = try XCTUnwrap(result)
+                switch scenario {
+                case "ok":
+                    XCTAssertEqual(approvals, 1)
+                    XCTAssertNotNil(try reply.get().committedEdit)
+                    XCTAssertEqual(h.engine.renewableLease?.timing, .unlimited)
+                case "conflict", "deadline-at-return":
+                    XCTAssertNil(h.engine.renewableLease)
+                    XCTAssertFalse(h.power.lidOverride)
+                default:
+                    XCTAssertThrowsError(try reply.get())
+                    XCTAssertEqual(approvals, 0)
+                    XCTAssertEqual(h.engine.activeLease?.timing, active.timing)
+                }
+                _ = try h.engine.pause(sessionID: nil, now: clock)
+            }
+        }
+    }
+
     func testSteadyObservationsNeverTakeTheControlLockOrRefreshProofs() throws {
         try ServiceActor.sync {
             for onAC in [false, true] {
@@ -105,6 +424,7 @@ final class ActiveObservationTests: XCTestCase {
             (.init(onAC: false, batteryPercent: 10, sleepDisabled: true), .lowBattery),
             (.init(onAC: false, batteryPercent: nil, sleepDisabled: true), .powerUnavailable),
             (.init(onAC: true, lidClosed: nil, sleepDisabled: true), .systemStateUnknown),
+            (.init(onAC: true, lidClosed: nil, sleepDisabled: true, thermal: .critical), .thermal),
         ]
         try ServiceActor.sync {
             for engine in [true, false] {

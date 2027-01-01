@@ -203,7 +203,7 @@ final class EventSequenceTests: XCTestCase {
             XCTAssertEqual(waiting.reason, .waitForAC)
             h.health.pulse = RecoveryPulse(
                 bootID: try XCTUnwrap(h.health.pulse?.bootID), uptime: 101,
-                desktopAllowsControl: true, instanceID: "new recovery")
+                desktopAllowsControl: true, instanceID: "new recovery", powerDeadline: 106)
             h.power.value.onAC = true
             try h.engine.tick(now: 101, consoleUID: h.uid)
             XCTAssertNil(h.engine.activeLease)

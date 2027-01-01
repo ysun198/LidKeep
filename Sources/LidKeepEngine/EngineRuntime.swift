@@ -14,14 +14,13 @@ final class EngineRuntime {
         clientIsCurrent: { [weak self] session, uid in self?.isCurrentClient(session, uid: uid) == true },
         clientIsAttached: { [weak self] session, _ in self?.isAttached(session) == true })
     private let bootID: String
-    private let identity = ServiceReadPair<UInt32?, Bool>("engine-identity", "engine-installation")
-    private let pressure = ServiceReadLane("pressure-hint")
     private let heartbeats = ServiceReadLane("owner-read", limit: 2)
     private let observations = ServiceReadLane("status-read", limit: 8)
     weak var listener: VerifiedListener?
     var installation: InstallationObserver?
     private let instance = UUID().uuidString
     private let encoder = JSONEncoder()
+    // fault-point: engine.opening-state
     private var published: EngineSnapshot?
     private var revision: UInt64 = 0
     private let logger = Logger(subsystem: Configuration.appID, category: "monitoring")
@@ -32,39 +31,46 @@ final class EngineRuntime {
     init(store: RootStore, team: String) throws {
         self.store = store
         power = PowerSnapshotCache(store: store)
-        health = try RecoveryHealthClient(team: team)
+        health = try RecoveryHealthClient(team: team, power: power)
         bootID = try SystemIdentity.bootID()
+        controller.lockOnClose = { [weak self] owner in self?.listener?.requiresLock(owner) == true }
         try controller.start()
+        power.onExpiration = { [weak self] in self?.checkDeadline() }
         power.onObservation = { [weak self] event in
             do { _ = try self?.consume(event) } catch {
                 self?.logger.error("Power event: \(error.localizedDescription, privacy: .public)")
             }
         }
+        controller.didChangeDeadline = { [weak self] in self?.reschedule() }
         controller.didFinishPreparation = { [weak self] outcome in
             // Publish the transaction's own snapshot instead of locking and reading it again.
             _ = try? self?.response(to: outcome)
         }
+        health.scheduleInspection = { [weak self] in self?.reschedule() }
         health.didUpdate = { [weak self] verified, sent in
             guard let self else { return false }
             guard let active = self.controller.activeLease else {
                 self.reschedule()
                 return false
             }
-            // Only the exact authenticated reply carries the independently
-            // checked owner. A transport loss needs full reconciliation.
-            guard let verified, verified.authorizes(active) else {
-                self.reconcilePolicy()
+            let stop = self.health.pulse?.revocation
+            if verified == nil || stop?.generation == active.generation {
+                self.stop(stop?.reason ?? .recoveryLost)
                 return false
             }
+            guard let verified, verified.isSameSession(as: active) else { return false }
             do {
                 let renewing = self.controller.renewableLease != nil
+                guard let sent else {
+                    try self.controller.refreshPowerLimit()
+                    return renewing
+                }
                 if try self.controller.advanceLiveness(
                     now: ProcessInfo.processInfo.systemUptime, consoleUID: verified.ownerUID, request: sent)
                 {
                     self.changed()
                     return false
                 }
-                self.reschedule()
                 return renewing
             } catch {
                 self.logger.error("Health reconciliation: \(error.localizedDescription, privacy: .public)")
@@ -72,11 +78,6 @@ final class EngineRuntime {
                 return false
             }
         }
-    }
-
-    func memoryPressureChanged(_ event: DispatchSource.MemoryPressureEvent) {
-        health.memoryPressureChanged(event)
-        if controller.hasWork { reschedule() }
     }
 
     func isCurrentClient(_ session: String, uid: UInt32) -> Bool {
@@ -118,7 +119,7 @@ final class EngineRuntime {
             let inspect: @Sendable () -> (Bool, Bool?, Bool) = { [store] in
                 let applied = SystemPower().readSleepDisabled()
                 return (
-                    read.matches(store), applied, installation.matchesInstallation && SystemIdentity.consoleUID() == uid
+                    read.matches(store), applied, SystemIdentity.consoleUID() == uid
                 )
             }
             submitted = heartbeats.submit(inspect) { [weak self] matches, applied, authorized in
@@ -182,21 +183,66 @@ final class EngineRuntime {
     }
 
     func synchronizePower(_ change: PowerChangeObserver.Change? = nil) {
-        installation?.requestCheck()
         guard controller.hasWork else { return }
-        if let opened = change?.openedAt, sleepGate.admits(issuedAt: opened) {
-            health.lidOpened(at: opened)
-            reschedule()
-        }
         power.requestUpdate(change)
+        if let closed = change?.closedAt { requireLock(closedAt: closed) }
+        // fault-point: engine.opening-handled
+    }
+
+    func disableLock(for owner: String) {
+        do {
+            try controller.disableLock(for: owner, at: ContinuousTime.now())
+            reschedule()
+        } catch { changed() }
+    }
+
+    /// The owner alone can answer. Loss of the reply leaves the shorter
+    /// deadline in both the control loop and the independent guardian.
+    private func requireLock(closedAt: TimeInterval) {
+        guard let active = controller.activeLease, controller.lockOnClose(active.sessionID) else { return }
+        do {
+            if let challenge = try controller.requireLock(closedAt: closedAt) {
+                reschedule()
+                requestConfirmation(challenge)
+            } else if controller.activeLease == nil {
+                changed()
+            } else {
+                reschedule()
+            }
+        } catch { changed() }
+    }
+
+    private func requestConfirmation(_ challenge: EngineController.LockChallenge) {
+        guard let owner = controller.activeLease?.sessionID else { return }
+        listener?.ownerEvents(owner)?.confirmLock(challenge.generation, before: challenge.deadline) {
+            [weak self] locked in
+            guard locked else { return }
+            ServiceActor.enqueue {
+                guard let self, self.isAttached(owner) else { return }
+                do {
+                    try self.controller.confirmLock(challenge, at: ContinuousTime.now())
+                    self.reschedule()
+                } catch { self.changed() }
+            }
+        }
     }
 
     func resetForPowerTransition() {
+        stop(.systemSleep)
+    }
+
+    private func stop(_ reason: StopReason, lockTimeout: TimeInterval = 2) {
         guard controller.hasWork else { return }
         do {
-            _ = try controller.pause(sessionID: nil, now: ProcessInfo.processInfo.systemUptime, reason: .systemSleep)
-        } catch { logger.error("Power transition cleanup: \(error.localizedDescription, privacy: .public)") }
-        changed()
+            let value = try controller.stop(
+                now: ProcessInfo.processInfo.systemUptime, reason: reason, lockTimeout: lockTimeout)
+            _ = try response(to: .success(value))
+        } catch {
+            if !(error is SleepRestoration.Pending) {
+                logger.error("Restoration: \(error.localizedDescription, privacy: .public)")
+            }
+            changed()
+        }
     }
 
     func retire() {
@@ -207,26 +253,34 @@ final class EngineRuntime {
         changed()
     }
 
-    private func reconcilePolicy() {
-        do {
-            try controller.tick(now: ProcessInfo.processInfo.systemUptime, consoleUID: SystemIdentity.consoleUID())
-        } catch { logger.error("Control: \(error.localizedDescription, privacy: .public)") }
-        changed()
+    /// Preflight is an observation, never authority to commit. Bind an edit
+    /// to the contract and activation that were visible before the read.
+    enum Preflight {
+        case ready
+        case edit(PowerObservation)
+
+        var observation: PowerObservation? {
+            if case .edit(let event) = self { return event }
+            return nil
+        }
     }
 
-    /// Admission and idle status need telemetry. They may wait for a reader,
-    /// but a targeted pause and all renewals bypass both lanes. The caller
-    /// revalidates the connection, sleep interval, command target and expiry.
-    func prepare(_ request: EngineRequest, completion: @escaping @ServiceActor @Sendable (Bool) -> Void) {
+    func prepare(_ request: EngineRequest, completion: @escaping @ServiceActor @Sendable (Preflight?) -> Void) {
         switch request.command {
-        case .pause, .heartbeat, .start: completion(true)
+        case .pause, .heartbeat, .start: completion(.ready)
         case .status:
             power.preflight(on: observations) { [weak self] ready in
-                guard ready, let self else { return completion(false) }
-                self.prepareForStatus(completion)
+                guard ready != nil, let self else { return completion(nil) }
+                self.prepareForStatus { completion($0 ? .ready : nil) }
             }
         case .setDuration, .updatePolicy:
-            power.preflight(completion: completion)
+            guard let installation else { return completion(nil) }
+            let prior = controller.beginActiveRead(now: ProcessInfo.processInfo.systemUptime)
+            let installed: @Sendable () -> Bool = { installation.matchesInstallation }
+            power.preflight(verify: installed) { [weak self] event in
+                guard let self, let event, prior.map(self.controller.isCurrent) != false else { return completion(nil) }
+                completion(.edit(event))
+            }
         }
     }
 
@@ -240,55 +294,43 @@ final class EngineRuntime {
 
     private func checkDeadline() {
         let now = ProcessInfo.processInfo.systemUptime
-        guard controller.activeLease != nil else {
-            reconcilePolicy()
-            return
-        }
-        if let delay = controller.nextCheckDelay(now: now, continuousNow: ContinuousTime.now()), delay <= 0 {
+        if let reason = controller.deadlineStop(now: now, continuousNow: ContinuousTime.now()) {
             let age = health.pulse.map { now - $0.uptime } ?? -1
             logger.notice(
-                "Policy deadline overdue=\(-delay, privacy: .public) verifyingIdentity=\(self.identity.busy) proofAge=\(age, privacy: .public) pressure=\(self.health.diagnostics.pressure, privacy: .public)"
+                "Policy deadline cause=\(reason.rawValue, privacy: .public) proofAge=\(age, privacy: .public)"
             )
-            reconcilePolicy()
-            return
-        }
-        guard let expected = controller.renewableLease, let installation, !identity.busy,
-            let delay = health.nextPollDelay(now: now), delay <= 0
-        else {
+            stop(reason, lockTimeout: 0)
+        } else if controller.activeLease == nil && controller.hasWork {
+            // Opening timeout or restoration retry. Neither can activate a session.
+            do { try controller.tick(now: now, consoleUID: nil) } catch {
+                if !(error is SleepRestoration.Pending) {
+                    logger.error("Control: \(error.localizedDescription, privacy: .public)")
+                }
+            }
+            changed()
+        } else {
             reschedule()
-            return
         }
-        // fault-point: engine.renewing
-        health.renew(expected, at: now, timerDelay: scheduler.deliveryDelay) { request, finish in
-            identity.submit(
-                { SystemIdentity.consoleUID() }, { installation.matchesInstallation }, request: request,
-                complete: { [weak self] uid, installed, timing in
-                    finish(installed && uid == expected.ownerUID, timing)
-                    // An edit may have retired the request while the lane drained.
-                    self?.reschedule()
-                })
-        }
-        // Sample only alongside a live attempt. Neither a missing callback
-        // nor a blocked kernel read participates in the authorization join.
-        _ = pressure.submit(Self.pressureHint) { [weak self] level in
-            guard let self, let current = self.controller.renewableLease, expected.authorizes(current) else { return }
-            self.health.samplePressure(level, at: now)
-            self.reschedule()
-        }
-        // The independent hard deadline stays armed even if the read never returns.
-        reschedule()
     }
 
-    /// XNU exposes the dispatch pressure mask on supported kernels. This
-    /// optional hint can only move the next probe earlier.
-    private nonisolated static func pressureHint() -> UInt? {
-        var level: UInt32 = 0
-        var size = MemoryLayout.size(ofValue: level)
-        guard sysctlbyname("kern.memorystatus_vm_pressure_level", &level, &size, nil, 0) == 0,
-            size == MemoryLayout.size(ofValue: level)
+    /// No status read, publication, revision increment or lease reconciliation.
+    func diagnosticSnapshot() -> EngineSnapshot? {
+        guard var snapshot = published, snapshot.sessionGeneration == controller.activeLease?.generation,
+            snapshot.isIdle == !controller.hasWork
         else { return nil }
-        // fault-point: pressure.sample
-        return UInt(level)
+        snapshot.monitoring = diagnostics()
+        return snapshot
+    }
+
+    private func diagnostics() -> MonitoringDiagnostics {
+        var metrics = MonitoringDiagnostics(
+            instance: instance, active: controller.activeLease != nil,
+            powerReads: power.readCount, ownershipWrites: store.ownershipWriteCount,
+            guardianRequests: health.requestCount, revision: revision, controlReads: power.controlReadCount)
+
+        metrics.renewals = health.diagnostics
+        metrics.powerEvents = power.diagnostics
+        return metrics
     }
 
     private func record(
@@ -296,18 +338,15 @@ final class EngineRuntime {
     ) throws -> Data {
         var snapshot = snapshot
         revision &+= 1
-        snapshot.monitoring = MonitoringDiagnostics(
-            instance: instance, active: controller.activeLease != nil,
-            powerReads: power.readCount, ownershipWrites: store.ownershipWriteCount,
-            guardianRequests: health.requestCount, revision: revision, controlReads: power.controlReadCount)
-
-        snapshot.monitoring?.renewals = health.diagnostics
-        snapshot.monitoring?.powerEvents = power.diagnostics
+        snapshot.monitoring = diagnostics()
         // fault-point: engine.publishing
         let data = try encoder.encode(snapshot)
         if !snapshot.hasSameContent(as: published) {
+            let activating =
+                snapshot.runningGeneration != nil && published?.runningGeneration != snapshot.runningGeneration
             published = snapshot
             listener?.publish(data, consoleUID: consoleUID())
+            if activating, let check = controller.lockChallenge { requestConfirmation(check) }
         }
         return data
     }
@@ -319,7 +358,9 @@ final class EngineRuntime {
             reschedule()
             return try record(snapshot)
         case .failure(let error):
-            changed()
+            // A refused command must not immediately retry a contended
+            // journal just to publish the unchanged active session.
+            if controller.renewableLease == nil { changed() } else { reschedule() }
             throw error
         }
     }
@@ -327,12 +368,20 @@ final class EngineRuntime {
     func reschedule() {
         let anchor = DispatchTime.now()
         let now = ProcessInfo.processInfo.systemUptime
-        let active = controller.activeLease != nil
-        let delays = [
-            controller.nextCheckDelay(now: now, continuousNow: ContinuousTime.now()),
-            controller.renewableLease != nil && !identity.busy ? health.nextPollDelay(now: now) : nil,
-        ].compactMap { $0 }
-        scheduler.update(active: active, checkAfter: delays.min(), measuredFrom: anchor)
+        let continuous = ContinuousTime.now()
+        let active = controller.renewableLease
+        var inspection = active == nil ? nil : health.nextCheckDelay(now: now)
+        if let active, let due = inspection, due <= 0,
+            (controller.nextCheckDelay(now: now, continuousNow: continuous) ?? .infinity) > 0
+        {
+            health.checkIn(active, installed: installation?.isValid == true)
+            inspection = health.nextCheckDelay(now: now)
+        }
+        let refresh = health.reconcilePower(awake: now, continuous: continuous)
+        var stop = controller.nextCheckDelay(now: now, continuousNow: continuous)
+        if let inspection { stop = min(stop ?? .infinity, inspection) }
+        scheduler.update(
+            active: controller.activeLease != nil, checkAfter: stop, refreshAfter: refresh, measuredFrom: anchor)
         if !controller.hasWork { health.quiesce() }
     }
 

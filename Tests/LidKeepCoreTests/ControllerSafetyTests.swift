@@ -57,6 +57,7 @@ final class ControllerSafetyTests: XCTestCase {
             XCTAssertThrowsError(try replay())
             XCTAssertEqual(h.engine.activeLease?.timing, original.timing)
             elapsed += 60
+            try h.health.confirmPower(at: elapsed)
             XCTAssertThrowsError(try replay())
             try h.engine.tick(now: 101, consoleUID: h.uid)
             XCTAssertThrowsError(try replay())
@@ -87,6 +88,7 @@ final class ControllerSafetyTests: XCTestCase {
                     let issued = guardian?.renewals
                     // Recovery's last proof and both uptime heartbeats are still fresh.
                     elapsed = disconnect ? 1_001 : 1_060
+                    try h.health.confirmPower(at: elapsed)
                     h.health.connected = !disconnect
                     XCTAssertTrue(try h.engine.advanceLiveness(now: 101, consoleUID: h.uid))
                     XCTAssertNil(h.engine.activeLease)
@@ -103,10 +105,8 @@ final class ControllerSafetyTests: XCTestCase {
         try ServiceActor.sync {
             var now = 100.0
             let h = try Harness(clock: { now })
-            let renewal =
-                now + Configuration.recoveryTimeout - Configuration.recoveryRequestTimeout
-                - Configuration.recoverySchedulingMargin
-            let expiry = now + Configuration.recoveryTimeout
+            let renewal = now + Configuration.verificationInterval
+            let expiry = now + Configuration.powerObservationTimeout
             for allows in [true, false] {
                 now = 100
                 try h.pulse(now)
@@ -122,14 +122,15 @@ final class ControllerSafetyTests: XCTestCase {
                 let result = try h.engine.status(now: now)
                 XCTAssertFalse(result.recoveryHealthy)
                 XCTAssertNil(result.desktopAllowsControl)
-                XCTAssertEqual(result.recoveryHeartbeatAge, Configuration.recoveryTimeout)
+                XCTAssertEqual(result.recoveryHeartbeatAge, Configuration.powerObservationTimeout)
                 h.power.onControlRead = nil
             }
             now = 100
             h.health.connected = false
             XCTAssertTrue(h.engine.needsStatusProbe(now: now))
             h.health.connected = true
-            h.health.pulse = RecoveryPulse(bootID: "old", uptime: now, desktopAllowsControl: true)
+            h.health.pulse = RecoveryPulse(
+                bootID: "old", uptime: now, desktopAllowsControl: true, powerDeadline: now + 5)
             XCTAssertTrue(h.engine.needsStatusProbe(now: now))
             XCTAssertTrue(h.power.mutations.isEmpty)
             XCTAssertEqual(h.store.ownershipWriteCount, 0)
@@ -142,7 +143,7 @@ final class ControllerSafetyTests: XCTestCase {
                 let h = try Harness()
                 h.power.value.onAC = onAC
                 let session = try h.enable()
-                let expiry = 100 + Configuration.recoveryTimeout
+                let expiry = 100 + Configuration.powerObservationTimeout
                 for at in [102, expiry.nextDown, expiry] {
                     XCTAssertFalse(h.engine.needsStatusProbe(now: at))
                     XCTAssertEqual(h.engine.renewableLease?.generation, session.sessionGeneration)
@@ -166,7 +167,7 @@ final class ControllerSafetyTests: XCTestCase {
                     try h.enable()
                     h.health.pulse = RecoveryPulse(
                         bootID: "boot-A", uptime: 100, desktopAllowsControl: false,
-                        instanceID: sameInstance ? h.recovery.instanceID : "replacement")
+                        instanceID: sameInstance ? h.recovery.instanceID : "replacement", powerDeadline: 105)
                     let status = try h.engine.execute(
                         .status, sessionID: "reader", uid: h.uid, now: 100 + age, consoleUID: h.uid)
                     XCTAssertTrue(status.isIdle)
@@ -581,6 +582,7 @@ final class ControllerSafetyTests: XCTestCase {
                         .start(options), sessionID: "app-A", uid: h.uid, now: awake, consoleUID: h.uid)
                     let deadline = try XCTUnwrap(initial.countdownDeadline)
                     elapsed = deadline - 0.125
+                    try h.health.confirmPower(at: elapsed)
                     h.power.onControlRead = { [unowned h] in
                         // Cross the boundary either on entry or in the second
                         // check after the proposed unlimited timer was built.

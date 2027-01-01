@@ -28,7 +28,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         let launch = ApplicationLaunch.current(notification, inBackground: inBackground)
         NSApp.setActivationPolicy(.accessory)
         let installerManaged = ManagedServices.usesInstaller
-        installation = try? InstallationObserver(queue: .main) { [weak self] in
+        installation = try? InstallationObserver { [weak self] in
             Task { @MainActor in
                 guard let self, self.installation != nil else { return }
                 self.legacyInstallationRemoved = !installerManaged

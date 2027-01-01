@@ -9,26 +9,20 @@ public struct SessionProtection: Codable, Sendable {
     package let startupDeadline: TimeInterval
     package let deadlines: Deadlines
 
-    package init(
-        lease: EngineLease, activationID: UUID, awakeNow: TimeInterval, continuousNow: TimeInterval,
-        activationDeadline: ControlDeadline, recoveryDeadline: TimeInterval
-    ) {
+    package init(lease: EngineLease, activationID: UUID, activationDeadline: ControlDeadline, deadlines: Deadlines) {
         generation = lease.generation
         self.activationID = activationID
         bootID = lease.bootID
         engine = lease.engine
         // Even before arming, the child cannot outlive the existing proof.
-        deadlines = Deadlines(
-            lease: lease, awakeNow: awakeNow, continuousNow: continuousNow,
-            recoveryDeadline: min(recoveryDeadline, awakeNow + Configuration.recoveryTimeout))
+        self.deadlines = deadlines
         startupDeadline = min(deadlines.renewBefore, activationDeadline.expiresAt)
     }
 
     /// No activation lock or authority during cold launch and code validation.
     /// Both endpoints cap the subsequent reservation check at this absolute time.
     package func bindingDeadline(at now: TimeInterval) -> TimeInterval? {
-        guard now.isFinite, now >= 0, startupDeadline > now,
-            startupDeadline <= deadlines.renewBefore, deadlines.renewBefore <= now + Configuration.recoveryTimeout
+        guard startupDeadline > now, startupDeadline <= deadlines.renewBefore, deadlines.validated(at: now) != nil
         else { return nil }
         return min(startupDeadline, now + Configuration.watchdogBindingTimeout)
     }
@@ -46,14 +40,15 @@ public struct SessionProtection: Codable, Sendable {
         }
 
         package init(
-            lease: EngineLease, awakeNow: TimeInterval, continuousNow: TimeInterval, recoveryDeadline: TimeInterval
+            lease: EngineLease, previous: EngineLease? = nil, awakeNow: TimeInterval, continuousNow: TimeInterval,
+            recoveryDeadline: TimeInterval,
+            policyLimit: TimeInterval = .infinity
         ) {
-            let failure =
-                continuousNow
-                + min(
-                    Configuration.engineTimeout, lease.clientPulse + Configuration.clientTimeout - awakeNow)
+            let limits = LeaseRules.Limits(lease, previous: previous)
+            let failure = continuousNow + (limits.failure - awakeNow)
             let policy = min(
-                continuousNow + (recoveryDeadline - awakeNow), lease.timing.deadline ?? .infinity)
+                continuousNow + (recoveryDeadline - awakeNow), limits.timing, policyLimit,
+                continuousNow + Configuration.powerObservationTimeout)
             renewBefore = min(failure, policy)
             restoreBy = min(failure, policy + Configuration.sessionStopGrace)
         }
@@ -61,18 +56,15 @@ public struct SessionProtection: Codable, Sendable {
         package func validated(at now: TimeInterval) -> Self? {
             guard now.isFinite, now >= 0, renewBefore.isFinite, restoreBy.isFinite,
                 now < renewBefore, renewBefore <= restoreBy,
-                restoreBy <= renewBefore + Configuration.sessionStopGrace,
-                restoreBy <= now + Configuration.engineTimeout + 0.5
+                renewBefore <= now + Configuration.powerObservationTimeout,
+                restoreBy <= renewBefore + Configuration.sessionStopGrace
             else { return nil }
-            let limit = now + Configuration.engineTimeout
-            return Self(renewBefore: min(renewBefore, limit), restoreBy: min(restoreBy, limit))
+            return self
         }
 
         package func accepting(_ next: Self, at now: TimeInterval) -> Self? {
             // Neither the binding handshake nor the restoration margin extends a proof.
-            guard renewBefore.isFinite, now < renewBefore,
-                next.renewBefore <= now + Configuration.recoveryTimeout
-            else { return nil }
+            guard renewBefore.isFinite, now < renewBefore else { return nil }
             return next.validated(at: now)
         }
     }

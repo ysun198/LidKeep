@@ -10,6 +10,28 @@ import XCTest
 /// Exercise the production runtime constructors without a launchd listener,
 /// production journal, or a power override.
 final class ServiceStartupTests: XCTestCase {
+    func testDiagnosticReadsCannotSettleQueuedPowerOrAdvanceARevision() throws {
+        try ServiceActor.sync {
+            let h = try Harness()
+            let engine = try EngineRuntime(store: h.store, team: Configuration.signingTeamID)
+            XCTAssertNil(engine.diagnosticSnapshot())
+            engine.changed()
+            let first = try XCTUnwrap(engine.diagnosticSnapshot()?.monitoring)
+            let at = ContinuousTime.now()
+            XCTAssertTrue(engine.power.signals.receive(at: at))
+            try h.recoveryStore.withLock {
+                for _ in 0..<32 {
+                    let sample = try XCTUnwrap(engine.diagnosticSnapshot())
+                    XCTAssertTrue(sample.isIdle)
+                    XCTAssertEqual(sample.monitoring, first)
+                    XCTAssertEqual(engine.power.observationDeadline, at + Configuration.powerObservationTimeout)
+                }
+            }
+            XCTAssertNotNil(engine.power.signals.take())
+            XCTAssertNil(try h.owned())
+        }
+    }
+
     func testBusyTransactionDuringEngineRestartSurfacesTheOriginalError() throws {
         try ServiceActor.sync {
             let h = try Harness()

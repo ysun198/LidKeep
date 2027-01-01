@@ -14,6 +14,74 @@ final class RecoveryRuntime {
     var observesPower = false
     var installation: InstallationObserver?
     weak var applicationListener: VerifiedListener?
+    weak var engineListener: VerifiedListener?
+
+    /// Verification belongs to the signed session. Changing its settings
+    /// neither restarts the schedule nor displaces an in-flight inspection.
+    struct Publisher {
+        let id: String
+        let session: String
+        var lease: EngineLease
+        let schedule: VerificationSchedule
+        var verified: TimeInterval
+        private var published: TimeInterval
+        private(set) var power: PowerWindow
+        init(
+            id: String, session: String, lease: EngineLease, verified: TimeInterval,
+            interval: TimeInterval = Configuration.verificationInterval, power: PowerWindow
+        ) {
+            self.id = id
+            self.session = session
+            self.lease = lease
+            self.verified = verified
+            published = verified
+            self.power = power
+            schedule = VerificationSchedule(armedAt: verified, interval: interval)
+        }
+        enum Phase { case idle, reading }
+        var phase: Phase = .idle
+
+        var expires: TimeInterval { published + Configuration.recoveryTimeout }
+        var due: TimeInterval { phase == .idle ? min(schedule.next(after: verified), expires) : expires }
+
+        func expiration(awake: TimeInterval, continuous: TimeInterval, pending: TimeInterval) -> StopReason? {
+            power.expiration(verification: expires, awake: awake, continuous: continuous, observation: pending)
+        }
+
+        func powerCheck(awake: TimeInterval, continuous: TimeInterval, pending: TimeInterval) -> TimeInterval? {
+            LeaseRules.powerRefreshDelay(
+                through: power.deadline, candidate: pending, now: continuous, proofRemaining: expires - awake)
+        }
+
+        /// Send the actual inspection start and a separate continuous deadline.
+        /// Bound even a silent peer from the last time it checked its signal queue.
+        mutating func publication(awake: TimeInterval, continuous: TimeInterval, powerDeadline: TimeInterval)
+            -> (verified: TimeInterval?, power: PowerWindow)?
+        {
+            guard expiration(awake: awake, continuous: continuous, pending: powerDeadline) == nil else {
+                return nil
+            }
+            let inspection = verified > published ? verified : nil
+            guard
+                inspection != nil
+                    || (powerCheck(awake: awake, continuous: continuous, pending: powerDeadline) ?? .infinity) <= 0
+            else { return nil }
+            published = verified
+            power = PowerWindow(issued: continuous, observation: powerDeadline)
+            return (inspection, power)
+        }
+
+        mutating func observe(
+            _ id: String, session: String, engine: TimeInterval, client: TimeInterval, now: TimeInterval
+        ) {
+            guard id == self.id, session == self.session, now < expires,
+                engine > lease.enginePulse, client >= lease.clientPulse, client <= engine, engine <= now
+            else { return }
+            lease.enginePulse = engine
+            lease.clientPulse = client
+        }
+    }
+    private var publisher: Publisher?
     private let retirement = DaemonRetirement()
     private var retirementInFlight = false
     private var applications = ApplicationLifetime()
@@ -28,10 +96,11 @@ final class RecoveryRuntime {
         self.bootID = bootID
         power = PowerSnapshotCache(store: store)
         controller = RecoveryController(store: store, power: power, bootID: bootID, team: team)
+        power.onExpiration = { [weak self] in self?.checkDeadline() }
         power.onObservation = { [weak self] event in
             guard let self, controller.activeLease != nil else { return }
             if controller.needsReconciliation(for: event, now: ProcessInfo.processInfo.systemUptime) {
-                synchronize()
+                if controller.activeLease == nil { scheduleSynchronization(after: 0) } else { synchronize() }
             } else {
                 observeActiveAccess(for: event.consoleUID)
                 changed()
@@ -41,11 +110,80 @@ final class RecoveryRuntime {
 
     func refreshPower() { power.refresh() }
 
-    func permitsHealthRequest(issuedAt: TimeInterval, renewal: RecoveryRenewal? = nil) -> Bool {
-        guard observesPower, applications.retirement == nil, sleepGate.admits(issuedAt: issuedAt) else { return false }
-        let timeout = renewal == nil ? Configuration.recoveryRequestTimeout : Configuration.recoveryTimeout
-        guard LeaseRules.isFresh(issuedAt, now: ContinuousTime.now(), timeout: timeout) else { return false }
-        return renewal?.isOpen(at: ProcessInfo.processInfo.systemUptime, instanceID: controller.instanceID) ?? true
+    func permitsHealthRequest(issuedAt: TimeInterval) -> Bool {
+        observesPower && applications.retirement == nil && sleepGate.admits(issuedAt: issuedAt)
+            && LeaseRules.isFresh(issuedAt, now: ContinuousTime.now(), timeout: Configuration.recoveryRequestTimeout)
+    }
+
+    func ownsStream(_ id: String, session: String, lease: EngineLease) -> Bool {
+        guard let publisher else { return false }
+        return publisher.id == id && publisher.session == session && publisher.lease.isSameSession(as: lease)
+    }
+
+    func beginEvidence(_ id: String, session: String, admission: RecoveryAdmission, issued: TimeInterval)
+        -> PowerWindow
+    {
+        let window = PowerWindow(issued: issued, observation: power.observationDeadline)
+        guard admission.editID == nil else { return window }
+        accessReader.didAuthorize()
+        let awake = ProcessInfo.processInfo.systemUptime
+        publisher = Publisher(
+            id: id, session: session, lease: admission.lease, verified: awake - (ContinuousTime.now() - issued),
+            power: window)
+        return window
+    }
+
+    func engineDisconnected(_ session: String) {
+        guard let source = publisher, session == source.session else { return }
+        controller.revoke(source.lease.generation, reason: .engineLost)
+        scheduleSynchronization(after: 0)
+    }
+
+    /// Store only the newest progress. Receiving it cannot authorize a write,
+    /// renew the independent inspection, or replace the approved contract.
+    func observeProgress(_ id: String, session: String, engine: TimeInterval, client: TimeInterval) {
+        guard let source = publisher else { return }
+        let now = ProcessInfo.processInfo.systemUptime
+        publisher?.observe(id, session: session, engine: engine, client: client, now: now)
+        guard let current = publisher, current.lease.enginePulse > source.lease.enginePulse else { return }
+        if current.due <= now { changed() }
+    }
+
+    private func inspect(_ source: Publisher, now: TimeInterval) {
+        let issued = ContinuousTime.now()
+        publisher?.phase = .reading
+        let submitted = verify(.renewal, issuedAt: issued) { [weak self] identity in
+            guard let self, let current = self.publisher, current.id == source.id else { return }
+            if let reason = self.expiration(current) { return self.stopPublishing(current, reason: reason) }
+            guard let identity, self.sleepGate.admits(issuedAt: issued),
+                self.engineListener?.isConnected(source.session) == true,
+                self.checkControlAccess(identity) == .available
+            else { return self.stopPublishing(source, reason: .recoveryLost) }
+            do {
+                try self.controller.receiveProgress(
+                    current.lease, now: ProcessInfo.processInfo.systemUptime, consoleUID: identity.console
+                ) {
+                    self.expiration(current) == nil && self.sleepGate.admits(issuedAt: issued)
+                }
+                self.publisher?.verified = now
+                // fault-point: recovery.verified
+                self.publisher?.phase = .idle
+                self.changed()
+            } catch { self.stopPublishing(current, reason: self.expiration(current) ?? .recoveryLost) }
+        }
+        if !submitted { stopPublishing(source, reason: .recoveryLost) }
+    }
+
+    private func expiration(_ source: Publisher) -> StopReason? {
+        source.expiration(
+            awake: ProcessInfo.processInfo.systemUptime, continuous: ContinuousTime.now(),
+            pending: power.observationDeadline)
+    }
+
+    private func stopPublishing(_ source: Publisher, reason: StopReason) {
+        guard publisher?.id == source.id else { return }
+        controller.revoke(source.lease.generation, reason: reason)
+        scheduleSynchronization(after: 0)
     }
 
     func start() {
@@ -72,10 +210,6 @@ final class RecoveryRuntime {
         return true
     }
 
-    private var currentConsole: UInt32? {
-        installation?.matchesInstallation == true ? SystemIdentity.consoleUID() : nil
-    }
-
     private func desktopAccess(for console: UInt32?) -> ApplicationLifetime.Access {
         guard installation?.isValid == true else { return .absent }
         return applications.access(for: console) { applicationListener?.isConnected($0) == true }
@@ -89,14 +223,24 @@ final class RecoveryRuntime {
         // fault-point: access.verify
         return accessReader.verify(
             request, issuedAt: issuedAt,
-            console: { installation.matchesInstallation ? SystemIdentity.consoleUID() : nil },
-            complete: complete)
+            console: { SystemIdentity.consoleUID() }, installed: { installation.matchesInstallation },
+            desktop: { [weak self] uid in
+                guard let self, request == .admission || self.controller.activeLease?.ownerUID == uid else {
+                    return .absent
+                }
+                return self.desktopAccess(for: uid)
+            }, complete: complete)
     }
 
     func checkControlAccess(_ identity: RecoveryAccessReader.Snapshot) -> ApplicationLifetime.Access {
-        let desktop = desktopAccess(for: identity.console)
         let hadLease = controller.activeLease != nil
-        let access = controller.checkControlAccess(desktop, assertions: identity.assertions)
+        let access: ApplicationLifetime.Access
+        switch identity {
+        case .verified(let uid): access = controller.checkDesktopAccess(desktopAccess(for: uid))
+        case .desktopUnavailable: access = controller.checkDesktopAccess(.absent)
+        case .desktopBlocked: access = controller.checkDesktopAccess(.blocked)
+        case .refused(let assertions): access = controller.checkControlAccess(.available, assertions: assertions)
+        }
         if hadLease, controller.activeLease == nil { scheduleSynchronization(after: 0) }
         return access
     }
@@ -108,11 +252,10 @@ final class RecoveryRuntime {
     private func observeActiveAccess(for console: UInt32?) {
         guard controller.activeLease != nil else { return }
         checkDesktop(desktopAccess(for: console))
-        guard let expected = controller.activeLease else { return }
+        guard let expected = publisher else { return }
         accessReader.observe { [weak self] reason in
-            guard let self, self.controller.activeLease?.authorizes(expected) == true else { return }
-            self.controller.revoke(expected.generation, reason: reason)
-            self.scheduleSynchronization(after: 0)
+            guard let self, self.publisher?.id == expected.id else { return }
+            self.stopPublishing(expected, reason: reason)
         }
     }
 
@@ -122,7 +265,7 @@ final class RecoveryRuntime {
         case .lastApplication: scheduleOrphanRetirement(after: 0.5)
         case .uninstall: retire(removingInstallation: true)
         }
-        if controller.activeLease != nil { observeActiveAccess(for: currentConsole) }
+        if controller.activeLease != nil { observeActiveAccess(for: SystemIdentity.consoleUID()) }
     }
 
     func requestRemoval(from session: String) -> Bool {
@@ -154,20 +297,23 @@ final class RecoveryRuntime {
     }
 
     func observePower(_ change: PowerChangeObserver.Change? = nil) {
-        installation?.requestCheck()
         guard controller.activeLease != nil else { return }
         power.requestUpdate(change)
+        changed()
     }
 
     /// Explicit revocations, startup and transitions bypass the timer.
     func synchronize() {
-        guard applications.retirement != nil || controller.needsRetry || nextDelay() != nil else { return }
+        guard
+            applications.retirement != nil || controller.needsRetry
+                || nextDelay(awake: ProcessInfo.processInfo.systemUptime, continuous: ContinuousTime.now()) != nil
+        else { return }
         reconcileAt = nil
         do {
             if applications.retirement != nil {
                 try controller.retire()
             } else {
-                let console = SystemIdentity.consoleUID()
+                let console = controller.activeLease != nil ? SystemIdentity.consoleUID() : nil
                 observeActiveAccess(for: console)
                 try controller.sweep(now: ProcessInfo.processInfo.systemUptime, consoleUID: console)
             }
@@ -223,16 +369,21 @@ final class RecoveryRuntime {
         } while ProcessInfo.processInfo.systemUptime < deadline
     }
 
-    private func nextDelay() -> TimeInterval? {
-        let now = ProcessInfo.processInfo.systemUptime
-        let safety = controller.nextCheckDelay(now: now, continuousNow: ContinuousTime.now())
-        return [safety, reconcileAt.map { $0 - now }].compactMap { $0 }.min()
+    private func nextDelay(awake: TimeInterval, continuous: TimeInterval) -> TimeInterval? {
+        let safety = controller.nextCheckDelay(now: awake, continuousNow: continuous)
+        guard let reconcileAt else { return safety }
+        return min(safety ?? .infinity, reconcileAt - awake)
     }
 
     /// A renewal can supersede a queued wake. Only an actually due deadline
     /// may enter the journal transaction from the timer.
     func checkDeadline() {
-        if let delay = nextDelay(), delay <= 0 { synchronize() } else { changed() }
+        let now = ProcessInfo.processInfo.systemUptime
+        if let source = publisher, let reason = expiration(source) {
+            return stopPublishing(source, reason: reason)
+        }
+        if let delay = nextDelay(awake: now, continuous: ContinuousTime.now()), delay <= 0 { return synchronize() }
+        changed()
     }
 
     func changed() {
@@ -241,10 +392,48 @@ final class RecoveryRuntime {
             let retry = ProcessInfo.processInfo.systemUptime + Configuration.recoveryRetryInterval
             reconcileAt = min(reconcileAt ?? .infinity, retry)
         }
-        scheduler.update(active: controller.activeLease != nil, checkAfter: nextDelay(), measuredFrom: anchor)
+        if let source = publisher, controller.activeLease == nil {
+            publisher = nil
+            let reason = controller.revocation?.reason ?? .recoveryLost
+            engineListener?.recoveryEvents(for: source.session)?.evidence(
+                source.id, started: nil, completed: 0, powerDeadline: 0, powerPending: false, revoked: reason.rawValue)
+        }
+        let now = ProcessInfo.processInfo.systemUptime
+        let continuous = ContinuousTime.now()
+        let pending = power.observationDeadline
+        if let source = publisher, let reason = source.expiration(awake: now, continuous: continuous, pending: pending)
+        {
+            return stopPublishing(source, reason: reason)
+        }
+        let safety = nextDelay(awake: now, continuous: continuous)
+        if let source = publisher, (safety ?? .infinity) > 0,
+            let update = publisher?.publication(awake: now, continuous: continuous, powerDeadline: pending)
+        {
+            guard let peer = engineListener?.recoveryEvents(for: source.session)
+            else { return stopPublishing(source, reason: .recoveryLost) }
+            peer.evidence(
+                source.id, started: update.verified.map(NSNumber.init(value:)), completed: now,
+                powerDeadline: update.power.deadline, powerPending: update.power.pending, revoked: nil)
+            // fault-point: recovery.published
+        }
+        let expiry = min(
+            safety ?? .infinity, publisher.map { min($0.expires - now, $0.power.deadline - continuous) } ?? .infinity)
+        if scheduler.update(
+            active: controller.activeLease != nil, checkAfter: expiry,
+            inspectionAfter: publisher.map { $0.due - now },
+            refreshAfter: publisher?.powerCheck(awake: now, continuous: continuous, pending: pending),
+            measuredFrom: anchor),
+            let source = publisher
+        {
+            inspect(source, now: now)
+        }
     }
 
     private func handle(_ error: Error) {
+        if let pending = error as? SleepRestoration.Pending {
+            reconcileAt = min(reconcileAt ?? .infinity, ProcessInfo.processInfo.systemUptime + pending.delay)
+            return
+        }
         reconcileAt = min(
             reconcileAt ?? .infinity,
             ProcessInfo.processInfo.systemUptime + Configuration.recoveryRetryInterval)

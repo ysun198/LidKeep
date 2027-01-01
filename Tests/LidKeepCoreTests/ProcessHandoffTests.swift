@@ -8,7 +8,7 @@ import XCTest
 /// hardware writes, crash reports or test switches in a shipped executable.
 final class ProcessHandoffTests: XCTestCase {
     private enum Stage: String, CaseIterable {
-        case reserved, intent, applied, restored, lidSleepPending, settled, receipted
+        case reserved, intent, applied, confirmed, returning, restored, lidSleepPending, settled, receipted
         case returnWithoutNewFiles, settlementWithoutNewFiles
         case blockedPublication, partialPublication, interruptedEdit
         case returnBeforeRetry, settlementBeforeRetry, settlementBeforeRetryWithExternalOwner
@@ -95,6 +95,16 @@ final class ProcessHandoffTests: XCTestCase {
         }
         h.guardians.onDisarm = { if stage == .receipted { _exit(exitCode) } }
         try h.enable()
+        if stage == .confirmed { _exit(exitCode) }
+        if stage == .returning {
+            let duty = try XCTUnwrap(h.store.switchDuty())
+            h.power.afterMutation = { [weak power = h.power] _ in power?.value.sleepDisabled = true }
+            do { _ = try h.engine.pause(sessionID: nil, now: 101) } catch is SleepRestoration.Pending {
+                guard case .returning(.ended, _) = h.recoveryStore.progress(for: duty) else { return }
+                _exit(exitCode)
+            }
+            return
+        }
         if stage == .interruptedEdit {
             try interruptEdit(h)
             return
@@ -209,10 +219,13 @@ final class ProcessHandoffTests: XCTestCase {
         let settled = stage.settled
         let external =
             stage == .reserved || returned || stage == .receipted || stage == .settlementBeforeRetryWithExternalOwner
-        let applied = stage == .applied || stage == .interruptedEdit
+        let applied = stage == .applied || stage == .confirmed || stage == .interruptedEdit
         power.lidOverride = external || applied
         power.value.sleepDisabled = power.lidOverride
+        var writes = 0
+        power.afterMutation = { _ in writes += 1 }
         let journal = try store.switchJournal()
+        if stage == .confirmed { XCTAssertEqual(journal?.stage, .applied) }
         XCTAssertEqual(journal != nil, stage != .receipted)
         if let journal {
             XCTAssertEqual(journal.stage == .reserved, stage == .reserved)
@@ -229,5 +242,6 @@ final class ProcessHandoffTests: XCTestCase {
         XCTAssertEqual(power.sleepRequests, external || settled ? 0 : 1)
         XCTAssertEqual(power.lidOverride, external)
         XCTAssertEqual(power.mutations, applied ? [false] : [])
+        if stage == .returning { XCTAssertEqual(writes, 0) }
     }
 }

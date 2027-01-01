@@ -69,8 +69,8 @@ enum IdentityProbe {
                     guard let health = proxy as? RecoveryHealthProtocol else {
                         throw ServiceError("Cannot create health proxy")
                     }
-                    health.probe(
-                        lease: nil, requestedAt: ContinuousTime.now(),
+                    health.readiness(
+                        requestedAt: ContinuousTime.now(),
                         revokedGeneration: nil, revokedReason: nil
                     ) { _, _, _, _, _ in finish(true, "health probe unexpectedly accepted a user process") }
                 } else {

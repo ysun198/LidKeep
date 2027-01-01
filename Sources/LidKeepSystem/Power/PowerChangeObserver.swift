@@ -4,6 +4,7 @@ import IOKit.ps
 import IOKit.pwr_mgt
 import LidKeepCore
 import Synchronization
+import SystemConfiguration
 import notify
 
 /// Each privileged service independently receives power, thermal, preferences
@@ -47,6 +48,7 @@ public final class PowerChangeObserver: Sendable {
         }
     }
     private struct Registrations {
+        var console: SCDynamicStore?
         var notificationTokens: [Int32] = []
         var thermalObserver: NSObjectProtocol?
         var powerPort: IONotificationPortRef?
@@ -56,10 +58,10 @@ public final class PowerChangeObserver: Sendable {
     }
 
     /// Capture the first unresolved event before entering the service queue.
-    /// A real closed-to-open edge is only a scheduling hint, never permission.
+    /// A burst must not push back the first physical close or restart its budget.
     package struct Change: Sendable {
         var first: TimeInterval
-        package var openedAt: TimeInterval?
+        package var closedAt: TimeInterval?
     }
 
     package final class Signals: Sendable {
@@ -74,10 +76,10 @@ public final class PowerChangeObserver: Sendable {
             state.withLock {
                 let enqueue = $0.pending == nil
                 if now < ($0.pending?.first ?? .infinity) {
-                    $0.pending = Change(first: now, openedAt: $0.pending?.openedAt)
+                    $0.pending = Change(first: now, closedAt: $0.pending?.closedAt)
                 }
                 if let closed {
-                    if $0.closed && !closed { $0.pending?.openedAt = now }
+                    if !$0.closed && closed && $0.pending?.closedAt == nil { $0.pending?.closedAt = now }
                     $0.closed = closed
                 }
                 return enqueue
@@ -91,9 +93,11 @@ public final class PowerChangeObserver: Sendable {
             }
         }
 
-        func expired(at now: TimeInterval) -> Bool {
-            state.withLock { $0.pending.map { now >= $0.first + Configuration.recoveryTimeout } ?? false }
+        var deadline: TimeInterval {
+            state.withLock { ($0.pending?.first ?? .infinity) + Configuration.powerObservationTimeout }
         }
+
+        var queuedClose: TimeInterval? { state.withLock { $0.pending?.closedAt } }
     }
     // IOKit owns an opaque pointer, never the observer. Retain this weak
     // target until the callback queue has drained after deregistration.
@@ -117,7 +121,7 @@ public final class PowerChangeObserver: Sendable {
 
     package init(
         queue: DispatchQueue, sleepGate: SleepGate = SleepGate(), signals: Signals = Signals(),
-        action: @escaping @Sendable (Change) -> Void,
+        monitorConsole: Bool = false, action: @escaping @Sendable (Change) -> Void,
         reset: @escaping @Sendable () -> Void = {},
         lidChanged: (@Sendable (Bool) -> Void)? = nil
     ) throws {
@@ -129,6 +133,23 @@ public final class PowerChangeObserver: Sendable {
         self.lidChanged = lidChanged
         target.observer = self
         try registrations.withLock { state in
+            if monitorConsole {
+                var context = SCDynamicStoreContext(
+                    version: 0, info: Unmanaged.passUnretained(target).toOpaque(),
+                    retain: nil, release: nil, copyDescription: nil)
+                let key = SCDynamicStoreKeyCreateConsoleUser(nil)
+                guard
+                    let store = SCDynamicStoreCreate(
+                        nil, Configuration.engineID as CFString,
+                        { _, _, info in
+                            guard let info else { return }
+                            Unmanaged<Target>.fromOpaque(info).takeUnretainedValue().observer?.changed()
+                        }, &context),
+                    SCDynamicStoreSetNotificationKeys(store, [key] as CFArray, nil),
+                    SCDynamicStoreSetDispatchQueue(store, notifications)
+                else { throw ServiceError("无法接收用户切换通知。") }
+                state.console = store
+            }
             // Foundation requires accessing this property before registering.
             _ = ProcessInfo.processInfo.thermalState
             // IOPowerSources.h documents this notify key for both remaining
@@ -228,6 +249,7 @@ public final class PowerChangeObserver: Sendable {
             state = Registrations()
             return saved
         }
+        if let console = state.console { SCDynamicStoreSetDispatchQueue(console, nil) }
         for token in state.notificationTokens { notify_cancel(token) }
         if let observer = state.thermalObserver { NotificationCenter.default.removeObserver(observer) }
         if state.notifier != 0 { IODeregisterForSystemPower(&state.notifier) }
@@ -236,7 +258,7 @@ public final class PowerChangeObserver: Sendable {
         if let port = state.powerPort {
             IONotificationPortSetDispatchQueue(port, nil)
             IONotificationPortDestroy(port)
-            notifications.async { [target] in withExtendedLifetime(target) {} }
         }
+        notifications.async { [target] in withExtendedLifetime(target) {} }
     }
 }
